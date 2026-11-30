@@ -1,0 +1,5 @@
+[alias]
+# `cargo mascot` opens the mascot lab.
+mascot = "run --quiet --example mascot_lab"
+# `cargo preview` plays a pretend build; `cargo preview fail` plays a failing one.
+preview = "run --quiet --example build_preview --"

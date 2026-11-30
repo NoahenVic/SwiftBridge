@@ -4,7 +4,9 @@ use crate::cli::{CreateArgs, Template};
 use crate::{config, proc, ui};
 use anyhow::{Context, Result};
 use console::style;
+use dialoguer::Input;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 const WORKFLOW: &str = include_str!("../../templates/workflow.yml");
 const CONFIG: &str = include_str!("../../templates/swiftui/swiftbridge.toml");
@@ -18,29 +20,49 @@ const ACCENT_COLOR: &str = include_str!("../../templates/swiftui/AccentColor.jso
 const APP_ICON: &str = include_str!("../../templates/swiftui/AppIcon.json");
 
 pub fn run(args: CreateArgs) -> Result<()> {
-    let name = args.name.trim().to_string();
-    config::validate_app_name(&name)?;
-    let bundle_id = args
-        .bundle_id
-        .clone()
-        .unwrap_or_else(|| format!("com.example.{name}"));
-    config::validate_bundle_id(&bundle_id)?;
+    create(args, true).map(|_| ())
+}
+
+/// Creates the project and returns its folder. `show_next` prints the
+/// commands to run afterwards, which the interactive session does not need.
+pub fn create(args: CreateArgs, show_next: bool) -> Result<PathBuf> {
+    let here = std::env::current_dir().context("cannot read the current folder")?;
     let template = match args.template {
         Template::Swiftui => "SwiftUI",
     };
 
-    let root = std::env::current_dir()
-        .context("cannot read the current folder")?
-        .join(&name);
-    if root.exists() && fs::read_dir(&root)?.next().is_some() {
+    let (name, bundle_id) = match args.name {
+        Some(name) => {
+            let name = name.trim().to_string();
+            config::validate_app_name(&name)?;
+            let bundle_id = args
+                .bundle_id
+                .unwrap_or_else(|| format!("com.example.{name}"));
+            ui::title("create", &format!("{name} · {template}"));
+            println!();
+            (name, bundle_id)
+        }
+        None => {
+            if !ui::is_interactive() {
+                return Err(ui::hinted(
+                    "An app name is required",
+                    "For example: swiftbridge create MyApp",
+                ));
+            }
+            ui::title("create", &format!("new {template} app"));
+            println!();
+            ask(&here, args.bundle_id)?
+        }
+    };
+    config::validate_bundle_id(&bundle_id)?;
+
+    let root = here.join(&name);
+    if occupied(&root) {
         return Err(ui::hinted(
             format!("A folder named {name} already exists here and is not empty"),
             "Pick another name, or remove that folder first.",
         ));
     }
-
-    ui::title("create", &format!("{name} · {template}"));
-    println!();
 
     let sources = format!("Sources/{name}");
     let files = [
@@ -93,9 +115,58 @@ pub fn run(args: CreateArgs) -> Result<()> {
         ui::warn("Could not initialise a git repository; `swiftbridge build` will try again");
     }
 
-    ui::section("Next");
-    println!("    {}", ui::code(&format!("cd {name}")));
-    println!("    {}", ui::code("swiftbridge build"));
+    if show_next {
+        ui::section("Next");
+        println!("    {}", ui::code(&format!("cd {name}")));
+        println!("    {}", ui::code("swiftbridge build"));
+        println!();
+    }
+    Ok(root)
+}
+
+/// Asks for the app's name and bundle identifier.
+fn ask(here: &Path, bundle_id: Option<String>) -> Result<(String, String)> {
+    let theme = ui::theme();
+
+    let name: String = Input::with_theme(&theme)
+        .with_prompt("App name")
+        .validate_with(|input: &String| -> Result<(), &'static str> {
+            let name = input.trim();
+            if config::validate_app_name(name).is_err() {
+                return Err("Use letters and digits only, starting with a letter, like MyApp");
+            }
+            if occupied(&here.join(name)) {
+                return Err("A folder with that name already exists here");
+            }
+            Ok(())
+        })
+        .interact_text()
+        .context("could not read the app name")?;
+    let name = name.trim().to_string();
+
+    let bundle_id = match bundle_id {
+        Some(id) => id,
+        None => {
+            ui::hint("A unique id for the app, usually your reversed domain plus its name.");
+            Input::with_theme(&theme)
+                .with_prompt("Bundle identifier")
+                .default(format!("com.example.{name}"))
+                .validate_with(|input: &String| -> Result<(), &'static str> {
+                    config::validate_bundle_id(input.trim()).map_err(|_| {
+                        "Use letters, digits, hyphens and dots, like com.yourname.MyApp"
+                    })
+                })
+                .interact_text()
+                .context("could not read the bundle identifier")?
+        }
+    };
     println!();
-    Ok(())
+    Ok((name, bundle_id.trim().to_string()))
+}
+
+fn occupied(root: &Path) -> bool {
+    root.exists()
+        && fs::read_dir(root)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true)
 }

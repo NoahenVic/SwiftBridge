@@ -5,8 +5,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 fn styles() -> Styles {
     Styles::styled()
-        .header(AnsiColor::BrightMagenta.on_default() | Effects::BOLD)
-        .usage(AnsiColor::BrightMagenta.on_default() | Effects::BOLD)
+        .header(AnsiColor::BrightBlue.on_default() | Effects::BOLD)
+        .usage(AnsiColor::BrightBlue.on_default() | Effects::BOLD)
         .literal(AnsiColor::BrightCyan.on_default() | Effects::BOLD)
         .placeholder(AnsiColor::BrightBlack.on_default())
         .error(AnsiColor::BrightRed.on_default() | Effects::BOLD)
@@ -34,14 +34,35 @@ pub enum Command {
     Create(CreateArgs),
     /// Build on a macOS runner and fetch a simulator screenshot
     Build(BuildArgs),
+    /// Open a live simulator you can see and touch (prototype)
+    Sim(SimArgs),
     /// Check that this machine is ready
     Doctor,
 }
 
 #[derive(Args)]
+pub struct SimArgs {
+    /// Longest the session may stay open, in minutes (1 to 30)
+    #[arg(long, value_name = "N", default_value_t = 10)]
+    pub minutes: u32,
+
+    /// Simulator to run on, for example "iPhone 16 Pro"
+    #[arg(long, value_name = "NAME")]
+    pub device: Option<String>,
+
+    /// Do not open the viewer in a browser
+    #[arg(long)]
+    pub no_open: bool,
+
+    /// Skip prompts; a missing GitHub repository is created as private
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
+#[derive(Args)]
 pub struct CreateArgs {
-    /// App name, for example MyApp
-    pub name: String,
+    /// App name, for example MyApp (asked for when left out)
+    pub name: Option<String>,
 
     /// Bundle identifier [default: com.example.<NAME>]
     #[arg(long, value_name = "ID")]

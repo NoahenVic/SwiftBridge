@@ -3,11 +3,12 @@
 
 use crate::cli::BuildArgs;
 use crate::config::{self, Config};
+use crate::live::Live;
+use crate::mascot::Mood;
 use crate::ui::{self, Tone};
 use crate::proc;
 use anyhow::{anyhow, bail, Context, Result};
 use console::style;
-use dialoguer::theme::ColorfulTheme;
 use dialoguer::Select;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -21,10 +22,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const WORKFLOW: &str = "swiftbridge.yml";
 const ARTIFACT: &str = "swiftbridge-output";
 
-struct Run {
-    id: String,
-    number: u64,
-    url: String,
+pub(crate) struct Run {
+    pub(crate) id: String,
+    pub(crate) number: u64,
+    pub(crate) url: String,
+}
+
+/// How watching a run ended.
+pub(crate) enum Watched {
+    /// The run finished, with this conclusion (`success`, `failure`, ...).
+    Finished(String),
+    /// The run reached the step it was asked to wait for, and is still going.
+    Reached,
 }
 
 pub fn run(args: BuildArgs) -> Result<()> {
@@ -55,30 +64,46 @@ pub fn run(args: BuildArgs) -> Result<()> {
         ));
     }
 
-    let slug = ensure_repository(&dir, &cfg, &args)?;
+    let slug = ensure_repository(&dir, &cfg, args.yes)?;
     let branch = sync_source(&dir)?;
 
     let started = Instant::now();
-    let run = dispatch(&slug, &branch, &cfg, configuration, &device)?;
-    let conclusion = watch(&slug, &run)?;
+    let fields = [
+        format!("scheme={}", cfg.scheme()),
+        format!("configuration={configuration}"),
+        format!("device={device}"),
+        format!("runner={}", cfg.build.runner),
+    ];
+    let run = dispatch(&slug, &branch, WORKFLOW, &fields, "build", "Build")?;
+
+    // From here the mascot keeps the user company: amber while the build
+    // waits in GitHub's queue, blue once a Mac has picked it up.
+    let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
+
+    // Leaving with Ctrl+C does not stop the runner, so say how to.
+    ui::set_interrupt_note(Some(format!(
+        "The build keeps running on GitHub. To stop it:\ngh run cancel {} --repo {slug}",
+        run.id
+    )));
+    let watched = watch(&slug, &run, &live, None);
+    ui::set_interrupt_note(None);
+    let conclusion = match watched {
+        Ok(Watched::Finished(conclusion)) => conclusion,
+        Ok(Watched::Reached) => unreachable!("no step was given to wait for"),
+        Err(err) => {
+            live.clear();
+            return Err(err);
+        }
+    };
     let total = started.elapsed().as_secs();
 
     match conclusion.as_str() {
-        "success" => finish(&dir, &cfg, &slug, &run, configuration, total, args.no_open),
-        "cancelled" => Err(ui::hinted("The build was cancelled", run.url)),
-        _ => {
-            report_failure(&slug, &run);
-            println!();
-            ui::panel(
-                "Build failed",
-                &[
-                    ("App", format!("{} ({configuration})", cfg.app.name)),
-                    ("Time", ui::duration(total)),
-                ],
-                Tone::Bad,
-            );
-            Err(ui::hinted("The build did not succeed", format!("Full log: {}", run.url)))
+        "success" => succeed(&dir, &cfg, &slug, &run, configuration, total, &args, live),
+        "cancelled" => {
+            live.clear();
+            Err(ui::hinted("The build was cancelled", run.url))
         }
+        _ => fail(&cfg, &slug, &run, configuration, total, live),
     }
 }
 
@@ -98,7 +123,7 @@ const PUBLIC: Visibility = Visibility {
 
 /// Makes sure the project is a git repository with a GitHub `origin`, and
 /// returns its `owner/name`.
-fn ensure_repository(dir: &Path, cfg: &Config, args: &BuildArgs) -> Result<String> {
+pub(crate) fn ensure_repository(dir: &Path, cfg: &Config, yes: bool) -> Result<String> {
     // Check for `.git` here rather than asking git, so a project nested inside
     // another repository never commits to its parent.
     if !dir.join(".git").exists() {
@@ -115,7 +140,7 @@ fn ensure_repository(dir: &Path, cfg: &Config, args: &BuildArgs) -> Result<Strin
         });
     }
 
-    let visibility = choose_visibility(args)?;
+    let visibility = choose_visibility(yes)?;
     let bar = ui::spinner("Creating GitHub repository");
     let created = proc::run(
         "gh",
@@ -145,8 +170,8 @@ fn ensure_repository(dir: &Path, cfg: &Config, args: &BuildArgs) -> Result<Strin
     Ok(slug)
 }
 
-fn choose_visibility(args: &BuildArgs) -> Result<Visibility> {
-    if args.yes {
+fn choose_visibility(yes: bool) -> Result<Visibility> {
+    if yes {
         return Ok(PRIVATE);
     }
     if !std::io::stdin().is_terminal() {
@@ -157,7 +182,7 @@ fn choose_visibility(args: &BuildArgs) -> Result<Visibility> {
     }
 
     ui::info("This project is not on GitHub yet, so SwiftBridge will create a repository for it.");
-    let choice = Select::with_theme(&ColorfulTheme::default())
+    let choice = Select::with_theme(&ui::theme())
         .with_prompt("Repository visibility")
         .items(&[
             "Private  (builds use your GitHub Actions minutes)",
@@ -175,7 +200,7 @@ fn choose_visibility(args: &BuildArgs) -> Result<Visibility> {
 }
 
 /// Extracts `owner/name` from an HTTPS or SSH GitHub remote address.
-fn parse_slug(url: &str) -> Option<String> {
+pub(crate) fn parse_slug(url: &str) -> Option<String> {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
     let host_end = url.find("github.com")? + "github.com".len();
@@ -189,7 +214,7 @@ fn parse_slug(url: &str) -> Option<String> {
 }
 
 /// Commits any local changes and pushes them. Returns the branch name.
-fn sync_source(dir: &Path) -> Result<String> {
+pub(crate) fn sync_source(dir: &Path) -> Result<String> {
     let bar = ui::spinner("Syncing source");
     let result = commit_and_push(dir);
     bar.finish_and_clear();
@@ -276,43 +301,34 @@ fn ensure_ignored(dir: &Path) -> Result<()> {
     fs::write(&path, text).context("cannot update .gitignore")
 }
 
-fn dispatch(
+/// Starts a workflow run with the given `name=value` inputs. `what` and
+/// `label` name it in messages: "build" and "Build", say.
+pub(crate) fn dispatch(
     slug: &str,
     branch: &str,
-    cfg: &Config,
-    configuration: &str,
-    device: &str,
+    workflow: &str,
+    fields: &[String],
+    what: &str,
+    label: &str,
 ) -> Result<Run> {
-    let bar = ui::spinner("Starting the build on GitHub Actions");
-    let result = start_run(slug, branch, cfg, configuration, device);
+    let bar = ui::spinner(format!("Starting the {what} on GitHub Actions"));
+    let result = start_run(slug, branch, workflow, fields);
     bar.finish_and_clear();
     let run = result?;
     ui::ok(format!(
-        "Build #{} started  {}",
+        "{label} #{} started  {}",
         run.number,
         style(&run.url).dim()
     ));
     Ok(run)
 }
 
-fn start_run(
-    slug: &str,
-    branch: &str,
-    cfg: &Config,
-    configuration: &str,
-    device: &str,
-) -> Result<Run> {
+fn start_run(slug: &str, branch: &str, workflow: &str, fields: &[String]) -> Result<Run> {
     // The run's title carries this id, which is how we find the run we started.
     let request_id = new_request_id();
-    let fields = [
-        format!("request_id={request_id}"),
-        format!("scheme={}", cfg.scheme()),
-        format!("configuration={configuration}"),
-        format!("device={device}"),
-        format!("runner={}", cfg.build.runner),
-    ];
-    let mut cmd = vec!["workflow", "run", WORKFLOW, "--repo", slug, "--ref", branch];
-    for field in &fields {
+    let request_field = format!("request_id={request_id}");
+    let mut cmd = vec!["workflow", "run", workflow, "--repo", slug, "--ref", branch];
+    for field in std::iter::once(&request_field).chain(fields) {
         cmd.push("-f");
         cmd.push(field);
     }
@@ -331,7 +347,7 @@ fn start_run(
             || error.contains("workflow_dispatch");
         if !not_ready || attempts >= 10 {
             return Err(ui::hinted(
-                "GitHub did not accept the build request",
+                "GitHub did not accept the request",
                 format!(
                     "{}\nThe workflow has to exist on the repository's default branch.",
                     out.stderr
@@ -351,7 +367,7 @@ fn start_run(
                 "--repo",
                 slug,
                 "--workflow",
-                WORKFLOW,
+                workflow,
                 "--event",
                 "workflow_dispatch",
                 "--limit",
@@ -383,7 +399,7 @@ fn start_run(
             });
         }
     }
-    bail!("the build was requested, but it did not show up on GitHub within 80 seconds")
+    bail!("the run was requested, but it did not show up on GitHub within 80 seconds")
 }
 
 fn new_request_id() -> String {
@@ -399,16 +415,15 @@ fn api(path: &str) -> Result<Value> {
     serde_json::from_str(&text).context("GitHub sent a response that could not be read")
 }
 
-/// Follows the run until it finishes, printing each step as it completes.
-/// Returns the run's conclusion, such as `success` or `failure`.
-fn watch(slug: &str, run: &Run) -> Result<String> {
+/// Follows the run, printing each step as it completes, until it finishes or
+/// (when `until` names a step) until that step has started.
+pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> Result<Watched> {
     let jobs_path = format!("repos/{slug}/actions/runs/{}/jobs", run.id);
     let run_path = format!("repos/{slug}/actions/runs/{}", run.id);
-    let bar = ui::spinner("Waiting for a macOS runner");
     let mut shown: HashSet<u64> = HashSet::new();
     let mut misses = 0;
 
-    let conclusion = loop {
+    loop {
         match api(&jobs_path) {
             Ok(data) => {
                 misses = 0;
@@ -430,42 +445,44 @@ fn watch(slug: &str, run: &Run) -> Result<String> {
                                     step["started_at"].as_str(),
                                     step["completed_at"].as_str(),
                                 );
-                                let line = match step["conclusion"].as_str() {
-                                    Some("success") => Some(ui::step(true, label, secs)),
-                                    Some("failure") => Some(ui::step(false, label, secs)),
-                                    _ => None,
-                                };
-                                if let Some(line) = line {
-                                    bar.suspend(|| println!("{line}"));
+                                match step["conclusion"].as_str() {
+                                    Some("success") => live.println(ui::step(true, label, secs)),
+                                    Some("failure") => live.println(ui::step(false, label, secs)),
+                                    _ => {}
                                 }
                             }
-                            Some("in_progress") => bar.set_message(label.to_string()),
+                            Some("in_progress") => {
+                                if until == Some(name) {
+                                    return Ok(Watched::Reached);
+                                }
+                                // A Mac has picked the run up, so the wait is over.
+                                live.set_mood(Mood::Calm);
+                                live.set_message(label);
+                            }
                             _ => {}
                         }
                     }
                     if job["status"] == "completed" {
-                        break job["conclusion"].as_str().unwrap_or("failure").to_string();
+                        let conclusion = job["conclusion"].as_str().unwrap_or("failure");
+                        return Ok(Watched::Finished(conclusion.to_string()));
                     }
                 } else if let Ok(info) = api(&run_path) {
                     // A run can fail before any job exists, e.g. an invalid workflow file.
                     if info["status"] == "completed" {
-                        break info["conclusion"].as_str().unwrap_or("failure").to_string();
+                        let conclusion = info["conclusion"].as_str().unwrap_or("failure");
+                        return Ok(Watched::Finished(conclusion.to_string()));
                     }
                 }
             }
             Err(err) => {
                 misses += 1;
                 if misses >= 10 {
-                    bar.finish_and_clear();
-                    return Err(err.context("lost contact with GitHub while watching the build"));
+                    return Err(err.context("lost contact with GitHub while watching the run"));
                 }
             }
         }
         sleep(Duration::from_secs(3));
-    };
-
-    bar.finish_and_clear();
-    Ok(conclusion)
+    }
 }
 
 fn seconds_between(start: Option<&str>, end: Option<&str>) -> Option<u64> {
@@ -489,25 +506,33 @@ fn parse_timestamp(text: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
-fn finish(
+/// Downloads the results, lets the mascot celebrate and shows the summary.
+#[allow(clippy::too_many_arguments)]
+fn succeed(
     dir: &Path,
     cfg: &Config,
     slug: &str,
     run: &Run,
     configuration: &str,
     total: u64,
-    no_open: bool,
+    args: &BuildArgs,
+    live: Live,
 ) -> Result<()> {
     let out_dir = dir
         .join(".swiftbridge")
         .join("builds")
         .join(run.number.to_string());
 
-    let bar = ui::spinner("Downloading results");
-    let fetched = download(slug, run, &out_dir);
-    bar.finish_and_clear();
-    fetched?;
-    ui::ok("Results downloaded");
+    live.set_message("Downloading results");
+    if let Err(err) = download(slug, run, &out_dir) {
+        live.clear();
+        return Err(err);
+    }
+    live.finish(
+        Mood::Success,
+        "Build succeeded",
+        &format!("{} is running in the simulator", cfg.app.name),
+    );
 
     let meta: Value = fs::read_to_string(out_dir.join("build.json"))
         .ok()
@@ -529,14 +554,49 @@ fn finish(
     }
 
     println!();
-    ui::panel("Build succeeded", &rows, Tone::Good);
+    ui::panel(&format!("Build #{}", run.number), &rows, Tone::Good);
     println!("  {}", style(&run.url).dim());
     println!();
 
-    if screenshot.exists() && !no_open {
+    if screenshot.exists() && !args.no_open {
         open_file(&screenshot);
     }
     Ok(())
+}
+
+/// Shows what went wrong, lets the mascot react and shows the summary.
+fn fail(
+    cfg: &Config,
+    slug: &str,
+    run: &Run,
+    configuration: &str,
+    total: u64,
+    live: Live,
+) -> Result<()> {
+    live.set_message("Reading the build log");
+    let (lines, errors) = failure_report(&failed_log(slug, run));
+    for line in lines {
+        live.println(line);
+    }
+    let detail = match errors {
+        0 => "The end of the log is shown above".to_string(),
+        1 => "1 error, shown above".to_string(),
+        n => format!("{n} errors, shown above"),
+    };
+    live.finish(Mood::Failure, "Build failed", &detail);
+
+    println!();
+    ui::panel(
+        &format!("Build #{}", run.number),
+        &[
+            ("App", format!("{} ({configuration})", cfg.app.name)),
+            ("Time", ui::duration(total)),
+        ],
+        Tone::Bad,
+    );
+    println!("  {}", style(&run.url).dim());
+    println!();
+    Err(ui::reported())
 }
 
 fn download(slug: &str, run: &Run, out_dir: &Path) -> Result<()> {
@@ -566,7 +626,12 @@ fn download(slug: &str, run: &Run, out_dir: &Path) -> Result<()> {
     bail!("could not download the build results: {last_error}")
 }
 
-fn open_file(path: &Path) {
+pub(crate) fn open_file(path: &Path) {
+    open(path.as_os_str());
+}
+
+/// Opens a file or a web address with whatever the system uses for it.
+pub(crate) fn open(target: &std::ffi::OsStr) {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -575,17 +640,16 @@ fn open_file(path: &Path) {
         "xdg-open"
     };
     let _ = Command::new(program)
-        .arg(path)
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
 }
 
-/// Prints the compiler errors from a failed run, or the end of its log.
-fn report_failure(slug: &str, run: &Run) {
-    let bar = ui::spinner("Reading the build log");
-    let mut log = String::new();
+/// Fetches the log of the steps that failed. Empty when it cannot be read.
+pub(crate) fn failed_log(slug: &str, run: &Run) -> String {
+    // The log can take a few seconds to become available after the job ends.
     for attempt in 0..4 {
         if attempt > 0 {
             sleep(Duration::from_secs(3));
@@ -597,13 +661,16 @@ fn report_failure(slug: &str, run: &Run) {
         );
         if let Ok(out) = out {
             if out.ok && !out.stdout.is_empty() {
-                log = out.stdout;
-                break;
+                return out.stdout;
             }
         }
     }
-    bar.finish_and_clear();
+    String::new()
+}
 
+/// Turns a failed run's log into lines to show: the compiler errors if there
+/// are any, otherwise the end of the log. Also returns the number of errors.
+pub(crate) fn failure_report(log: &str) -> (Vec<String>, usize) {
     let lines: Vec<&str> = log
         .lines()
         .map(log_message)
@@ -618,27 +685,34 @@ fn report_failure(slug: &str, run: &Run) {
         }
     }
 
+    let mut report = Vec::new();
     if !errors.is_empty() {
-        ui::section("Errors");
+        report.push(String::new());
+        report.push(format!("  {}", style("Errors").bold()));
         for line in errors.iter().take(20) {
             match strip_workspace(line).split_once(": error: ") {
                 Some((place, message)) => {
-                    ui::fail(style(place).bold());
-                    println!("    {message}");
+                    report.push(ui::fail_line(style(place).bold()));
+                    report.push(format!("    {message}"));
                 }
-                None => ui::fail(line.trim_start_matches("error: ")),
+                None => report.push(ui::fail_line(line.trim_start_matches("error: "))),
             }
         }
         if errors.len() > 20 {
-            ui::hint(format!("and {} more", errors.len() - 20));
+            report.push(format!(
+                "    {}",
+                style(format!("and {} more", errors.len() - 20)).dim()
+            ));
         }
     } else if !lines.is_empty() {
-        ui::section("Last lines of the log");
+        report.push(String::new());
+        report.push(format!("  {}", style("Last lines of the log").bold()));
         let from = lines.len().saturating_sub(15);
         for line in &lines[from..] {
-            println!("    {}", style(line).dim());
+            report.push(format!("    {}", style(line).dim()));
         }
     }
+    (report, errors.len())
 }
 
 /// Reduces a `gh run view --log` line (`job<TAB>step<TAB>timestamp message`)
@@ -663,4 +737,47 @@ fn strip_workspace(line: &str) -> &str {
         }
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_owner_and_name_from_remote_addresses() {
+        let expected = Some("octo/MyApp".to_string());
+        assert_eq!(parse_slug("https://github.com/octo/MyApp.git"), expected);
+        assert_eq!(parse_slug("git@github.com:octo/MyApp.git"), expected);
+        assert_eq!(parse_slug("https://github.com/octo/MyApp/"), expected);
+        assert_eq!(parse_slug("https://gitlab.com/octo/MyApp.git"), None);
+    }
+
+    #[test]
+    fn measures_step_durations() {
+        let secs = seconds_between(Some("2026-11-30T18:02:49Z"), Some("2026-11-30T18:04:01Z"));
+        assert_eq!(secs, Some(72));
+        let over_midnight =
+            seconds_between(Some("2026-12-31T23:59:50Z"), Some("2027-01-01T00:00:05Z"));
+        assert_eq!(over_midnight, Some(15));
+    }
+
+    #[test]
+    fn reports_compiler_errors_from_a_log() {
+        let log = "build\tCompile\t2026-11-30T18:03:10.1234567Z /Users/runner/work/MyApp/MyApp/Sources/MyApp/ContentView.swift:12:9: error: cannot find 'foo' in scope\n\
+                   build\tCompile\t2026-11-30T18:03:10.2234567Z ** BUILD FAILED **";
+        let (report, errors) = failure_report(log);
+        assert_eq!(errors, 1);
+        let text = console::strip_ansi_codes(&report.join("\n")).to_string();
+        assert!(text.contains("Sources/MyApp/ContentView.swift:12:9"));
+        assert!(text.contains("cannot find 'foo' in scope"));
+        assert!(!text.contains("/Users/runner"));
+    }
+
+    #[test]
+    fn falls_back_to_the_end_of_the_log() {
+        let log = "build\tBoot\t2026-11-30T18:03:10.1234567Z the simulator did not start";
+        let (report, errors) = failure_report(log);
+        assert_eq!(errors, 0);
+        assert!(report.join("\n").contains("the simulator did not start"));
+    }
 }

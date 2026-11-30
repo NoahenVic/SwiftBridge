@@ -1,9 +1,9 @@
 //! `swiftbridge doctor`: checks the tools, GitHub sign-in and current project.
 
 use crate::config::{self, Config};
-use crate::{proc, ui};
-use anyhow::{anyhow, Result};
-use console::style;
+use crate::mascot::Mood;
+use crate::{live, proc, ui};
+use anyhow::Result;
 
 pub fn run() -> Result<()> {
     ui::title("doctor", "checking this machine");
@@ -102,15 +102,21 @@ pub fn run() -> Result<()> {
         ui::hint("Create one with `swiftbridge create MyApp`");
     }
 
-    println!();
+    let fix = "Fix what is marked ✗ above, then check again";
     match problems {
-        0 => {
-            ui::ok(style("Ready to build").bold());
-            println!();
-            Ok(())
-        }
-        1 => Err(anyhow!("1 problem found")),
-        n => Err(anyhow!("{n} problems found")),
+        0 => live::react(
+            Mood::Success,
+            "Ready to build",
+            "Your tools and GitHub sign-in check out",
+        ),
+        1 => live::react(Mood::Failure, "1 problem found", fix),
+        n => live::react(Mood::Failure, &format!("{n} problems found"), fix),
+    }
+    println!();
+    if problems == 0 {
+        Ok(())
+    } else {
+        Err(ui::reported())
     }
 }
 

@@ -39,6 +39,9 @@ not.
 Set `SWIFTBRIDGE_NO_ANIMATION=1` to turn all of that off. It is also off when
 the output is piped or the window is narrower than 72 columns.
 
+`sb` is installed alongside it as a short name for the same program, so
+`sb build` and `swiftbridge build` do the same thing.
+
 Or use the commands directly, which is what scripts should do:
 
 ```powershell
@@ -87,6 +90,11 @@ How it stays private:
 - The viewer talks only to the CLI on your own machine; the token never reaches
   the browser.
 
+The first session in a repository compiles WebDriverAgent, which takes a few
+minutes. The result is cached, so later sessions skip that until Xcode on the
+runner changes. Start-up is still several minutes, most of it booting the
+simulator.
+
 Sessions end when you close them, after three minutes with nobody connected, or
 after the time limit (`--minutes`, 10 by default and 30 at most). Interactive
 sessions on GitHub-hosted runners should stay short and be about testing your
@@ -118,6 +126,10 @@ cargo mascot
 Switch moods with `1` to `4`, toggle the working animation with `w`, and change
 the speed with `-` and `+`; the keys are listed on screen. It draws with the
 same code as the CLI ([src/mascot.rs](src/mascot.rs)).
+
+To restyle the simulator viewer, point `SWIFTBRIDGE_VIEWER` at
+`templates/viewer.html` before running `swiftbridge sim`. The session then
+serves that file from disk, so reloading the page shows each change.
 
 To see the build animation without spending GitHub Actions minutes, play a
 pretend build:

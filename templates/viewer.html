@@ -6,69 +6,117 @@
 <title>SwiftBridge Simulator</title>
 <style>
   :root {
-    --sky-deep: #006ef0;
-    --sky: #26aaff;
-    --sky-pale: #9bd6ff;
-    --ink: #e8f1ff;
-    --muted: rgba(232, 241, 255, 0.6);
+    /* The sky of the SwiftBridge icon, from high up down to the horizon. */
+    --sky-high: #0a5fd6;
+    --sky-mid: #1e8df5;
+    --sky-low: #7fcbff;
+    --cloud: #ffffff;
+    --cloud-shade: #dcecff;
+    --ink: #0b3f8a;
+    --ink-soft: #3d6fae;
+    --storm: #c2372f;
     --ratio: 402 / 874;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
+    position: relative;
     display: flex;
     flex-direction: column;
-    color: var(--ink);
+    color: #fff;
     font: 14px/1.4 system-ui, "Segoe UI", sans-serif;
-    background:
-      radial-gradient(900px 600px at 78% -10%, rgba(38, 170, 255, 0.35), transparent 60%),
-      radial-gradient(700px 500px at 10% 110%, rgba(0, 110, 240, 0.28), transparent 60%),
-      #070c18;
+    background: linear-gradient(180deg, var(--sky-high) 0%, var(--sky-mid) 48%, var(--sky-low) 100%);
     user-select: none;
     overflow: hidden;
   }
-  header {
-    display: flex;
+
+  /* Everything in the sky sits behind the page's content. */
+  .sky { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 0; }
+  .trails { position: absolute; left: -6%; bottom: -8%; width: 112%; height: 90%; opacity: 0.5; }
+  .trails path { fill: none; stroke: #fff; stroke-linecap: round; }
+
+  /* A cloud is a rounded bar with two bumps on top. Buttons, status labels
+     and the drifting clouds in the sky are all built from this one shape. */
+  .cloud {
+    position: relative;
+    isolation: isolate;
+    display: inline-flex;
     align-items: center;
-    gap: 10px;
-    padding: 14px 20px;
-  }
-  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.01em; }
-  .brand span {
-    background: linear-gradient(90deg, var(--sky-deep), var(--sky), var(--sky-pale));
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-  .pill {
-    padding: 4px 10px;
+    justify-content: center;
+    padding: 8px 20px;
+    border: 0;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--muted);
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  .pill.live { color: #7fe3a8; }
-  .pill.warn { color: #ffd480; }
-  .spacer { flex: 1; }
-  button {
-    font: inherit;
+    background: var(--cloud);
     color: var(--ink);
-    background: rgba(255, 255, 255, 0.1);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 10px;
-    padding: 6px 12px;
-    cursor: pointer;
+    font: inherit;
+    font-weight: 600;
+    white-space: nowrap;
+    filter: drop-shadow(0 6px 8px rgba(6, 50, 120, 0.28));
   }
-  button:hover { background: rgba(255, 255, 255, 0.18); }
-  button.end { border-color: rgba(255, 120, 108, 0.5); color: #ffb3a8; }
+  .cloud::before,
+  .cloud::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    border-radius: 50%;
+    background: var(--cloud);
+  }
+  .cloud::before { left: 14%; bottom: 38%; width: 44%; aspect-ratio: 1; }
+  .cloud::after { right: 14%; bottom: 46%; width: 30%; aspect-ratio: 1; }
+
+  button.cloud { cursor: pointer; transition: transform 0.15s ease; }
+  button.cloud:hover { transform: translateY(-2px); }
+  button.cloud:active { transform: translateY(1px); }
+  button.cloud:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+  button.cloud.end { color: var(--storm); }
+
+  .drift { position: absolute; padding: 0; opacity: 0.9; filter: none; }
+  .drift.far { opacity: 0.55; }
+  @media (prefers-reduced-motion: no-preference) {
+    .drift { animation: drift linear infinite; }
+    @keyframes drift {
+      from { transform: translateX(-30vw); }
+      to { transform: translateX(130vw); }
+    }
+  }
+
+  header {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    /* Rows sit far enough apart that a cloud's bumps clear the row above. */
+    gap: 22px 16px;
+    padding: 24px 22px 6px;
+  }
+  .brand { font-weight: 700; font-size: 16px; text-shadow: 0 1px 6px rgba(6, 50, 120, 0.35); }
+  .brand span { font-weight: 400; opacity: 0.85; }
+  /* Labels and buttons wrap as whole groups, never one by one. */
+  .group { display: flex; align-items: center; gap: 14px; }
+  .group.controls { margin-left: auto; }
+
+  /* Status labels are small clouds; they are not buttons. */
+  .pill {
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-soft);
+    filter: drop-shadow(0 3px 5px rgba(6, 50, 120, 0.2));
+  }
+  .pill.live { color: #0a7a3e; }
+  .pill.warn { color: #a05a00; }
+  .pill[hidden] { display: none; }
+
   main {
+    position: relative;
+    z-index: 1;
     flex: 1;
     min-height: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 4px 20px 10px;
+    padding: 12px 20px 10px;
   }
   .device {
     position: relative;
@@ -78,7 +126,7 @@
     padding: 10px;
     border-radius: 54px;
     background: #05070c;
-    box-shadow: 0 0 0 2px #2a3550, 0 30px 80px rgba(0, 0, 0, 0.6);
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35), 0 26px 60px rgba(4, 36, 92, 0.5);
   }
   .device img {
     display: block;
@@ -86,6 +134,8 @@
     height: 100%;
     border-radius: 44px;
     background: #000;
+    /* Hides the alt text that shows before the first picture arrives. */
+    color: transparent;
     cursor: pointer;
     touch-action: none;
     -webkit-user-drag: none;
@@ -104,25 +154,44 @@
     background: rgba(5, 7, 12, 0.88);
   }
   .veil strong { font-size: 16px; }
-  .veil span { color: var(--muted); }
+  .veil span { opacity: 0.7; }
   .veil[hidden] { display: none; }
+
   footer {
+    position: relative;
+    z-index: 1;
     padding: 0 20px 14px;
     text-align: center;
-    color: var(--muted);
+    color: var(--ink);
     font-size: 12px;
+    font-weight: 600;
   }
 </style>
 </head>
 <body>
+<div class="sky" aria-hidden="true">
+  <svg class="trails" viewBox="0 0 1000 700" preserveAspectRatio="none">
+    <path d="M-20 520 C 260 440, 520 380, 700 250 S 900 40, 660 30" stroke-width="16" opacity="0.5"/>
+    <path d="M180 720 C 320 560, 480 400, 700 250" stroke-width="26" opacity="0.35"/>
+  </svg>
+  <span class="cloud drift far" style="top: 12%; width: 130px; height: 34px; animation-duration: 150s; animation-delay: -40s;"></span>
+  <span class="cloud drift" style="top: 30%; width: 210px; height: 52px; animation-duration: 110s; animation-delay: -75s;"></span>
+  <span class="cloud drift far" style="top: 52%; width: 160px; height: 40px; animation-duration: 170s; animation-delay: -120s;"></span>
+  <span class="cloud drift" style="top: 72%; width: 250px; height: 60px; animation-duration: 95s; animation-delay: -20s;"></span>
+  <span class="cloud drift far" style="top: 86%; width: 180px; height: 44px; animation-duration: 140s; animation-delay: -95s;"></span>
+</div>
+
 <header>
-  <div class="brand"><span>SwiftBridge</span> Simulator</div>
-  <div class="pill" id="device">connecting</div>
-  <div class="pill" id="speed" hidden></div>
-  <div class="spacer"></div>
-  <div class="pill" id="left" hidden></div>
-  <button id="home" title="Go to the home screen">Home</button>
-  <button id="end" class="end" title="End the session and release the Mac">End session</button>
+  <div class="brand">SwiftBridge <span>Simulator</span></div>
+  <div class="group">
+    <div class="cloud pill" id="device">connecting</div>
+    <div class="cloud pill" id="speed" hidden></div>
+  </div>
+  <div class="group controls">
+    <div class="cloud pill" id="left" hidden></div>
+    <button class="cloud" id="home" title="Go to the home screen">Home</button>
+    <button class="cloud end" id="end" title="End the session and release the Mac">End session</button>
+  </div>
 </header>
 <main>
   <div class="device">
@@ -148,6 +217,14 @@
   let secondsLeft = null;
   let picture = null;   // object URL of the frame on screen
 
+  // Sets a status label's text and tone ("live", "warn" or none).
+  function label(id, text, tone) {
+    const pill = element(id);
+    pill.textContent = text;
+    pill.className = "cloud pill" + (tone ? " " + tone : "");
+    pill.hidden = false;
+  }
+
   async function post(path, body) {
     if (ended) return;
     try {
@@ -166,8 +243,7 @@
     element("veil-title").textContent = title;
     element("veil-text").textContent = text;
     element("veil").hidden = false;
-    element("device").textContent = "ended";
-    element("device").className = "pill";
+    label("device", "ended");
     element("speed").hidden = true;
     element("left").hidden = true;
   }
@@ -182,8 +258,7 @@
         document.documentElement.style.setProperty("--ratio", info.width + " / " + info.height);
       }
       const name = [info.device, info.runtime].filter(Boolean).join(" · ");
-      element("device").textContent = name || "simulator";
-      element("device").className = "pill live";
+      label("device", name || "simulator", "live");
     } catch (error) {
       // Tried again on the next round.
     }
@@ -194,6 +269,9 @@
     while (!ended) {
       try {
         const reply = await fetch(base + "frame?after=" + frame, { cache: "no-store" });
+        // A picture that arrives after the session ended must not undo the
+        // "session ended" message.
+        if (ended) return;
         if (reply.status === 200) {
           frame = Number(reply.headers.get("X-Frame")) || frame + 1;
           const next = URL.createObjectURL(await reply.blob());
@@ -291,7 +369,10 @@
     }, 180);
   });
 
-  element("home").addEventListener("click", () => post("home"));
+  element("home").addEventListener("click", (event) => {
+    event.currentTarget.blur();
+    post("home");
+  });
   element("end").addEventListener("click", async () => {
     await post("stop");
     end("Session ended", "The Mac has been released. You can close this tab.");
@@ -299,17 +380,14 @@
 
   setInterval(() => {
     if (ended) return;
-    element("speed").textContent = shown + " fps";
-    element("speed").hidden = false;
+    // The speed means nothing until the first picture has arrived.
+    if (frame > 0) label("speed", shown + " fps");
     shown = 0;
     if (secondsLeft !== null) {
       secondsLeft = Math.max(0, secondsLeft - 1);
       const minutes = Math.floor(secondsLeft / 60);
       const seconds = String(secondsLeft % 60).padStart(2, "0");
-      const left = element("left");
-      left.textContent = minutes + ":" + seconds + " left";
-      left.className = secondsLeft < 60 ? "pill warn" : "pill";
-      left.hidden = false;
+      label("left", minutes + ":" + seconds + " left", secondsLeft < 60 ? "warn" : "");
     }
   }, 1000);
   setInterval(() => { if (!ended) loadInfo(); }, 15000);

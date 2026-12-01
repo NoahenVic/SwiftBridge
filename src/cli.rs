@@ -17,7 +17,6 @@ fn styles() -> Styles {
 #[derive(Parser)]
 #[command(
     name = "swiftbridge",
-    bin_name = "swiftbridge",
     version,
     about = "Build native iOS apps from Windows, on GitHub's macOS runners.",
     styles = styles(),

@@ -136,15 +136,16 @@ fn session(
     };
     if let Watched::Finished(_) = watched {
         live.set_message("Reading the log");
-        let (lines, _) = build::failure_report(&build::failed_log(slug, run));
+        let (lines, _) = build::explain_failure(slug, run);
+        let detail = if lines.is_empty() {
+            "No reason was given; the link below has the full run"
+        } else {
+            "The reason is shown above"
+        };
         for line in lines {
             live.println(line);
         }
-        live.finish(
-            Mood::Failure,
-            "The session could not start",
-            "The reason is shown above",
-        );
+        live.finish(Mood::Failure, "The session could not start", detail);
         println!();
         println!("  {}", style(&run.url).dim());
         println!();
@@ -428,6 +429,15 @@ struct Viewer {
     failures: AtomicU32,
 }
 
+/// The viewer page. When working on its design, set `SWIFTBRIDGE_VIEWER` to
+/// a file and that file is served instead, so a reload shows each change
+/// without rebuilding or starting a new session.
+fn viewer_page() -> Vec<u8> {
+    std::env::var_os("SWIFTBRIDGE_VIEWER")
+        .and_then(|path| fs::read(path).ok())
+        .unwrap_or_else(|| VIEWER.as_bytes().to_vec())
+}
+
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("header is plain text")
 }
@@ -469,8 +479,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
 
     let reply = match (&method, path) {
         (Method::Get, "") => {
-            let page = VIEWER.as_bytes().to_vec();
-            return send(request, 200, "text/html; charset=utf-8", page, None);
+            return send(request, 200, "text/html; charset=utf-8", viewer_page(), None);
         }
         (Method::Get, "info") => viewer.remote.get("/info"),
         (Method::Get, "frame") => {

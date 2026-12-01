@@ -250,9 +250,10 @@ impl Region {
 /// Shown when the CLI runs without a command and nobody is at the keyboard.
 pub fn overview() {
     println!(
-        "  {}  swiftbridge {}",
+        "  {}  swiftbridge {}   {}",
         style("Usage").bold(),
-        style("<command>").dim()
+        style("<command>").dim(),
+        style("or the short name: sb <command>").dim()
     );
 
     section("Commands");

@@ -574,15 +574,16 @@ fn fail(
     live: Live,
 ) -> Result<()> {
     live.set_message("Reading the build log");
-    let (lines, errors) = failure_report(&failed_log(slug, run));
-    for line in lines {
-        live.println(line);
-    }
+    let (lines, errors) = explain_failure(slug, run);
     let detail = match errors {
-        0 => "The end of the log is shown above".to_string(),
+        0 if lines.is_empty() => "No reason was given; the link below has the full run".to_string(),
+        0 => "The reason is shown above".to_string(),
         1 => "1 error, shown above".to_string(),
         n => format!("{n} errors, shown above"),
     };
+    for line in lines {
+        live.println(line);
+    }
     live.finish(Mood::Failure, "Build failed", &detail);
 
     println!();
@@ -648,7 +649,7 @@ pub(crate) fn open(target: &std::ffi::OsStr) {
 }
 
 /// Fetches the log of the steps that failed. Empty when it cannot be read.
-pub(crate) fn failed_log(slug: &str, run: &Run) -> String {
+fn failed_log(slug: &str, run: &Run) -> String {
     // The log can take a few seconds to become available after the job ends.
     for attempt in 0..4 {
         if attempt > 0 {
@@ -668,9 +669,50 @@ pub(crate) fn failed_log(slug: &str, run: &Run) -> String {
     String::new()
 }
 
+/// Explains a failed run in lines to show, and counts the compiler errors.
+///
+/// Usually the explanation is in the log. A run can also fail before it has
+/// one, for instance when GitHub has no runner free, and then GitHub's own
+/// notes on the run are the only explanation there is.
+pub(crate) fn explain_failure(slug: &str, run: &Run) -> (Vec<String>, usize) {
+    let (mut lines, errors) = failure_report(&failed_log(slug, run));
+    if lines.is_empty() {
+        let notes = run_notes(slug, run);
+        if !notes.is_empty() {
+            lines.push(String::new());
+            lines.push(format!("  {}", style("GitHub says").bold()));
+            lines.extend(notes.iter().map(|note| format!("    {note}")));
+        }
+    }
+    (lines, errors)
+}
+
+/// The messages GitHub attached to a run's jobs, without repeats.
+fn run_notes(slug: &str, run: &Run) -> Vec<String> {
+    let Ok(jobs) = api(&format!("repos/{slug}/actions/runs/{}/jobs", run.id)) else {
+        return Vec::new();
+    };
+    let mut notes: Vec<String> = Vec::new();
+    for job in jobs["jobs"].as_array().into_iter().flatten() {
+        let Some(id) = job["id"].as_u64() else {
+            continue;
+        };
+        let Ok(list) = api(&format!("repos/{slug}/check-runs/{id}/annotations")) else {
+            continue;
+        };
+        for note in list.as_array().into_iter().flatten() {
+            let message = note["message"].as_str().unwrap_or_default().trim();
+            if !message.is_empty() && !notes.iter().any(|seen| seen == message) {
+                notes.push(message.to_string());
+            }
+        }
+    }
+    notes
+}
+
 /// Turns a failed run's log into lines to show: the compiler errors if there
 /// are any, otherwise the end of the log. Also returns the number of errors.
-pub(crate) fn failure_report(log: &str) -> (Vec<String>, usize) {
+fn failure_report(log: &str) -> (Vec<String>, usize) {
     let lines: Vec<&str> = log
         .lines()
         .map(log_message)

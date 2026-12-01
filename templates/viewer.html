@@ -128,18 +128,32 @@
     background: #05070c;
     box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35), 0 26px 60px rgba(4, 36, 92, 0.5);
   }
-  .device img {
-    display: block;
+  /* The simulator's screen. It shows single pictures in the image, or video
+     in the canvas on top of it, and takes the clicks for both. */
+  .glass {
+    position: relative;
     width: 100%;
     height: 100%;
     border-radius: 44px;
+    overflow: hidden;
     background: #000;
-    /* Hides the alt text that shows before the first picture arrives. */
-    color: transparent;
     cursor: pointer;
     touch-action: none;
+  }
+  .glass img,
+  .glass canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  .glass img {
+    /* Hides the alt text that shows before the first picture arrives. */
+    color: transparent;
     -webkit-user-drag: none;
   }
+  .glass canvas { position: absolute; inset: 0; }
+  .glass canvas[hidden] { display: none; }
   .veil {
     position: absolute;
     inset: 10px;
@@ -195,7 +209,10 @@
 </header>
 <main>
   <div class="device">
-    <img id="screen" alt="The iOS Simulator's screen" draggable="false">
+    <div class="glass" id="surface">
+      <img id="screen" alt="The iOS Simulator's screen" draggable="false">
+      <canvas id="video" hidden></canvas>
+    </div>
     <div class="veil" id="veil">
       <strong id="veil-title">Connecting to the simulator</strong>
       <span id="veil-text">The first picture can take a few seconds.</span>
@@ -208,6 +225,8 @@
   const base = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
   const element = (id) => document.getElementById(id);
   const screen = element("screen");
+  const surface = element("surface");
+  const canvas = element("video");
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   let info = null;      // the simulator's size in points, and its name
@@ -216,6 +235,7 @@
   let shown = 0;        // frames shown since the speed was last measured
   let secondsLeft = null;
   let picture = null;   // object URL of the frame on screen
+  let videoLive = false; // true while video frames are arriving and showing
 
   // Sets a status label's text and tone ("live", "warn" or none).
   function label(id, text, tone) {
@@ -264,9 +284,15 @@
     }
   }
 
+  // Single pictures, asked for one at a time. This is what shows until video
+  // starts, and what the viewer falls back to if video stops.
   async function watchScreen() {
     let failures = 0;
     while (!ended) {
+      if (videoLive) {
+        await sleep(400);
+        continue;
+      }
       try {
         const reply = await fetch(base + "frame?after=" + frame, { cache: "no-store" });
         // A picture that arrives after the session ended must not undo the
@@ -297,9 +323,75 @@
     }
   }
 
+  // Video: H.264 pushed over a WebSocket and decoded by the browser. Each
+  // message is one frame: a byte that is 1 for a key frame, eight bytes of
+  // time, then the data. A text message first names the codec.
+  function watchVideo() {
+    if (ended || !("VideoDecoder" in window)) return;
+    const address = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base + "video";
+    const socket = new WebSocket(address);
+    socket.binaryType = "arraybuffer";
+    const paint = canvas.getContext("2d");
+    let decoder = null;
+    let needKey = true;   // decoding can only start, or resume, at a key frame
+
+    const stop = () => {
+      videoLive = false;
+      canvas.hidden = true;
+      if (decoder && decoder.state !== "closed") decoder.close();
+      decoder = null;
+    };
+
+    socket.onmessage = (event) => {
+      if (typeof event.data === "string") {
+        if (decoder && decoder.state !== "closed") decoder.close();
+        decoder = new VideoDecoder({
+          output: (image) => {
+            if (canvas.width !== image.displayWidth || canvas.height !== image.displayHeight) {
+              canvas.width = image.displayWidth;
+              canvas.height = image.displayHeight;
+            }
+            paint.drawImage(image, 0, 0);
+            image.close();
+            shown += 1;
+            if (!videoLive && !ended) {
+              videoLive = true;
+              canvas.hidden = false;
+              element("veil").hidden = true;
+            }
+          },
+          error: () => socket.close(),
+        });
+        decoder.configure({ codec: JSON.parse(event.data).codec, optimizeForLatency: true });
+        needKey = true;
+        return;
+      }
+      if (!decoder || decoder.state !== "configured") return;
+      const key = new DataView(event.data).getUint8(0) === 1;
+      // If the decoder is seconds behind, drop frames until the next key
+      // frame rather than showing the simulator later and later. A short
+      // queue is normal: a viewer that joins is sent a burst to catch up
+      // with, and the decoder works through that faster than it arrives.
+      if (decoder.decodeQueueSize > 120) needKey = true;
+      if (needKey && !key) return;
+      needKey = false;
+      decoder.decode(new EncodedVideoChunk({
+        type: key ? "key" : "delta",
+        timestamp: Number(new DataView(event.data).getBigUint64(1)),
+        data: new Uint8Array(event.data, 9),
+      }));
+    };
+    socket.onclose = () => {
+      stop();
+      // Video may simply not be ready yet, so keep trying quietly.
+      if (!ended) setTimeout(watchVideo, 4000);
+    };
+    socket.onerror = () => socket.close();
+  }
+
   // Turns a mouse position into a point on the simulator's screen.
   function point(event) {
-    const box = screen.getBoundingClientRect();
+    const box = surface.getBoundingClientRect();
     const clamp = (value, max) => Math.min(Math.max(value, 0), max);
     return {
       x: clamp(((event.clientX - box.left) * info.width) / box.width, info.width),
@@ -308,13 +400,13 @@
   }
 
   let press = null;
-  screen.addEventListener("pointerdown", (event) => {
+  surface.addEventListener("pointerdown", (event) => {
     if (!info || ended) return;
     event.preventDefault();
-    screen.setPointerCapture(event.pointerId);
+    surface.setPointerCapture(event.pointerId);
     press = { at: point(event), time: performance.now() };
   });
-  screen.addEventListener("pointerup", (event) => {
+  surface.addEventListener("pointerup", (event) => {
     if (!press) return;
     const from = press.at;
     const to = point(event);
@@ -329,12 +421,12 @@
       });
     }
   });
-  screen.addEventListener("pointercancel", () => { press = null; });
+  surface.addEventListener("pointercancel", () => { press = null; });
 
   // Scrolling becomes one swipe once the wheel has stopped turning.
   let wheel = 0;
   let wheelTimer = null;
-  screen.addEventListener("wheel", (event) => {
+  surface.addEventListener("wheel", (event) => {
     if (!info || ended) return;
     event.preventDefault();
     wheel += event.deltaY;
@@ -381,7 +473,7 @@
   setInterval(() => {
     if (ended) return;
     // The speed means nothing until the first picture has arrived.
-    if (frame > 0) label("speed", shown + " fps");
+    if (frame > 0 || videoLive) label("speed", shown + " fps" + (videoLive ? " · video" : ""));
     shown = 0;
     if (secondsLeft !== null) {
       secondsLeft = Math.max(0, secondsLeft - 1);
@@ -392,7 +484,10 @@
   }, 1000);
   setInterval(() => { if (!ended) loadInfo(); }, 15000);
 
-  loadInfo().then(watchScreen);
+  loadInfo().then(() => {
+    watchScreen();
+    watchVideo();
+  });
 </script>
 </body>
 </html>

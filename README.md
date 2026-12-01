@@ -76,8 +76,14 @@ zipped `.app`, and a small `build.json` describing the simulator and toolchain.
 
 `swiftbridge sim` builds your app, runs it in an iOS Simulator on the runner and
 opens a viewer in your browser. Click to tap, drag to swipe, type to use the
-keyboard. It is a proof of concept: expect a few frames a second, a short
-delay, and several minutes of start-up.
+keyboard. It is a proof of concept: expect around 20 frames a second, about a
+second between a tap and seeing its result, and several minutes of start-up.
+
+The picture is H.264 video. The runner encodes it with ffmpeg, it travels over a
+WebSocket, and the browser decodes it with WebCodecs. Until the video starts,
+and whenever it is unavailable, the viewer shows single pictures instead.
+Everything on the runner uses public tools, so an Xcode update should not
+break it.
 
 How it stays private:
 

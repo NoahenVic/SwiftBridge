@@ -392,6 +392,27 @@ impl Remote {
         })
     }
 
+    /// Opens the agent's video stream, a WebSocket through the same tunnel.
+    fn open_video(
+        &self,
+    ) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>>
+    {
+        use tungstenite::client::IntoClientRequest;
+
+        let address = format!("{}/video", self.base.replacen("https://", "wss://", 1));
+        let mut request = address
+            .into_client_request()
+            .context("the video address is not valid")?;
+        let bearer = self
+            .bearer
+            .parse::<tungstenite::http::HeaderValue>()
+            .context("the session token cannot be sent")?;
+        request.headers_mut().insert("Authorization", bearer);
+        let (socket, _) =
+            tungstenite::connect(request).map_err(|err| anyhow!("no video yet: {err}"))?;
+        Ok(socket)
+    }
+
     /// Waits for the tunnel to start answering, and returns the agent's
     /// description of the simulator.
     fn wait_until_ready(&self) -> Result<Value> {
@@ -481,6 +502,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
         (Method::Get, "") => {
             return send(request, 200, "text/html; charset=utf-8", viewer_page(), None);
         }
+        (Method::Get, "video") => return relay_video(request, viewer),
         (Method::Get, "info") => viewer.remote.get("/info"),
         (Method::Get, "frame") => {
             let after: u64 = query
@@ -528,6 +550,51 @@ fn handle(mut request: Request, viewer: &Viewer) {
             None,
         ),
     }
+}
+
+/// Carries the video from the agent to the viewer page.
+///
+/// The page opens a WebSocket here; this opens one to the agent, with the
+/// session's token, and passes every message along. The page therefore gets
+/// video pushed to it without ever holding the token.
+fn relay_video(request: Request, viewer: &Viewer) {
+    let refuse = |request: Request, status: u16| {
+        send(request, status, "text/plain", b"no video".to_vec(), None)
+    };
+    let key = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Sec-WebSocket-Key"))
+        .map(|h| h.value.as_str().to_string());
+    let Some(key) = key else {
+        return refuse(request, 400);
+    };
+    // Connect to the agent first, so the page is only told "yes" when there
+    // is video to give it. Until then it keeps asking for single pictures.
+    let Ok(mut agent) = viewer.remote.open_video() else {
+        return refuse(request, 502);
+    };
+
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let response = Response::empty(101).with_header(header("Sec-WebSocket-Accept", &accept));
+    let stream = request.upgrade("websocket", response);
+    let mut page =
+        tungstenite::WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
+
+    while !viewer.ended.load(Ordering::Relaxed) {
+        match agent.read() {
+            Ok(message) if message.is_binary() || message.is_text() => {
+                if page.send(message).is_err() {
+                    break;
+                }
+            }
+            Ok(message) if message.is_close() => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = page.close(None);
+    let _ = agent.close(None);
 }
 
 #[cfg(test)]

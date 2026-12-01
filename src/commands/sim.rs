@@ -97,25 +97,47 @@ pub fn run(args: SimArgs) -> Result<()> {
         format!("runner={}", cfg.build.runner),
         format!("minutes={minutes}"),
     ];
-    let run = build::dispatch(&slug, &branch, WORKFLOW, &fields, "simulator session", "Session")?;
+    let mut attempt = 1;
+    loop {
+        let run =
+            build::dispatch(&slug, &branch, WORKFLOW, &fields, "simulator session", "Session")?;
 
-    // However this ends, the Mac must be released and the token removed.
-    let release = {
-        let (slug, id) = (slug.clone(), run.id.clone());
-        move |cancel: bool| release(&slug, &id, cancel)
-    };
-    {
-        let release = release.clone();
-        ui::set_interrupt_hook(Some(Box::new(move || release(true))));
+        // However this ends, the Mac must be released and the token removed.
+        {
+            let (slug, id) = (slug.clone(), run.id.clone());
+            ui::set_interrupt_hook(Some(Box::new(move || release(&slug, &id, true))));
+        }
+        let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
+        let may_retry = attempt < build::RUNNER_ATTEMPTS;
+        let result = session(&dir, &slug, &run, &token, &args, live, may_retry);
+        ui::set_interrupt_hook(None);
+
+        // GitHub sometimes has no Mac to give. The token is still in place,
+        // so the session can simply be asked for again.
+        if matches!(&result, Err(err) if err.is::<NoRunner>()) {
+            build::announce_retry(attempt);
+            attempt += 1;
+            continue;
+        }
+
+        // A session that was told to stop ends by itself; anything else is
+        // cancelled.
+        release(&slug, &run.id, !matches!(result, Ok(true)));
+        return result.map(|_| ());
     }
-    let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
-    let result = session(&dir, &slug, &run, &token, &args, live);
-    ui::set_interrupt_hook(None);
-
-    // A session that was told to stop ends by itself; anything else is cancelled.
-    release(!matches!(result, Ok(true)));
-    result.map(|_| ())
 }
+
+/// The session failed only because GitHub gave it no runner.
+#[derive(Debug)]
+struct NoRunner;
+
+impl std::fmt::Display for NoRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub had no macOS runner free")
+    }
+}
+
+impl std::error::Error for NoRunner {}
 
 /// Runs the session from the runner starting up to the viewer closing.
 /// Returns whether the agent confirmed that it stopped.
@@ -126,6 +148,7 @@ fn session(
     token: &str,
     args: &SimArgs,
     live: Live,
+    may_retry: bool,
 ) -> Result<bool> {
     let watched = match build::watch(slug, run, &live, Some(OPEN_STEP)) {
         Ok(watched) => watched,
@@ -135,6 +158,10 @@ fn session(
         }
     };
     if let Watched::Finished(_) = watched {
+        if may_retry && build::had_no_runner(slug, run) {
+            live.clear();
+            return Err(anyhow::Error::new(NoRunner));
+        }
         live.set_message("Reading the log");
         let (lines, _) = build::explain_failure(slug, run);
         let detail = if lines.is_empty() {
@@ -523,7 +550,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
             viewer.ended.store(true, Ordering::Relaxed);
             return send(request, 200, "application/json", b"{}".to_vec(), None);
         }
-        (Method::Post, "tap" | "swipe" | "type" | "home") => {
+        (Method::Post, "tap" | "swipe" | "type" | "home" | "tune") => {
             let mut body = Vec::new();
             let read = request
                 .as_reader()

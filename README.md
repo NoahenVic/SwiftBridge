@@ -76,8 +76,9 @@ zipped `.app`, and a small `build.json` describing the simulator and toolchain.
 
 `swiftbridge sim` builds your app, runs it in an iOS Simulator on the runner and
 opens a viewer in your browser. Click to tap, drag to swipe, type to use the
-keyboard. It is a proof of concept: expect around 20 frames a second, about a
+keyboard. It is a proof of concept: expect 20 to 27 frames a second, about a
 second between a tap and seeing its result, and several minutes of start-up.
+If GitHub has no Mac free, the session is asked for again, up to three times.
 
 The picture is H.264 video. The runner encodes it with ffmpeg, it travels over a
 WebSocket, and the browser decodes it with WebCodecs. Until the video starts,
@@ -136,6 +137,11 @@ same code as the CLI ([src/mascot.rs](src/mascot.rs)).
 To restyle the simulator viewer, point `SWIFTBRIDGE_VIEWER` at
 `templates/viewer.html` before running `swiftbridge sim`. The session then
 serves that file from disk, so reloading the page shows each change.
+
+To study the video's frame rate, read `info` from the viewer's address during
+a session: it reports how many pictures a second WebDriverAgent delivers and
+how many video frames leave the encoder. Posting `rate`, `scale` or `quality`
+to `tune` changes how the screen is captured without restarting the session.
 
 To see the build animation without spending GitHub Actions minutes, play a
 pretend build:

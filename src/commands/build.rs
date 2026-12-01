@@ -74,26 +74,38 @@ pub fn run(args: BuildArgs) -> Result<()> {
         format!("device={device}"),
         format!("runner={}", cfg.build.runner),
     ];
-    let run = dispatch(&slug, &branch, WORKFLOW, &fields, "build", "Build")?;
+    let mut attempt = 1;
+    let (run, live, conclusion) = loop {
+        let run = dispatch(&slug, &branch, WORKFLOW, &fields, "build", "Build")?;
 
-    // From here the mascot keeps the user company: amber while the build
-    // waits in GitHub's queue, blue once a Mac has picked it up.
-    let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
+        // From here the mascot keeps the user company: amber while the build
+        // waits in GitHub's queue, blue once a Mac has picked it up.
+        let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
 
-    // Leaving with Ctrl+C does not stop the runner, so say how to.
-    ui::set_interrupt_note(Some(format!(
-        "The build keeps running on GitHub. To stop it:\ngh run cancel {} --repo {slug}",
-        run.id
-    )));
-    let watched = watch(&slug, &run, &live, None);
-    ui::set_interrupt_note(None);
-    let conclusion = match watched {
-        Ok(Watched::Finished(conclusion)) => conclusion,
-        Ok(Watched::Reached) => unreachable!("no step was given to wait for"),
-        Err(err) => {
+        // Leaving with Ctrl+C does not stop the runner, so say how to.
+        ui::set_interrupt_note(Some(format!(
+            "The build keeps running on GitHub. To stop it:\ngh run cancel {} --repo {slug}",
+            run.id
+        )));
+        let watched = watch(&slug, &run, &live, None);
+        ui::set_interrupt_note(None);
+        let conclusion = match watched {
+            Ok(Watched::Finished(conclusion)) => conclusion,
+            Ok(Watched::Reached) => unreachable!("no step was given to wait for"),
+            Err(err) => {
+                live.clear();
+                return Err(err);
+            }
+        };
+
+        let failed = conclusion != "success" && conclusion != "cancelled";
+        if failed && attempt < RUNNER_ATTEMPTS && had_no_runner(&slug, &run) {
             live.clear();
-            return Err(err);
+            announce_retry(attempt);
+            attempt += 1;
+            continue;
         }
+        break (run, live, conclusion);
     };
     let total = started.elapsed().as_secs();
 
@@ -685,6 +697,26 @@ pub(crate) fn explain_failure(slug: &str, run: &Run) -> (Vec<String>, usize) {
         }
     }
     (lines, errors)
+}
+
+/// How many times a run is started before giving up, when GitHub has no
+/// macOS runner to give it. Each attempt can wait a quarter of an hour.
+pub(crate) const RUNNER_ATTEMPTS: u32 = 3;
+
+/// True when the run failed because GitHub never gave it a runner. That says
+/// nothing about the project, so it is worth simply trying again.
+pub(crate) fn had_no_runner(slug: &str, run: &Run) -> bool {
+    run_notes(slug, run)
+        .iter()
+        .any(|note| note.contains("not acquired by Runner"))
+}
+
+/// Tells the user that a run is being started again for want of a runner.
+pub(crate) fn announce_retry(attempt: u32) {
+    ui::warn(format!(
+        "GitHub had no Mac free. Trying again (attempt {} of {RUNNER_ATTEMPTS}).",
+        attempt + 1
+    ));
 }
 
 /// The messages GitHub attached to a run's jobs, without repeats.

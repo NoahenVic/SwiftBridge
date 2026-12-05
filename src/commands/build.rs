@@ -227,6 +227,20 @@ pub(crate) fn parse_slug(url: &str) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
+/// The repository and run that a line of this program's output names, as in
+/// "Build #5 started  https://github.com/owner/name/actions/runs/123".
+pub(crate) fn run_in(line: &str) -> Option<(String, String)> {
+    let rest = line.split_once("https://github.com/")?.1;
+    let (slug, id) = rest.split_once("/actions/runs/")?;
+    let id: String = id.chars().take_while(char::is_ascii_digit).collect();
+    let mut parts = slug.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if owner.is_empty() || name.is_empty() || parts.next().is_some() || id.is_empty() {
+        return None;
+    }
+    Some((slug.to_string(), id))
+}
+
 /// Commits any local changes and pushes them. Returns the branch name.
 pub(crate) fn sync_source(dir: &Path) -> Result<String> {
     let bar = ui::spinner("Syncing source");
@@ -828,6 +842,16 @@ fn strip_workspace(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_repository_and_run_from_a_line_of_output() {
+        let line = "  ✓ Session #25 started  https://github.com/octo/MyApp/actions/runs/47537326953";
+        assert_eq!(run_in(line), Some(("octo/MyApp".to_string(), "47537326953".to_string())));
+        assert_eq!(run_in("  ✓ Source synced  no local changes · main@1a2b3c4"), None);
+        assert_eq!(run_in("https://github.com/octo/MyApp/actions/runs/"), None);
+        assert_eq!(run_in("https://github.com/octo/actions/runs/12"), None);
+        assert_eq!(run_in("https://github.com/octo/MyApp/extra/actions/runs/12"), None);
+    }
 
     #[test]
     fn reads_owner_and_name_from_remote_addresses() {

@@ -65,7 +65,10 @@ const LOST_AFTER: Duration = Duration::from_secs(240);
 const SLOW_AFTER: Duration = Duration::from_secs(8);
 /// What the viewer page is answered when the Mac did not answer. The page
 /// takes it to mean "out of reach for now", and keeps asking.
-const AWAY: u16 = 504;
+pub(crate) const AWAY: u16 = 504;
+/// How the line that says where the viewer is begins. `swiftbridge mcp` runs
+/// this command and reads the address from that line.
+const VIEWER_LABEL: &str = "Viewer  ";
 /// How often the project is checked for changes while a session is open.
 const WATCH_EVERY: Duration = Duration::from_millis(1200);
 /// Time an editor is given to finish saving before a change is sent.
@@ -254,7 +257,7 @@ fn session(
     if let Some(note) = device::mismatch(wanted, info["device"].as_str()) {
         live.println(format!("  {} {note}", style("!").yellow().bold()));
     }
-    live.println(ui::info_line(format!("Viewer  {address}")));
+    live.println(viewer_line(&address));
     live.println(format!(
         "    {}",
         style("End it from the viewer, or press Ctrl+C here.").dim()
@@ -333,6 +336,23 @@ fn session(
     Ok(stopped)
 }
 
+/// The line that says where the viewer is.
+fn viewer_line(address: &str) -> String {
+    ui::info_line(format!("{VIEWER_LABEL}{address}"))
+}
+
+/// The viewer's address, when `line` is the one that gives it. Only an
+/// address on this machine, with a key, counts.
+pub(crate) fn viewer_in(line: &str) -> Option<&str> {
+    let address = line.split_once(VIEWER_LABEL)?.1.trim();
+    let rest = address.strip_prefix("http://127.0.0.1:")?;
+    let (port, key) = rest.strip_suffix('/')?.split_once('/')?;
+    let valid = port.parse::<u16>().is_ok()
+        && !key.is_empty()
+        && key.chars().all(|c| c.is_ascii_hexdigit());
+    valid.then_some(address)
+}
+
 /// What the source watcher tells the session's main loop.
 enum Update {
     /// A line to keep on screen.
@@ -399,24 +419,83 @@ fn watch_source(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sende
 /// Sends the project's changes to the session and waits for the app to be
 /// rebuilt there. Returns whether the new code built.
 fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Update>) -> Result<bool> {
+    let going = || watching.load(Ordering::Relaxed);
+    let doing = |what: &str| {
+        let _ = tell.send(Update::Busy(Some(what.to_string())));
+    };
+    let Some(rebuilt) = send_changes(dir, remote, &going, &doing)? else {
+        return Ok(true);
+    };
+
+    let detail = style(rebuilt.what()).dim();
+    if rebuilt.errors.is_empty() {
+        let _ = tell.send(Update::Line(ui::ok_line(format!(
+            "App updated in {}  {detail}",
+            ui::duration(rebuilt.seconds),
+        ))));
+        return Ok(true);
+    }
+    let _ = tell.send(Update::Line(ui::fail_line(format!(
+        "Your change did not build  {detail}"
+    ))));
+    for line in &rebuilt.errors {
+        let _ = tell.send(Update::Line(format!("    {}", style(line).dim())));
+    }
+    Ok(false)
+}
+
+/// How a rebuild inside a session went.
+pub(crate) struct Rebuilt {
+    pub(crate) branch: String,
+    pub(crate) sha: String,
+    /// How many files had changed.
+    pub(crate) changed: usize,
+    /// Why the new code did not build. Empty when it did.
+    pub(crate) errors: Vec<String>,
+    /// How long it took, from sending the changes to the app starting again.
+    pub(crate) seconds: u64,
+}
+
+impl Rebuilt {
+    /// What was built, as in "2 files changed · main@1a2b3c4".
+    pub(crate) fn what(&self) -> String {
+        let files = match self.changed {
+            1 => "1 file changed".to_string(),
+            n => format!("{n} files changed"),
+        };
+        format!("{files} · {}@{}", self.branch, self.sha)
+    }
+}
+
+/// Commits and pushes the project's changes, asks the session to rebuild the
+/// app from them and waits until it has. `going` says whether the result is
+/// still wanted, and `doing` is told what is happening. Returns `None` when
+/// the result stopped being wanted before the rebuild was done.
+pub(crate) fn send_changes(
+    dir: &Path,
+    agent: &dyn Ask,
+    going: &dyn Fn() -> bool,
+    doing: &dyn Fn(&str),
+) -> Result<Option<Rebuilt>> {
     let began = Instant::now();
-    let _ = tell.send(Update::Busy(Some("Sending your changes".to_string())));
+    doing("Sending your changes");
     let (branch, sha, changed) = build::commit_and_push(dir)?;
 
     // The Mac can be out of reach for a moment, and the change is already on
     // GitHub by now, so it is asked until it answers.
     let asked = Instant::now();
     let reply = loop {
-        match remote.post("/reload", b"{}") {
-            Ok(reply) => break reply,
+        match agent.post("/reload", b"{}") {
+            Ok(reply) if reply.status != AWAY => break reply,
             Err(err) if asked.elapsed() >= LOST_AFTER => return Err(err),
-            Err(_) => {
-                if !watching.load(Ordering::Relaxed) {
-                    return Ok(true);
+            Ok(_) if asked.elapsed() >= LOST_AFTER => {
+                bail!("the simulator is not reachable")
+            }
+            _ => {
+                if !going() {
+                    return Ok(None);
                 }
-                let _ = tell.send(Update::Busy(Some(
-                    "Waiting for the Mac to take your changes".to_string(),
-                )));
+                doing("Waiting for the Mac to take your changes");
                 thread::sleep(Duration::from_secs(2));
             }
         }
@@ -430,60 +509,55 @@ fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Upd
         .unwrap_or(0);
 
     let report = loop {
-        if !watching.load(Ordering::Relaxed) {
-            return Ok(true);
+        if !going() {
+            return Ok(None);
         }
         if began.elapsed() > REBUILD_LIMIT {
             bail!("the rebuild did not finish");
         }
         thread::sleep(Duration::from_millis(600));
-        let Ok(reply) = remote.get("/info") else {
+        let Ok(reply) = agent.get("/info") else {
             continue;
         };
         let Ok(info) = serde_json::from_slice::<Value>(&reply.body) else {
             continue;
         };
         let report = info["build"].clone();
+        if !report.is_object() {
+            continue;
+        }
         if report["finished"].as_u64().unwrap_or(0) >= number {
             break report;
         }
         let stage = report["stage"].as_str().unwrap_or_default();
-        let doing = if stage.is_empty() { "Rebuilding" } else { stage };
-        let _ = tell.send(Update::Busy(Some(format!("Rebuilding  ·  {doing}"))));
+        let stage = if stage.is_empty() { "Rebuilding" } else { stage };
+        doing(&format!("Rebuilding  ·  {stage}"));
     };
 
-    let what = match changed {
-        1 => "1 file changed".to_string(),
-        n => format!("{n} files changed"),
-    };
-    let errors: Vec<&str> = report["errors"]
+    let errors = report["errors"]
         .as_array()
-        .map(|lines| lines.iter().filter_map(Value::as_str).collect())
+        .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    if errors.is_empty() {
-        let _ = tell.send(Update::Line(ui::ok_line(format!(
-            "App updated in {}  {}",
-            ui::duration(began.elapsed().as_secs()),
-            style(format!("{what} · {branch}@{sha}")).dim()
-        ))));
-        return Ok(true);
-    }
-    let _ = tell.send(Update::Line(ui::fail_line(format!(
-        "Your change did not build  {}",
-        style(format!("{what} · {branch}@{sha}")).dim()
-    ))));
-    for line in errors {
-        let _ = tell.send(Update::Line(format!("    {}", style(line).dim())));
-    }
-    Ok(false)
+    Ok(Some(Rebuilt {
+        branch,
+        sha,
+        changed,
+        errors,
+        seconds: began.elapsed().as_secs(),
+    }))
 }
 
 /// Releases the runner and removes the session's secret. Errors are ignored:
 /// this is best effort, and the session also ends by itself after its time.
-fn release(slug: &str, run_id: &str, cancel: bool) {
+pub(crate) fn release(slug: &str, run_id: &str, cancel: bool) {
     if cancel {
         let _ = proc::exec("gh", &["run", "cancel", run_id, "--repo", slug], None);
     }
+    forget_token(slug);
+}
+
+/// Removes the session's secret from the repository.
+pub(crate) fn forget_token(slug: &str) {
     let _ = proc::exec("gh", &["secret", "delete", SECRET, "--repo", slug], None);
 }
 
@@ -571,11 +645,29 @@ fn is_tunnel_address(address: &str) -> bool {
 }
 
 /// A reply from the agent, passed on to the viewer page.
-struct Reply {
-    status: u16,
-    kind: String,
-    frame: Option<String>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) kind: String,
+    pub(crate) frame: Option<String>,
+    pub(crate) body: Vec<u8>,
+}
+
+/// A way to ask the session's agent something: through the tunnel, as this
+/// command does, or through the viewer that this command serves, as
+/// `swiftbridge mcp` does.
+pub(crate) trait Ask {
+    fn get(&self, path: &str) -> Result<Reply>;
+    fn post(&self, path: &str, body: &[u8]) -> Result<Reply>;
+}
+
+impl Ask for Remote {
+    fn get(&self, path: &str) -> Result<Reply> {
+        Remote::get(self, path)
+    }
+
+    fn post(&self, path: &str, body: &[u8]) -> Result<Reply> {
+        Remote::post(self, path, body)
+    }
 }
 
 /// The agent on the runner, reached through the tunnel.
@@ -1003,6 +1095,31 @@ mod tests {
         assert!(!is_tunnel_address("https://a.trycloudflare.com/path"));
         assert!(!is_tunnel_address("https://a.trycloudflare.com.evil.example"));
         assert!(!is_tunnel_address("https://user@a.trycloudflare.com"));
+    }
+
+    #[test]
+    fn the_viewer_line_gives_its_address_back() {
+        let address = "http://127.0.0.1:62647/279a8a12eea1e488f08e19b4/";
+        assert_eq!(viewer_in(&viewer_line(address)), Some(address));
+        // Nothing but a keyed address on this machine is taken for one.
+        assert_eq!(viewer_in("  \u{203a} Viewer  http://127.0.0.1:62647/"), None);
+        assert_eq!(viewer_in("  \u{203a} Viewer  http://example.com:80/abc/"), None);
+        assert_eq!(viewer_in("  \u{203a} Viewer  http://127.0.0.1:80/not-hex/"), None);
+        assert_eq!(viewer_in("  \u{2713} Simulator ready  iPhone 17 Pro"), None);
+    }
+
+    #[test]
+    fn a_rebuild_says_what_it_was_built_from() {
+        let mut rebuilt = Rebuilt {
+            branch: "main".to_string(),
+            sha: "1a2b3c4".to_string(),
+            changed: 1,
+            errors: Vec::new(),
+            seconds: 12,
+        };
+        assert_eq!(rebuilt.what(), "1 file changed \u{b7} main@1a2b3c4");
+        rebuilt.changed = 3;
+        assert_eq!(rebuilt.what(), "3 files changed \u{b7} main@1a2b3c4");
     }
 
     #[test]

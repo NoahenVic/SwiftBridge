@@ -5,6 +5,32 @@ use anyhow::{anyhow, bail, Result};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set in the environment of the commands that `swiftbridge mcp` starts.
+pub const WINDOWLESS: &str = "SWIFTBRIDGE_WINDOWLESS";
+
+static NO_WINDOWS: AtomicBool = AtomicBool::new(false);
+
+/// Call when this program may be running without a terminal of its own, as
+/// it does when an AI client starts it. On Windows a console program that is
+/// started from one without a console gets a window of its own, which would
+/// flash on screen for every `git` and `gh` this program runs.
+pub fn run_without_windows() {
+    NO_WINDOWS.store(true, Ordering::Relaxed);
+}
+
+/// Keeps a program that is about to be started from opening a window.
+pub fn quiet(cmd: &mut Command) {
+    #[cfg(windows)]
+    if NO_WINDOWS.load(Ordering::Relaxed) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
 
 pub struct Output {
     pub ok: bool,
@@ -23,6 +49,7 @@ pub fn exec(program: &str, args: &[&str], dir: Option<&Path>) -> Result<Output> 
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
+    quiet(&mut cmd);
 
     let out = cmd.output().map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
@@ -47,13 +74,15 @@ pub fn exec(program: &str, args: &[&str], dir: Option<&Path>) -> Result<Output> 
 pub fn exec_with_input(program: &str, args: &[&str], input: &str) -> Result<Output> {
     use std::io::Write;
 
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1");
+    quiet(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|err| anyhow!("could not start `{program}`: {err}"))?;
     if let Some(mut stdin) = child.stdin.take() {

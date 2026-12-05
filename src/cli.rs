@@ -42,6 +42,8 @@ pub enum Command {
     Doctor,
     /// Install the newest version of SwiftBridge
     Update(UpdateArgs),
+    /// Let an AI agent build and drive the simulator (an MCP server)
+    Mcp,
 }
 
 #[derive(Args)]

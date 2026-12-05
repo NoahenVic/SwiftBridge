@@ -9,6 +9,7 @@ mod commands;
 mod config;
 mod live;
 mod mascot;
+mod mcp;
 mod memory;
 mod proc;
 mod ui;
@@ -35,6 +36,10 @@ pub fn run() -> ExitCode {
     // the command line is being read.
     commands::update::recover();
 
+    if std::env::var_os(proc::WINDOWLESS).is_some() {
+        proc::run_without_windows();
+    }
+
     let matches = cli::Cli::command().bin_name(invoked_as()).get_matches();
     let args = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     ui::install_interrupt_handler();
@@ -54,6 +59,7 @@ pub fn run() -> ExitCode {
         Some(cli::Command::Device(args)) => commands::device::run(args),
         Some(cli::Command::Doctor) => commands::doctor::run(),
         Some(cli::Command::Update(args)) => commands::update::run(args),
+        Some(cli::Command::Mcp) => mcp::run(),
     };
 
     match result {

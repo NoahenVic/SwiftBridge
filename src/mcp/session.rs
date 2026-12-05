@@ -1,0 +1,693 @@
+//! A live simulator session, as the server holds it.
+//!
+//! The session itself is `swiftbridge sim`, run beside the server. That
+//! command keeps the session's token and serves the viewer on this machine;
+//! everything here goes through that viewer's address, exactly as the page in
+//! the browser does. So the server never holds the token either.
+
+use super::job::Job;
+use super::picture::Picture;
+use crate::commands::build;
+use crate::commands::sim::{self, Ask, Rebuilt, Reply};
+use crate::{proc, ui};
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How often the Mac is asked how it is. It ends a session that nobody has
+/// asked anything for three minutes, and an agent can think for longer.
+const KEEP_ALIVE: Duration = Duration::from_secs(40);
+/// The longest a fresh picture of the screen is waited for.
+const PICTURE_LIMIT: Duration = Duration::from_secs(25);
+/// The longest `swiftbridge sim` is given to end the session by itself.
+const STOP_LIMIT: Duration = Duration::from_secs(45);
+/// The most text the simulator takes in one go.
+const TEXT_AT_ONCE: usize = 200;
+/// The largest reply read from the viewer; a picture is far smaller.
+const MAX_REPLY: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    /// Waiting for a Mac, or building the app on it.
+    Starting,
+    /// The simulator can be seen and touched.
+    Live,
+    Ended,
+}
+
+pub struct Session {
+    dir: PathBuf,
+    job: Job,
+    screen: OnceLock<Screen>,
+    rebuild: Mutex<Rebuild>,
+}
+
+/// Where a rebuild inside the session stands.
+enum Rebuild {
+    Never,
+    Running { since: Instant, doing: String },
+    Done(Rebuilt),
+    Failed(String),
+}
+
+/// How the last rebuild went, in words.
+pub struct Report {
+    pub text: String,
+    pub failed: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Session {
+    /// Starts `swiftbridge sim` with `args` for the project in `dir`.
+    pub fn start(program: &Path, dir: &Path, args: &[String]) -> Result<Arc<Session>> {
+        let session = Arc::new(Session {
+            dir: dir.to_path_buf(),
+            job: Job::start(program, dir, args)?,
+            screen: OnceLock::new(),
+            rebuild: Mutex::new(Rebuild::Never),
+        });
+        let attending = Arc::clone(&session);
+        thread::spawn(move || attending.attend());
+        Ok(session)
+    }
+
+    /// Waits for the session to open, then keeps it from being closed for
+    /// lack of interest.
+    fn attend(&self) {
+        while self.job.running() && self.screen.get().is_none() {
+            if let Some(address) = self.job.lines().iter().find_map(|line| sim::viewer_in(line)) {
+                let _ = self.screen.set(Screen::new(address));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let Some(screen) = self.screen.get() else {
+            return;
+        };
+        let mut asked: Option<Instant> = None;
+        while self.job.running() {
+            if asked.is_none_or(|at| at.elapsed() >= KEEP_ALIVE) {
+                let _ = screen.learn();
+                asked = Some(Instant::now());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn job(&self) -> &Job {
+        &self.job
+    }
+
+    pub fn phase(&self) -> Phase {
+        if !self.job.running() {
+            Phase::Ended
+        } else if self.screen.get().is_some() {
+            Phase::Live
+        } else {
+            Phase::Starting
+        }
+    }
+
+    /// The simulator's screen, when the session is open.
+    pub fn screen(&self) -> Result<&Screen> {
+        match (self.phase(), self.screen.get()) {
+            (Phase::Live, Some(screen)) => Ok(screen),
+            (Phase::Ended, _) => bail!("The session has ended. Open a new one with sim_start."),
+            _ => bail!("The session is still starting. Call sim_status to wait for it."),
+        }
+    }
+
+    /// What `swiftbridge sim` has printed that is worth passing on.
+    pub fn progress(&self) -> Vec<String> {
+        self.job.lines().into_iter().filter(|line| worth_telling(line)).collect()
+    }
+
+    /// Whether the session ended because something went wrong.
+    pub fn failed(&self) -> bool {
+        self.job.ended() == Some(false)
+    }
+
+    /// The session's state in a few lines.
+    pub fn describe(&self) -> String {
+        match self.phase() {
+            Phase::Starting => format!(
+                "The session is starting ({} so far). This usually takes 3 to 6 minutes: \
+                 GitHub hands out a Mac, which builds the app and starts the simulator. \
+                 Call sim_status to wait for it.\n{}",
+                ui::duration(self.job.age().as_secs()),
+                indented(&self.progress()),
+            ),
+            Phase::Live => {
+                let mut text = "The simulator is live".to_string();
+                if let Some(screen) = self.screen.get() {
+                    // Right after the session opens, the Mac has not been
+                    // asked about itself yet.
+                    if !lock(&screen.facts).known {
+                        let _ = screen.learn();
+                    }
+                    let facts = lock(&screen.facts);
+                    if !facts.device.is_empty() {
+                        text.push_str(&format!(": {}", facts.device));
+                    }
+                    text.push('.');
+                    if let Some(ends) = facts.ends {
+                        let left = ends.saturating_duration_since(Instant::now()).as_secs();
+                        text.push_str(&format!(" It closes by itself in {}.", ui::duration(left)));
+                    }
+                }
+                if let Some(report) = self.rebuild_report() {
+                    text.push('\n');
+                    text.push_str(&report.text);
+                }
+                text
+            }
+            Phase::Ended if self.failed() => {
+                let lines = self.progress();
+                let from = lines.len().saturating_sub(40);
+                format!("The session ended with an error.\n{}", indented(&lines[from..]))
+            }
+            Phase::Ended => "The session has ended and the Mac has been released.".to_string(),
+        }
+    }
+
+    /// Sends the project's changes to the session and has the app rebuilt
+    /// there, on a thread of its own. Does nothing while a rebuild is going.
+    pub fn rebuild(self: &Arc<Self>) -> Result<()> {
+        let screen = self.screen()?.clone();
+        {
+            let mut state = lock(&self.rebuild);
+            if matches!(*state, Rebuild::Running { .. }) {
+                return Ok(());
+            }
+            *state = Rebuild::Running {
+                since: Instant::now(),
+                doing: "Sending your changes".to_string(),
+            };
+        }
+        let session = Arc::clone(self);
+        thread::spawn(move || {
+            let going = || session.job.running();
+            let doing = |what: &str| {
+                if let Rebuild::Running { doing, .. } = &mut *lock(&session.rebuild) {
+                    *doing = what.to_string();
+                }
+            };
+            let result = sim::send_changes(&session.dir, &screen, &going, &doing);
+            *lock(&session.rebuild) = match result {
+                Ok(Some(rebuilt)) => Rebuild::Done(rebuilt),
+                Ok(None) => Rebuild::Failed("the session ended before the rebuild was done".to_string()),
+                Err(err) => Rebuild::Failed(ui::plain(&err)),
+            };
+        });
+        Ok(())
+    }
+
+    pub fn rebuilding(&self) -> bool {
+        matches!(*lock(&self.rebuild), Rebuild::Running { .. })
+    }
+
+    /// How the newest rebuild went or is going, when there has been one.
+    pub fn rebuild_report(&self) -> Option<Report> {
+        let (text, failed) = match &*lock(&self.rebuild) {
+            Rebuild::Never => return None,
+            Rebuild::Running { since, doing } => (
+                format!(
+                    "The app is being rebuilt ({}, {} so far).",
+                    doing.replace("  ·  ", ": "),
+                    ui::duration(since.elapsed().as_secs())
+                ),
+                false,
+            ),
+            Rebuild::Done(rebuilt) if rebuilt.errors.is_empty() && rebuilt.changed == 0 => (
+                format!(
+                    "No files had changed. The simulator runs {}@{}.",
+                    rebuilt.branch, rebuilt.sha
+                ),
+                false,
+            ),
+            Rebuild::Done(rebuilt) if rebuilt.errors.is_empty() => (
+                format!(
+                    "The app was rebuilt and started again in {} ({}).",
+                    ui::duration(rebuilt.seconds),
+                    rebuilt.what()
+                ),
+                false,
+            ),
+            Rebuild::Done(rebuilt) => (
+                format!(
+                    "The change did not build ({}). The app from before is still running.\n{}",
+                    rebuilt.what(),
+                    indented(&rebuilt.errors)
+                ),
+                true,
+            ),
+            Rebuild::Failed(why) => (format!("The simulator could not be updated: {why}"), true),
+        };
+        Some(Report { text, failed })
+    }
+
+    /// Opens the viewer in the user's browser.
+    pub fn open_viewer(&self) -> Result<()> {
+        build::open(self.screen()?.base.as_ref());
+        Ok(())
+    }
+
+    /// Ends the session and says how that went.
+    pub fn end(&self) -> String {
+        if !self.job.running() {
+            return "The session had already ended.".to_string();
+        }
+        // The command ends the session cleanly when its viewer asks it to.
+        if let Some(screen) = self.screen.get() {
+            let _ = screen.post("stop", b"{}");
+            if self.job.wait(STOP_LIMIT).is_some() {
+                return "The session has ended and the Mac has been released.".to_string();
+            }
+        }
+        // Still starting, or not answering: it is stopped from here.
+        self.job.kill();
+        let _ = self.job.wait(Duration::from_secs(5));
+        self.clean_up();
+        "The session was stopped and its run on GitHub cancelled.".to_string()
+    }
+
+    /// Does what `swiftbridge sim` does when it ends: cancels the run and
+    /// removes the session's secret from the repository.
+    fn clean_up(&self) {
+        if let Some((slug, id)) = self.job.lines().iter().find_map(|line| build::run_in(line)) {
+            return sim::release(&slug, &id, true);
+        }
+        // Stopped before a run was known. The secret may be there already.
+        let origin = proc::exec("git", &["remote", "get-url", "origin"], Some(&self.dir));
+        if let Some(slug) = origin.ok().filter(|out| out.ok).and_then(|out| build::parse_slug(&out.stdout)) {
+            sim::forget_token(&slug);
+        }
+    }
+}
+
+/// Lines that are for a person at a terminal, or that give the viewer's
+/// address, are not passed on.
+pub fn worth_telling(line: &str) -> bool {
+    sim::viewer_in(line).is_none() && !line.contains("Ctrl+C") && !line.contains("Save a file")
+}
+
+fn indented(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("  {}", line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What is known about the simulator from the Mac's own description.
+#[derive(Default)]
+struct Facts {
+    known: bool,
+    /// Whether positions are fractions of the picture. Otherwise they are
+    /// the device's points.
+    fractions: bool,
+    /// The device's size in points, for when positions are points.
+    points: (f64, f64),
+    /// As in "iPhone 17 Pro · iOS 26.5 · 3-core Mac".
+    device: String,
+    /// When the session closes by itself.
+    ends: Option<Instant>,
+}
+
+/// The simulator's screen, seen and touched through the viewer's address.
+#[derive(Clone)]
+pub struct Screen {
+    /// The viewer's address, which ends in a slash.
+    base: String,
+    agent: ureq::Agent,
+    facts: Arc<Mutex<Facts>>,
+    /// The size of the picture that positions are given in: the last one
+    /// handed out.
+    shown: Arc<Mutex<Option<(u32, u32)>>>,
+}
+
+impl Ask for Screen {
+    fn get(&self, path: &str) -> Result<Reply> {
+        Self::read(self.agent.get(&self.address(path)).call())
+    }
+
+    fn post(&self, path: &str, body: &[u8]) -> Result<Reply> {
+        Self::read(
+            self.agent
+                .post(&self.address(path))
+                .set("Content-Type", "application/json")
+                .send_bytes(body),
+        )
+    }
+}
+
+impl Screen {
+    pub fn new(address: &str) -> Screen {
+        Screen {
+            base: address.to_string(),
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(5))
+                .timeout(Duration::from_secs(35))
+                .build(),
+            facts: Arc::default(),
+            shown: Arc::default(),
+        }
+    }
+
+    fn address(&self, path: &str) -> String {
+        format!("{}{}", self.base, path.trim_start_matches('/'))
+    }
+
+    fn read(result: std::result::Result<ureq::Response, ureq::Error>) -> Result<Reply> {
+        let response = match result {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => {
+                bail!("the session is not answering: {}", transport.kind())
+            }
+        };
+        let status = response.status();
+        let kind = response.content_type().to_string();
+        let frame = response.header("X-Frame").map(str::to_string);
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_REPLY)
+            .read_to_end(&mut body)
+            .map_err(|_| anyhow!("the session's answer was cut short"))?;
+        Ok(Reply {
+            status,
+            kind,
+            frame,
+            body,
+        })
+    }
+
+    /// Turns the ways the simulator can decline into words.
+    fn accepted(reply: Result<Reply>) -> Result<Reply> {
+        let reply = reply?;
+        match reply.status {
+            200 | 204 => Ok(reply),
+            sim::AWAY => bail!(
+                "The Mac did not answer just now. A small runner can drop out for a minute \
+                 or two; wait a little and try again."
+            ),
+            400 => {
+                let why = serde_json::from_slice::<Value>(&reply.body)
+                    .ok()
+                    .and_then(|body| body["error"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "bad request".to_string());
+                bail!("The simulator refused that: {why}.")
+            }
+            status => bail!("The simulator did not accept that (status {status})."),
+        }
+    }
+
+    /// Asks the Mac to describe the simulator, and remembers the answer.
+    fn learn(&self) -> Result<()> {
+        let reply = Self::accepted(self.get("info"))?;
+        let info: Value = serde_json::from_slice(&reply.body)
+            .map_err(|_| anyhow!("the simulator's description could not be read"))?;
+        let mac = info["cores"]
+            .as_u64()
+            .filter(|cores| *cores > 0)
+            .map(|cores| format!("{cores}-core Mac"));
+        let device = [info["device"].as_str(), info["runtime"].as_str(), mac.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let mut facts = lock(&self.facts);
+        facts.known = true;
+        facts.fractions = info["mode"] == "window";
+        facts.points = (
+            info["width"].as_f64().unwrap_or(0.0),
+            info["height"].as_f64().unwrap_or(0.0),
+        );
+        facts.device = device;
+        facts.ends = info["seconds_left"]
+            .as_u64()
+            .map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        Ok(())
+    }
+
+    /// A picture of the screen as it is now.
+    ///
+    /// The Mac only takes pictures while somebody asks for them, so the
+    /// newest one it has may be minutes old, and the next may have been
+    /// under way before this was called. The one after that is asked for.
+    pub fn look(&self) -> Result<Picture> {
+        let until = Instant::now() + PICTURE_LIMIT;
+        let first = Self::accepted(self.get("frame?after=0"))?;
+        let after = match first.status {
+            200 => first.frame.as_deref().and_then(|number| number.parse::<u64>().ok()).unwrap_or(0) + 1,
+            _ => 0,
+        };
+        loop {
+            let reply = Self::accepted(self.get(&format!("frame?after={after}")))?;
+            if reply.status == 200 {
+                let picture = Picture {
+                    kind: reply.kind,
+                    data: reply.body,
+                };
+                let Some(size) = picture.size() else {
+                    bail!("The simulator sent a picture that could not be read.");
+                };
+                *lock(&self.shown) = Some(size);
+                return Ok(picture);
+            }
+            if Instant::now() >= until {
+                bail!("The simulator sent no picture of its screen. Try again in a moment.");
+            }
+        }
+    }
+
+    /// Turns a position in the last picture's pixels into what the
+    /// simulator takes: a fraction of the picture, or the device's points.
+    fn place(&self, x: f64, y: f64) -> Result<(f64, f64)> {
+        let shown = *lock(&self.shown);
+        let (width, height) = match shown {
+            Some(size) => size,
+            // No picture was handed out yet, so its size is not known.
+            None => self.look()?.size().unwrap_or((1, 1)),
+        };
+        let (width, height) = (f64::from(width), f64::from(height));
+        if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
+            bail!(
+                "({x}, {y}) is outside the screenshot, which is {width} by {height} pixels. \
+                 Positions are pixels in the newest screenshot, from its top-left corner."
+            );
+        }
+        if !lock(&self.facts).known {
+            self.learn()?;
+        }
+        let facts = lock(&self.facts);
+        let (across, down) = if facts.fractions { (1.0, 1.0) } else { facts.points };
+        let round = |value: f64| (value * 10_000.0).round() / 10_000.0;
+        Ok((round(x / width * across), round(y / height * down)))
+    }
+
+    pub fn tap(&self, x: f64, y: f64) -> Result<()> {
+        let (x, y) = self.place(x, y)?;
+        self.send("tap", &json!({ "x": x, "y": y }))
+    }
+
+    pub fn swipe(&self, from: (f64, f64), to: (f64, f64), seconds: f64) -> Result<()> {
+        let (x1, y1) = self.place(from.0, from.1)?;
+        let (x2, y2) = self.place(to.0, to.1)?;
+        self.send(
+            "swipe",
+            &json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2, "seconds": seconds }),
+        )
+    }
+
+    /// Types text into whatever has the keyboard. A line break presses
+    /// Return, a tab presses Tab and a backspace character deletes.
+    pub fn type_text(&self, text: &str) -> Result<()> {
+        let characters: Vec<char> = text.chars().collect();
+        for part in characters.chunks(TEXT_AT_ONCE) {
+            let part: String = part.iter().collect();
+            self.send("type", &json!({ "text": part }))?;
+        }
+        Ok(())
+    }
+
+    pub fn home(&self) -> Result<()> {
+        self.send("home", &json!({}))
+    }
+
+    fn send(&self, path: &str, body: &Value) -> Result<()> {
+        Self::accepted(self.post(path, body.to_string().as_bytes())).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::picture::tests::jpeg;
+    use super::*;
+    use tiny_http::{Header, Response, Server};
+
+    /// Stands in for the viewer that `swiftbridge sim` serves. Returns its
+    /// address and everything it is asked, as "METHOD path body".
+    fn viewer(mode: &'static str, size: (u16, u16), points: (u32, u32)) -> (String, Arc<Mutex<Vec<String>>>) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        thread::spawn(move || {
+            for mut request in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let url = request.url().to_string();
+                let path = url.strip_prefix("/abc123/").unwrap_or("?").to_string();
+                seen.lock().unwrap().push(format!("{} {path} {body}", request.method()).trim().to_string());
+
+                let json = |text: String| {
+                    Response::from_string(text)
+                        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                };
+                let _ = if path == "info" {
+                    request.respond(json(format!(
+                        r#"{{"mode":"{mode}","width":{},"height":{},"device":"iPhone 17 Pro",
+                            "runtime":"iOS 26.5","cores":3,"seconds_left":600}}"#,
+                        points.0, points.1
+                    )))
+                } else if let Some(after) = path.strip_prefix("frame?after=") {
+                    // There is always a picture newer than the one named.
+                    let number = after.parse::<u64>().unwrap() + 1;
+                    request.respond(
+                        Response::from_data(jpeg(size.0, size.1))
+                            .with_header(Header::from_bytes("Content-Type", "image/jpeg").unwrap())
+                            .with_header(Header::from_bytes("X-Frame", number.to_string()).unwrap()),
+                    )
+                } else if path == "away" {
+                    request.respond(json(r#"{"error":"the simulator is not reachable"}"#.to_string()).with_status_code(sim::AWAY))
+                } else if body.contains("\"x\":0.0") {
+                    request.respond(json(r#"{"error":"position out of range"}"#.to_string()).with_status_code(400))
+                } else {
+                    request.respond(json(r#"{"ok":true}"#.to_string()))
+                };
+            }
+        });
+        (format!("http://127.0.0.1:{port}/abc123/"), asked)
+    }
+
+    #[test]
+    fn a_picture_is_one_taken_after_it_was_asked_for() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        let picture = screen.look().unwrap();
+        assert_eq!(picture.kind, "image/jpeg");
+        assert_eq!(picture.size(), Some((400, 800)));
+        // The newest picture was number 1, so the one after number 2 is taken.
+        assert_eq!(*asked.lock().unwrap(), ["GET frame?after=0", "GET frame?after=2"]);
+    }
+
+    #[test]
+    fn a_tap_in_pixels_becomes_a_fraction_of_the_window() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        screen.tap(100.0, 600.0).unwrap();
+        screen.swipe((200.0, 700.0), (200.0, 100.0), 0.3).unwrap();
+        let asked = asked.lock().unwrap();
+        assert!(asked.contains(&r#"POST tap {"x":0.25,"y":0.75}"#.to_string()), "{asked:?}");
+        assert!(
+            asked.contains(&r#"POST swipe {"seconds":0.3,"x1":0.5,"x2":0.5,"y1":0.875,"y2":0.125}"#.to_string()),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_tap_in_pixels_becomes_points_when_the_simulator_counts_in_points() {
+        // A picture at half the device's size in points.
+        let (address, asked) = viewer("points", (201, 437), (402, 874));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        screen.tap(100.5, 218.5).unwrap();
+        let asked = asked.lock().unwrap();
+        assert!(asked.contains(&r#"POST tap {"x":201.0,"y":437.0}"#.to_string()), "{asked:?}");
+    }
+
+    #[test]
+    fn a_tap_before_any_picture_first_learns_the_pictures_size() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.tap(200.0, 400.0).unwrap();
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0], "GET frame?after=0");
+        assert_eq!(asked.last().unwrap(), r#"POST tap {"x":0.5,"y":0.5}"#);
+    }
+
+    #[test]
+    fn a_position_outside_the_picture_is_refused_here() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        let refused = screen.tap(401.0, 10.0).unwrap_err().to_string();
+        assert!(refused.contains("outside the screenshot"), "{refused}");
+        assert!(!asked.lock().unwrap().iter().any(|line| line.starts_with("POST")));
+    }
+
+    #[test]
+    fn long_text_is_typed_in_parts_the_simulator_takes() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.type_text(&"é".repeat(450)).unwrap();
+        let asked = asked.lock().unwrap();
+        let lengths: Vec<usize> = asked
+            .iter()
+            .filter_map(|line| line.strip_prefix("POST type "))
+            .map(|body| serde_json::from_str::<Value>(body).unwrap()["text"].as_str().unwrap().chars().count())
+            .collect();
+        assert_eq!(lengths, [200, 200, 50]);
+    }
+
+    #[test]
+    fn a_refusal_and_a_mac_out_of_reach_are_put_into_words() {
+        let (address, _) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        let refused = screen.tap(0.0, 0.0).unwrap_err().to_string();
+        assert!(refused.contains("position out of range"), "{refused}");
+        let away = Screen::accepted(screen.get("away")).err().unwrap().to_string();
+        assert!(away.contains("did not answer"), "{away}");
+    }
+
+    #[test]
+    fn a_session_that_is_gone_says_so() {
+        // Nothing listens on this address.
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        drop(server);
+        let screen = Screen::new(&format!("http://127.0.0.1:{port}/abc123/"));
+        let gone = screen.look().err().unwrap().to_string();
+        assert!(gone.contains("not answering"), "{gone}");
+    }
+
+    #[test]
+    fn the_mac_describes_the_simulator() {
+        let (address, _) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.learn().unwrap();
+        let facts = lock(&screen.facts);
+        assert!(facts.known && facts.fractions);
+        assert_eq!(facts.device, "iPhone 17 Pro · iOS 26.5 · 3-core Mac");
+        assert!(facts.ends.is_some());
+    }
+
+    #[test]
+    fn lines_for_a_person_at_a_terminal_are_not_passed_on() {
+        assert!(worth_telling("  ✓ Start macOS runner             12s"));
+        assert!(!worth_telling("  › Viewer  http://127.0.0.1:62647/279a8a12eea1e488f08e19b4/"));
+        assert!(!worth_telling("    End it from the viewer, or press Ctrl+C here."));
+        assert!(!worth_telling("    Save a file and the app is rebuilt in this session."));
+    }
+}

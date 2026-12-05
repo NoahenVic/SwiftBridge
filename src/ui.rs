@@ -265,6 +265,7 @@ pub fn overview() {
         ("device [name]", "Choose the simulator this app runs on"),
         ("doctor", "Check that this machine is ready"),
         ("update", "Install the newest version of SwiftBridge"),
+        ("mcp", "Let an AI agent build and drive the simulator"),
     ];
     for (name, about) in commands {
         let pad = " ".repeat(15usize.saturating_sub(name.len()));
@@ -469,6 +470,16 @@ impl std::error::Error for Reported {}
 
 pub fn reported() -> anyhow::Error {
     anyhow::Error::new(Reported)
+}
+
+/// An error as plain text: what went wrong, why, and any advice it carries.
+pub fn plain(err: &anyhow::Error) -> String {
+    let mut lines = vec![err.to_string()];
+    lines.extend(err.chain().skip(1).map(|cause| cause.to_string()));
+    if let Some(hinted) = err.chain().find_map(|cause| cause.downcast_ref::<Hinted>()) {
+        lines.extend(hinted.hint.lines().map(str::to_string));
+    }
+    lines.join("\n")
 }
 
 pub fn error(err: &anyhow::Error) {

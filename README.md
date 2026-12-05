@@ -29,6 +29,7 @@ server, and your code and credentials never go anywhere else.
 
 > Early days. Building for the simulator works, and so does a
 > [live simulator](#live-simulator-prototype) in your browser, as a prototype.
+> An AI agent can use both through the [MCP server](#for-ai-agents-mcp).
 > Code signing, running on a real iPhone and TestFlight are not built yet.
 
 ## Install
@@ -158,9 +159,11 @@ swiftbridge build
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project |
 | `swiftbridge update` | Installs the newest version; see [Updating](#updating) |
+| `swiftbridge mcp` | Lets an AI agent build and drive the simulator; see [For AI agents](#for-ai-agents-mcp) |
 
-Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, the
-zipped `.app`, and a small `build.json` describing the simulator and toolchain.
+Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, a
+smaller copy of it, the zipped `.app`, and a small `build.json` describing the
+simulator and toolchain.
 
 Which simulators exist depends on the Xcode on the Mac, so the list comes from
 there: every build and session reports it, and the CLI keeps the latest. The
@@ -251,6 +254,79 @@ Sessions end when you close them, after three minutes with nobody connected, or
 after the time limit (`--minutes`, 10 by default and 30 at most). Interactive
 sessions on GitHub-hosted runners should stay short and be about testing your
 own app; check GitHub's terms for Actions before relying on this.
+
+## For AI agents (MCP)
+
+`swiftbridge mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server. Add it to an AI coding agent and the agent can do what you do with the
+other commands: build the app, open a live simulator, look at its screen, tap
+and type in it, and rebuild the app after each change it makes. That gives an
+agent on Windows a way to see whether the iOS code it wrote works.
+
+In Claude Code:
+
+```powershell
+claude mcp add swiftbridge -- swiftbridge mcp
+```
+
+In any other client that starts MCP servers as a command, the entry is:
+
+```json
+{
+  "mcpServers": {
+    "swiftbridge": { "command": "swiftbridge", "args": ["mcp"] }
+  }
+}
+```
+
+Start the client in the app's folder, or let the agent name the folder with
+each call.
+
+| Tool | What it does |
+| --- | --- |
+| `doctor` | Checks the tools, the GitHub sign-in and the project |
+| `create_app` | Creates a new SwiftUI app project |
+| `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app |
+| `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
+| `sim_screenshot` | A picture of the simulator as it is now |
+| `sim_tap`, `sim_swipe`, `sim_type`, `sim_press` | Touches and keys, each answered with a picture taken just after |
+| `sim_reload` | Rebuilds the app inside the open session after a change; answers with the compiler's errors, or with a picture of the new app |
+| `sim_open_viewer` | Opens the live simulator in your browser, so you can watch the agent work |
+| `sim_end` | Ends the session and releases the Mac |
+
+How it behaves:
+
+- A session takes minutes to start and a build takes minutes to run, and some
+  clients give up on a call after one minute. So a slow tool answers after
+  about 50 seconds with what has happened so far, and the agent asks again
+  with `sim_status` or `build_status`.
+- In a session the app is rebuilt when the agent calls `sim_reload`, not
+  whenever a file is saved, so a rebuild never starts halfway through an edit.
+  In a session on a 5-core Mac, a change that did not compile came back with
+  its errors after 14 seconds, and the corrected one was running after 14
+  seconds too.
+- The agent works from pictures. Positions are pixels in the newest
+  screenshot, and there is no list of the controls on screen.
+- After a build the agent gets a small copy of the screenshot, which the build
+  workflow makes. A project created with an earlier version has no such step:
+  there the agent gets the full screenshot when it is under 1.5 MB, and
+  otherwise the file's place on disk. Copying the "Capture screenshot" step
+  from [the template](templates/workflow.yml) adds it.
+- Everything the agent builds is committed and pushed to the project's
+  repository first, exactly as `build` and `sim` do for you. On a private
+  repository the runs use your GitHub Actions minutes.
+- A project that is not on GitHub yet is not put there silently: the tool
+  tells the agent to ask you first.
+- The session's token stays inside SwiftBridge, as it does with the viewer.
+  The agent is given neither the token nor an address to reach the simulator
+  by.
+- When the client closes, an open session is ended, its run cancelled and its
+  token removed. A session also ends by itself after its time (15 minutes
+  unless the agent asks for another length, 30 at most).
+
+This is new. It has been run through a whole session with a test client that
+speaks the protocol, and not yet with every AI client there is; if yours
+trips over something, please open an issue.
 
 ## Cost
 

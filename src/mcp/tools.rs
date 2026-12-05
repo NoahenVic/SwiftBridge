@@ -1,0 +1,866 @@
+//! The tools the server offers, and what each one does.
+
+use super::job::Job;
+use super::picture::Picture;
+use super::session::{worth_telling, Phase, Session};
+use crate::commands::build;
+use crate::{config, proc, ui};
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long a tool waits for something slow when it is not told how long.
+/// Short enough for clients that give up on a call after a minute.
+const DEFAULT_WAIT: u64 = 50;
+const LONGEST_WAIT: u64 = 300;
+/// How long a session stays open when it is not told how long, in minutes.
+const DEFAULT_MINUTES: u64 = 15;
+/// Time the app is given to react to a touch before its picture is taken.
+const SETTLE: Duration = Duration::from_millis(700);
+/// Time a rebuilt app is given to start before its picture is taken.
+const LAUNCH: Duration = Duration::from_millis(2500);
+/// The most text typed by one call.
+const LONGEST_TEXT: usize = 2000;
+
+/// What the server tells a client about itself and how to use it.
+pub const INSTRUCTIONS: &str = "SwiftBridge builds and runs iOS apps from a computer that is not a Mac, \
+on GitHub's macOS runners. Use `build` to check that a project compiles; it returns a screenshot of the \
+app in the iOS Simulator. To try the app out, open one live session with `sim_start` and keep using it: \
+look with `sim_screenshot`, act with `sim_tap`, `sim_swipe`, `sim_type` and `sim_press`, and after \
+editing the app's source call `sim_reload`, which rebuilds the app inside the open session in well \
+under a minute. A session takes 3 to 6 minutes to start, so do not open a new one for every change. \
+Positions are pixels in the newest screenshot, measured from its top-left corner. A tool that has to \
+wait returns after about 50 seconds with what has happened so far; call `sim_status` or `build_status` \
+to keep waiting. Building and sessions commit the project's changes and push them to its GitHub \
+repository, and use the user's GitHub Actions minutes when that repository is private. Call `sim_end` \
+when you are done, so the Mac is released.";
+
+/// One call of a tool, as the client sees it while it runs.
+pub struct Call<'a> {
+    /// Set when the client no longer wants the answer.
+    pub cancelled: &'a AtomicBool,
+    /// Tells the client what is happening.
+    pub progress: &'a dyn Fn(&str),
+}
+
+/// What a tool answers.
+pub struct Answer {
+    pub text: String,
+    pub picture: Option<Picture>,
+    pub failed: bool,
+}
+
+impl Answer {
+    fn ok(text: impl Into<String>) -> Answer {
+        Answer {
+            text: text.into(),
+            picture: None,
+            failed: false,
+        }
+    }
+
+    fn failed(text: impl Into<String>) -> Answer {
+        Answer {
+            failed: true,
+            ..Answer::ok(text)
+        }
+    }
+
+    /// Adds a picture of the screen, and what its positions mean.
+    fn showing(mut self, picture: Picture) -> Answer {
+        if let Some((width, height)) = picture.size() {
+            self.text.push_str(&format!(
+                "\nThe screenshot is {width} by {height} pixels. Positions are pixels in it, from its top-left corner."
+            ));
+        }
+        self.picture = Some(picture);
+        self
+    }
+}
+
+/// A build that was started here.
+struct Building {
+    job: Job,
+    dir: PathBuf,
+}
+
+pub struct Tools {
+    /// This program, to run its other commands with.
+    program: PathBuf,
+    /// The folder the server was started in: the project, unless a tool is
+    /// told otherwise.
+    home: PathBuf,
+    building: Mutex<Option<Arc<Building>>>,
+    session: Mutex<Option<Arc<Session>>>,
+}
+
+/// The description of every tool, as `tools/list` gives it.
+pub fn list() -> Value {
+    let project = json!({
+        "type": "string",
+        "description": "The app's folder: the one that holds swiftbridge.toml. Leave out to use the folder the server was started in."
+    });
+    let wait = json!({
+        "type": "number",
+        "description": "How long to wait before answering with what has happened so far, in seconds. 50 when left out, 300 at most."
+    });
+    let device = json!({
+        "type": "string",
+        "description": "The simulator to run on, for example \"iPhone 17 Pro\". Leave out to use the project's own choice."
+    });
+    let repository = json!({
+        "type": "boolean",
+        "description": "Create a private GitHub repository for the project if it has none. Ask the user before setting this."
+    });
+    let look = json!({
+        "type": "boolean",
+        "description": "Answer with a screenshot taken just after. On unless set to false."
+    });
+    let x = |what: &str| json!({ "type": "number", "description": format!("{what}, in pixels from the left edge of the newest screenshot.") });
+    let y = |what: &str| json!({ "type": "number", "description": format!("{what}, in pixels from the top edge of the newest screenshot.") });
+
+    let tool = |name: &str, title: &str, description: &str, properties: Value, required: &[&str], read_only: bool| {
+        json!({
+            "name": name,
+            "title": title,
+            "description": description,
+            "inputSchema": { "type": "object", "properties": properties, "required": required },
+            "annotations": { "title": title, "readOnlyHint": read_only, "openWorldHint": true },
+        })
+    };
+
+    json!([
+        tool(
+            "doctor",
+            "Check this machine",
+            "Checks that git and the GitHub CLI are installed, that the user is signed in to GitHub, and that the project is in order. Start here when another tool fails for a reason that is not in the app's code.",
+            json!({ "project": project }),
+            &[],
+            true,
+        ),
+        tool(
+            "create_app",
+            "Create a new iOS app",
+            "Creates a new SwiftUI app project in a folder of its own: source, an Xcode project description and the build workflow. Nothing is sent to GitHub until the app is first built.",
+            json!({
+                "name": { "type": "string", "description": "The app's name, for example MyApp: letters and digits, starting with a letter." },
+                "folder": { "type": "string", "description": "The folder to make the app's folder in. Leave out to use the folder the server was started in." },
+                "bundle_id": { "type": "string", "description": "The bundle identifier, for example com.example.MyApp. Leave out for a default." },
+            }),
+            &["name"],
+            false,
+        ),
+        tool(
+            "build",
+            "Build the app",
+            "Builds the app on a macOS runner and runs it once in the iOS Simulator. Commits the project's changes and pushes them to its GitHub repository first. Answers with the compiler's errors when the build fails, and with a screenshot of the running app when it succeeds. A build takes 2 to 5 minutes; when it is not done within the wait, call build_status.",
+            json!({ "project": project, "release": { "type": "boolean", "description": "Build the Release configuration instead of Debug." }, "device": device, "create_repository": repository, "wait_seconds": wait }),
+            &[],
+            false,
+        ),
+        tool(
+            "build_status",
+            "Wait for the build",
+            "Waits for the build that `build` started and answers with its result, or with how far it is. Answers at once when the build is done.",
+            json!({ "wait_seconds": wait }),
+            &[],
+            true,
+        ),
+        tool(
+            "sim_start",
+            "Open a live simulator",
+            "Opens a live session: the app running in the iOS Simulator on a macOS runner, which the other sim_ tools can see and touch. Commits the project's changes and pushes them to its GitHub repository first. Starting takes 3 to 6 minutes; when it is not done within the wait, call sim_status. Only one session is open at a time. Answers with a screenshot once the simulator is live.",
+            json!({
+                "project": project,
+                "minutes": { "type": "number", "description": "The longest the session may stay open, from 1 to 30 minutes. 15 when left out." },
+                "device": device,
+                "create_repository": repository,
+                "open_viewer": { "type": "boolean", "description": "Also open the live simulator in the user's browser, so they can watch and touch it too." },
+                "wait_seconds": wait,
+            }),
+            &[],
+            false,
+        ),
+        tool(
+            "sim_status",
+            "Check the session",
+            "Says where the session stands: starting, live (with the time it has left and how the last rebuild went) or ended. While the session is starting or the app is being rebuilt, waits for that to finish first.",
+            json!({ "wait_seconds": wait }),
+            &[],
+            true,
+        ),
+        tool(
+            "sim_screenshot",
+            "Look at the simulator",
+            "Takes a picture of the simulator as it is now. Positions for sim_tap and sim_swipe are pixels in the newest picture.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
+            "sim_tap",
+            "Tap",
+            "Taps the simulator's screen at a position taken from the newest screenshot.",
+            json!({ "x": x("Where to tap"), "y": y("Where to tap"), "screenshot": look }),
+            &["x", "y"],
+            false,
+        ),
+        tool(
+            "sim_swipe",
+            "Swipe",
+            "Drags a finger across the simulator's screen. To scroll a list down, swipe from low on the screen to high.",
+            json!({
+                "x1": x("Where the finger goes down"), "y1": y("Where the finger goes down"),
+                "x2": x("Where the finger lifts"), "y2": y("Where the finger lifts"),
+                "seconds": { "type": "number", "description": "How long the swipe takes, from 0.05 to 3 seconds. 0.3 when left out." },
+                "screenshot": look,
+            }),
+            &["x1", "y1", "x2", "y2"],
+            false,
+        ),
+        tool(
+            "sim_type",
+            "Type text",
+            "Types text into the field that has the keyboard, as a hardware keyboard would. Tap the field first. A line break in the text presses Return.",
+            json!({ "text": { "type": "string", "description": "The text to type, up to 2000 characters." }, "screenshot": look }),
+            &["text"],
+            false,
+        ),
+        tool(
+            "sim_press",
+            "Press a key",
+            "Presses a key: return, tab or delete on the keyboard, or home, which leaves the app for the home screen.",
+            json!({
+                "key": { "type": "string", "enum": ["return", "tab", "delete", "home"] },
+                "times": { "type": "number", "description": "How many times to press it, up to 50. Once when left out." },
+                "screenshot": look,
+            }),
+            &["key"],
+            false,
+        ),
+        tool(
+            "sim_reload",
+            "Rebuild the app in the session",
+            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again, which takes seconds rather than a new session. Answers with the compiler's errors when the change does not build, and with a screenshot when it does.",
+            json!({ "wait_seconds": wait }),
+            &[],
+            false,
+        ),
+        tool(
+            "sim_open_viewer",
+            "Show the simulator to the user",
+            "Opens the live simulator in the user's browser, so they can watch what happens and touch it themselves.",
+            json!({}),
+            &[],
+            false,
+        ),
+        tool(
+            "sim_end",
+            "End the session",
+            "Ends the live session and releases the Mac. Call it when you are done; a session that is left open keeps a Mac busy until its time runs out.",
+            json!({}),
+            &[],
+            false,
+        ),
+    ])
+}
+
+/// Whether there is a tool of this name.
+pub fn has(name: &str) -> bool {
+    list()
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+}
+
+fn text<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
+    args[name].as_str().map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn flag(args: &Value, name: &str, default: bool) -> bool {
+    args[name].as_bool().unwrap_or(default)
+}
+
+fn number(args: &Value, name: &str) -> Result<f64> {
+    args[name]
+        .as_f64()
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| anyhow!("`{name}` is needed, and must be a number."))
+}
+
+fn wait(args: &Value) -> Duration {
+    let seconds = args["wait_seconds"].as_f64().unwrap_or(DEFAULT_WAIT as f64);
+    Duration::from_secs_f64(seconds.clamp(0.0, LONGEST_WAIT as f64))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What a command printed, as one text without the terminal's indentation.
+fn printed(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| line.strip_prefix("  ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The number of the newest build that the lines name, as in "Build #5".
+fn build_number(lines: &[String]) -> Option<u64> {
+    lines.iter().rev().find_map(|line| {
+        let digits: String = line
+            .split_once("Build #")?
+            .1
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    })
+}
+
+/// What to do next, for failures that the agent can help the user out of.
+fn advice(lines: &[String]) -> &'static str {
+    if lines.iter().any(|line| line.contains("not on GitHub yet")) {
+        "\n\nThis project has no GitHub repository yet. Ask the user whether a private one may be \
+         created for it, then call this again with create_repository set to true."
+    } else if lines.iter().any(|line| line.contains("not signed in to GitHub")) {
+        "\n\nThe user has to sign in themselves: ask them to run `gh auth login` in a terminal."
+    } else {
+        ""
+    }
+}
+
+/// Waits while `busy` says so, for `limit` at most, telling the client each
+/// new line that `job` prints.
+fn follow(call: &Call, job: &Job, limit: Duration, busy: &dyn Fn() -> bool) {
+    let until = Instant::now() + limit;
+    let mut told = job.lines().len();
+    loop {
+        let lines = job.lines();
+        for line in lines.iter().skip(told).filter(|line| worth_telling(line)) {
+            (call.progress)(line.trim());
+        }
+        told = lines.len();
+        if !busy() || Instant::now() >= until || call.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+impl Tools {
+    pub fn new(program: PathBuf, home: PathBuf) -> Tools {
+        Tools {
+            program,
+            home,
+            building: Mutex::new(None),
+            session: Mutex::new(None),
+        }
+    }
+
+    /// Runs the tool called `name`. A tool that cannot do what it was asked
+    /// answers with the reason, for the agent to act on.
+    pub fn call(&self, name: &str, args: &Value, call: &Call) -> Answer {
+        let answer = match name {
+            "doctor" => self.doctor(args, call),
+            "create_app" => self.create_app(args, call),
+            "build" => self.build(args, call),
+            "build_status" => self.build_status(args, call),
+            "sim_start" => self.sim_start(args, call),
+            "sim_status" => self.sim_status(args, call),
+            "sim_screenshot" => self.sim_screenshot(),
+            "sim_tap" => self.sim_tap(args),
+            "sim_swipe" => self.sim_swipe(args),
+            "sim_type" => self.sim_type(args),
+            "sim_press" => self.sim_press(args),
+            "sim_reload" => self.sim_reload(args, call),
+            "sim_open_viewer" => self.sim_open_viewer(),
+            "sim_end" => self.sim_end(),
+            _ => Err(anyhow!("There is no tool called {name}.")),
+        };
+        answer.unwrap_or_else(|err| Answer::failed(ui::plain(&err)))
+    }
+
+    /// Ends what is still running, when the client goes away.
+    pub fn shut_down(&self) {
+        if let Some(session) = self.session() {
+            if session.phase() != Phase::Ended {
+                session.end();
+            }
+        }
+        if let Some(building) = self.building().filter(|building| building.job.running()) {
+            // Nobody is left to fetch the result, so the run is not kept.
+            building.job.kill();
+            if let Some((slug, id)) = building.job.lines().iter().find_map(|line| build::run_in(line)) {
+                let _ = proc::exec("gh", &["run", "cancel", &id, "--repo", &slug], None);
+            }
+        }
+    }
+
+    fn building(&self) -> Option<Arc<Building>> {
+        lock(&self.building).clone()
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        lock(&self.session).clone()
+    }
+
+    /// The session, for a tool that needs one.
+    fn open_session(&self) -> Result<Arc<Session>> {
+        self.session()
+            .ok_or_else(|| anyhow!("No session is open. Open one with sim_start."))
+    }
+
+    /// The folder a tool was pointed at, or the one the server started in.
+    fn folder(&self, args: &Value, name: &str) -> Result<PathBuf> {
+        let dir = match text(args, name) {
+            Some(given) if Path::new(given).is_absolute() => PathBuf::from(given),
+            Some(given) => self.home.join(given),
+            None => self.home.clone(),
+        };
+        if !dir.is_dir() {
+            bail!("{} is not a folder.", dir.display());
+        }
+        Ok(dir)
+    }
+
+    /// The project a tool was pointed at.
+    fn project(&self, args: &Value) -> Result<PathBuf> {
+        let dir = self.folder(args, "project")?;
+        if !dir.join(config::FILE).exists() {
+            return Err(ui::hinted(
+                format!("There is no SwiftBridge project in {}.", dir.display()),
+                "Give the app's folder as `project`: the one that holds swiftbridge.toml. \
+                 A new app is made with create_app.",
+            ));
+        }
+        Ok(dir)
+    }
+
+    /// Runs one of this program's commands to its end and answers with what
+    /// it printed.
+    fn run(&self, dir: &Path, command: &[String], call: &Call, limit: Duration) -> Result<(Vec<String>, bool)> {
+        let job = Job::start(&self.program, dir, command)?;
+        follow(call, &job, limit, &|| job.running());
+        match job.ended() {
+            Some(succeeded) => Ok((job.lines(), succeeded)),
+            None => {
+                job.kill();
+                bail!("`swiftbridge {}` did not finish in time.", command[0])
+            }
+        }
+    }
+
+    fn doctor(&self, args: &Value, call: &Call) -> Result<Answer> {
+        let dir = self.folder(args, "project")?;
+        let (lines, succeeded) = self.run(&dir, &["doctor".to_string()], call, Duration::from_secs(90))?;
+        let text = format!("{}{}", printed(&lines), advice(&lines));
+        Ok(if succeeded { Answer::ok(text) } else { Answer::failed(text) })
+    }
+
+    fn create_app(&self, args: &Value, call: &Call) -> Result<Answer> {
+        let name = text(args, "name").ok_or_else(|| anyhow!("`name` is needed: the app's name."))?;
+        config::validate_app_name(name)?;
+        let folder = self.folder(args, "folder")?;
+        let mut command = vec![
+            "create".to_string(),
+            name.to_string(),
+            "--dir".to_string(),
+            folder.to_string_lossy().to_string(),
+        ];
+        if let Some(bundle_id) = text(args, "bundle_id") {
+            command.extend(["--bundle-id".to_string(), bundle_id.to_string()]);
+        }
+        let (lines, succeeded) = self.run(&self.home, &command, call, Duration::from_secs(60))?;
+        if !succeeded {
+            return Ok(Answer::failed(printed(&lines)));
+        }
+        // What it prints ends with commands for a person to type.
+        let made: Vec<String> = lines.into_iter().take_while(|line| line.trim() != "Next").collect();
+        Ok(Answer::ok(format!(
+            "{}\n\nThe app's folder is {}. Give that as `project` to the other tools.",
+            printed(&made),
+            folder.join(name).display()
+        )))
+    }
+
+    fn build(&self, args: &Value, call: &Call) -> Result<Answer> {
+        if let Some(building) = self.building().filter(|building| building.job.running()) {
+            follow(call, &building.job, wait(args), &|| building.job.running());
+            let mut answer = Self::built(&building);
+            answer.text = format!("A build was already running; this is that one.\n{}", answer.text);
+            return Ok(answer);
+        }
+        let dir = self.project(args)?;
+        let mut command = vec!["build".to_string(), "--no-open".to_string()];
+        if flag(args, "release", false) {
+            command.push("--release".to_string());
+        }
+        if let Some(device) = text(args, "device") {
+            command.extend(["--device".to_string(), device.to_string()]);
+        }
+        if flag(args, "create_repository", false) {
+            command.push("--yes".to_string());
+        }
+        let building = Arc::new(Building {
+            job: Job::start(&self.program, &dir, &command)?,
+            dir,
+        });
+        *lock(&self.building) = Some(Arc::clone(&building));
+        follow(call, &building.job, wait(args), &|| building.job.running());
+        Ok(Self::built(&building))
+    }
+
+    fn build_status(&self, args: &Value, call: &Call) -> Result<Answer> {
+        let Some(building) = self.building() else {
+            return Ok(Answer::ok("No build has been started. Start one with build."));
+        };
+        follow(call, &building.job, wait(args), &|| building.job.running());
+        Ok(Self::built(&building))
+    }
+
+    /// Where a build stands, or how it ended.
+    fn built(building: &Building) -> Answer {
+        let lines = building.job.lines();
+        let text = printed(&lines);
+        match building.job.ended() {
+            None => Answer::ok(format!(
+                "The build is still running ({} so far). Call build_status to wait for it.\n{text}",
+                ui::duration(building.job.age().as_secs())
+            )),
+            Some(false) => Answer::failed(format!("{text}{}", advice(&lines))),
+            Some(true) => {
+                let folder = build_number(&lines)
+                    .map(|number| building.dir.join(".swiftbridge").join("builds").join(number.to_string()));
+                let Some(folder) = folder else {
+                    return Answer::ok(text);
+                };
+                // A small picture when the workflow made one, or else the
+                // full-size screenshot when that is not too large to send.
+                let picture = ["screenshot.jpg", "screenshot.png"]
+                    .iter()
+                    .find_map(|name| Picture::read(&folder.join(name)));
+                match picture {
+                    Some(picture) => {
+                        let mut answer = Answer::ok(text);
+                        answer.picture = Some(picture);
+                        answer
+                    }
+                    None => Answer::ok(format!(
+                        "{text}\nThe screenshot is too large to show here. It is in {}.",
+                        folder.display()
+                    )),
+                }
+            }
+        }
+    }
+
+    fn sim_start(&self, args: &Value, call: &Call) -> Result<Answer> {
+        if let Some(session) = self.session().filter(|session| session.phase() != Phase::Ended) {
+            follow(call, session.job(), wait(args), &|| session.phase() == Phase::Starting);
+            let mut answer = Self::session_state(&session, true);
+            answer.text = format!("A session is already open; this is that one.\n{}", answer.text);
+            return Ok(answer);
+        }
+        let dir = self.project(args)?;
+        let minutes = args["minutes"].as_f64().unwrap_or(DEFAULT_MINUTES as f64).clamp(1.0, 30.0) as u64;
+        // The app is rebuilt when sim_reload asks, not whenever a file is
+        // saved, so that a rebuild never starts halfway through an edit.
+        let mut command = vec![
+            "sim".to_string(),
+            "--no-watch".to_string(),
+            "--minutes".to_string(),
+            minutes.to_string(),
+        ];
+        if !flag(args, "open_viewer", false) {
+            command.push("--no-open".to_string());
+        }
+        if let Some(device) = text(args, "device") {
+            command.extend(["--device".to_string(), device.to_string()]);
+        }
+        if flag(args, "create_repository", false) {
+            command.push("--yes".to_string());
+        }
+        let session = Session::start(&self.program, &dir, &command)?;
+        *lock(&self.session) = Some(Arc::clone(&session));
+        follow(call, session.job(), wait(args), &|| session.phase() == Phase::Starting);
+        Ok(Self::session_state(&session, true))
+    }
+
+    fn sim_status(&self, args: &Value, call: &Call) -> Result<Answer> {
+        let Some(session) = self.session() else {
+            return Ok(Answer::ok("No session has been started. Open one with sim_start."));
+        };
+        let busy = || session.phase() == Phase::Starting || (session.phase() == Phase::Live && session.rebuilding());
+        let waited = busy();
+        follow(call, session.job(), wait(args), &busy);
+        Ok(Self::session_state(&session, waited && !busy()))
+    }
+
+    /// Where the session stands, with a picture of the screen when `look`
+    /// is set and there is a screen to look at.
+    fn session_state(session: &Session, look: bool) -> Answer {
+        let text = session.describe();
+        match session.phase() {
+            Phase::Ended if session.failed() => {
+                Answer::failed(format!("{text}{}", advice(&session.progress())))
+            }
+            Phase::Live if look => Self::looking(session, text),
+            _ => Answer::ok(text),
+        }
+    }
+
+    /// An answer with a picture of the screen as it is now.
+    fn looking(session: &Session, text: String) -> Answer {
+        match session.screen().and_then(|screen| screen.look()) {
+            Ok(picture) => Answer::ok(text).showing(picture),
+            Err(err) => Answer::ok(format!("{text}\nNo screenshot could be taken just now: {err}")),
+        }
+    }
+
+    /// The answer to something that was done to the screen.
+    fn acted(session: &Session, args: &Value, what: String) -> Answer {
+        if !flag(args, "screenshot", true) {
+            return Answer::ok(what);
+        }
+        thread::sleep(SETTLE);
+        Self::looking(session, what)
+    }
+
+    fn sim_screenshot(&self) -> Result<Answer> {
+        let session = self.open_session()?;
+        let picture = session.screen()?.look()?;
+        Ok(Answer::ok("The simulator's screen as it is now.").showing(picture))
+    }
+
+    fn sim_tap(&self, args: &Value) -> Result<Answer> {
+        let session = self.open_session()?;
+        let (x, y) = (number(args, "x")?, number(args, "y")?);
+        session.screen()?.tap(x, y)?;
+        Ok(Self::acted(&session, args, format!("Tapped at ({x}, {y}).")))
+    }
+
+    fn sim_swipe(&self, args: &Value) -> Result<Answer> {
+        let session = self.open_session()?;
+        let from = (number(args, "x1")?, number(args, "y1")?);
+        let to = (number(args, "x2")?, number(args, "y2")?);
+        let seconds = args["seconds"].as_f64().unwrap_or(0.3).clamp(0.05, 3.0);
+        session.screen()?.swipe(from, to, seconds)?;
+        Ok(Self::acted(
+            &session,
+            args,
+            format!("Swiped from ({}, {}) to ({}, {}).", from.0, from.1, to.0, to.1),
+        ))
+    }
+
+    fn sim_type(&self, args: &Value) -> Result<Answer> {
+        let session = self.open_session()?;
+        // Not trimmed: a space or a line break may be all there is to type.
+        let typed = args["text"].as_str().filter(|text| !text.is_empty());
+        let typed = typed.ok_or_else(|| anyhow!("`text` is needed: what to type."))?;
+        let length = typed.chars().count();
+        if length > LONGEST_TEXT {
+            bail!("That is {length} characters; one call types {LONGEST_TEXT} at most.");
+        }
+        session.screen()?.type_text(typed)?;
+        let what = match length {
+            1 => "Typed 1 character.".to_string(),
+            n => format!("Typed {n} characters."),
+        };
+        Ok(Self::acted(&session, args, what))
+    }
+
+    fn sim_press(&self, args: &Value) -> Result<Answer> {
+        let session = self.open_session()?;
+        let key = text(args, "key").unwrap_or_default().to_ascii_lowercase();
+        let times = args["times"].as_f64().unwrap_or(1.0).clamp(1.0, 50.0) as usize;
+        let screen = session.screen()?;
+        match key.as_str() {
+            "return" | "enter" => screen.type_text(&"\n".repeat(times))?,
+            "tab" => screen.type_text(&"\t".repeat(times))?,
+            "delete" | "backspace" => screen.type_text(&"\u{8}".repeat(times))?,
+            "home" => screen.home()?,
+            _ => bail!("`key` is needed, and must be one of: return, tab, delete, home."),
+        }
+        let what = match (key.as_str(), times) {
+            ("home", _) => "Pressed home.".to_string(),
+            (key, 1) => format!("Pressed {key}."),
+            (key, times) => format!("Pressed {key} {times} times."),
+        };
+        Ok(Self::acted(&session, args, what))
+    }
+
+    fn sim_reload(&self, args: &Value, call: &Call) -> Result<Answer> {
+        let session = self.open_session()?;
+        session.rebuild()?;
+        let busy = || session.phase() == Phase::Live && session.rebuilding();
+        follow(call, session.job(), wait(args), &busy);
+        if session.phase() == Phase::Ended {
+            return Ok(Self::session_state(&session, false));
+        }
+        let Some(report) = session.rebuild_report() else {
+            bail!("The rebuild did not start.");
+        };
+        if session.rebuilding() {
+            return Ok(Answer::ok(format!("{} Call sim_status to wait for it.", report.text)));
+        }
+        if report.failed {
+            return Ok(Answer::failed(report.text));
+        }
+        thread::sleep(LAUNCH);
+        Ok(Self::looking(&session, report.text))
+    }
+
+    fn sim_open_viewer(&self) -> Result<Answer> {
+        self.open_session()?.open_viewer()?;
+        Ok(Answer::ok("The live simulator is open in the user's browser."))
+    }
+
+    fn sim_end(&self) -> Result<Answer> {
+        let Some(session) = self.session() else {
+            return Ok(Answer::ok("No session was open."));
+        };
+        Ok(Answer::ok(session.end()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|line| line.to_string()).collect()
+    }
+
+    fn tools(home: &Path) -> Tools {
+        Tools::new(PathBuf::from("no-such-program-here"), home.to_path_buf())
+    }
+
+    fn quietly(tools: &Tools, name: &str, args: Value) -> Answer {
+        let call = Call {
+            cancelled: &AtomicBool::new(false),
+            progress: &|_| {},
+        };
+        tools.call(name, &args, &call)
+    }
+
+    #[test]
+    fn every_tool_is_described_the_way_a_client_expects() {
+        let list = list();
+        let tools = list.as_array().unwrap();
+        let mut names = Vec::new();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{name}");
+            assert!(tool["description"].as_str().unwrap().len() > 40, "{name}");
+            assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            for (property, schema) in properties {
+                assert!(schema["type"].is_string(), "{name}.{property}");
+            }
+            for required in tool["inputSchema"]["required"].as_array().unwrap() {
+                assert!(properties.contains_key(required.as_str().unwrap()), "{name}");
+            }
+            names.push(name);
+        }
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len());
+        assert!(has("sim_tap") && !has("sim_fly"));
+    }
+
+    #[test]
+    fn every_tool_in_the_list_can_be_called() {
+        // In a folder without a project, and with no program to run, every
+        // tool declines in its own words; none is unknown.
+        let home = std::env::temp_dir();
+        let tools = tools(&home);
+        for tool in list().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let answer = quietly(&tools, name, json!({ "project": "no-such-folder-here" }));
+            assert!(!answer.text.contains("There is no tool"), "{name}: {}", answer.text);
+            assert!(!answer.text.is_empty(), "{name}");
+        }
+        assert!(quietly(&tools, "sim_fly", json!({})).text.contains("There is no tool"));
+    }
+
+    #[test]
+    fn tools_that_need_a_session_say_how_to_get_one() {
+        let home = std::env::temp_dir();
+        let tools = tools(&home);
+        for name in ["sim_screenshot", "sim_tap", "sim_swipe", "sim_type", "sim_press", "sim_reload", "sim_open_viewer"] {
+            let answer = quietly(&tools, name, json!({ "x": 1, "y": 1 }));
+            assert!(answer.failed, "{name}");
+            assert!(answer.text.contains("sim_start"), "{name}: {}", answer.text);
+        }
+        assert!(!quietly(&tools, "sim_status", json!({})).failed);
+        assert!(!quietly(&tools, "sim_end", json!({})).failed);
+        assert!(!quietly(&tools, "build_status", json!({})).failed);
+    }
+
+    #[test]
+    fn a_folder_without_a_project_is_refused_with_advice() {
+        let home = std::env::temp_dir().join(format!("swiftbridge-mcp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let tools = tools(&home);
+        for name in ["build", "sim_start"] {
+            let answer = quietly(&tools, name, json!({}));
+            assert!(answer.failed, "{name}");
+            assert!(answer.text.contains("no SwiftBridge project"), "{}", answer.text);
+            assert!(answer.text.contains("create_app"), "{}", answer.text);
+        }
+        let answer = quietly(&tools, "build", json!({ "project": "missing" }));
+        assert!(answer.text.contains("is not a folder"), "{}", answer.text);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_wait_is_kept_within_its_limits() {
+        assert_eq!(wait(&json!({})), Duration::from_secs(DEFAULT_WAIT));
+        assert_eq!(wait(&json!({ "wait_seconds": 5 })), Duration::from_secs(5));
+        assert_eq!(wait(&json!({ "wait_seconds": 9999 })), Duration::from_secs(LONGEST_WAIT));
+        assert_eq!(wait(&json!({ "wait_seconds": -3 })), Duration::ZERO);
+        assert_eq!(wait(&json!({ "wait_seconds": "soon" })), Duration::from_secs(DEFAULT_WAIT));
+    }
+
+    #[test]
+    fn the_newest_build_number_is_read_from_the_output() {
+        let output = lines(&[
+            "  ✓ Build #4 started  https://github.com/owner/name/actions/runs/1",
+            "  ✓ Build #5 started  https://github.com/owner/name/actions/runs/2",
+            "  ╭─ Build #5 ─────╮",
+        ]);
+        assert_eq!(build_number(&output), Some(5));
+        assert_eq!(build_number(&lines(&["  ✓ Source synced"])), None);
+    }
+
+    #[test]
+    fn output_loses_the_terminals_indentation_and_nothing_else() {
+        let output = lines(&["  ✓ Source synced", "    a hint", "no indentation"]);
+        assert_eq!(printed(&output), "✓ Source synced\n  a hint\nno indentation");
+    }
+
+    #[test]
+    fn a_project_that_is_not_on_github_leads_to_a_question_for_the_user() {
+        let output = lines(&["  ✗ This project is not on GitHub yet"]);
+        assert!(advice(&output).contains("create_repository"));
+        assert!(advice(&lines(&["  ✗ You are not signed in to GitHub"])).contains("gh auth login"));
+        assert_eq!(advice(&lines(&["  ✗ Build failed"])), "");
+    }
+
+    #[test]
+    fn a_picture_comes_with_what_its_positions_mean() {
+        let picture = Picture {
+            kind: "image/jpeg".to_string(),
+            data: super::super::picture::tests::jpeg(456, 972),
+        };
+        let answer = Answer::ok("Tapped at (10, 20).").showing(picture);
+        assert!(answer.text.starts_with("Tapped at (10, 20).\nThe screenshot is 456 by 972 pixels."));
+        assert!(answer.picture.is_some() && !answer.failed);
+    }
+}

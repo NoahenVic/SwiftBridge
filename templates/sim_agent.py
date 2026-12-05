@@ -207,6 +207,8 @@ class Video:
         self.codec = None
         self.viewers = set()
         self.began = time.time()
+        # Whether a first key frame has been seen since the stream began.
+        self.live = False
 
     def restart(self):
         """Forgets the stream so far, for when a new one begins with another
@@ -214,6 +216,7 @@ class Video:
         with self.lock:
             self.group = []
             self.codec = None
+            self.live = False
             for viewer in self.viewers:
                 viewer.dropped = True
             self.viewers = set()
@@ -236,6 +239,9 @@ class Video:
         message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
         with self.lock:
             if key:
+                if not self.live:
+                    self.live = True
+                    log("video is live")
                 self.group = []
             elif not self.group:
                 return  # Nothing can be decoded before the first key frame.
@@ -721,6 +727,7 @@ class Rebuild:
         self.stage = ""
         self.seconds = 0.0
         self.errors = []
+        self.built = ""       # the commit the app on the simulator was built from
 
     def ask(self):
         """Asks for a rebuild and returns its number. A request that arrives
@@ -773,8 +780,12 @@ class Rebuild:
         with self.lock:
             self.stage = stage
         try:
+            # At low priority, so the work takes only what drawing, recording
+            # and sending the screen leave over. On a Mac with three cores a
+            # compile at full priority starves them, and the session stops
+            # answering until it is done.
             done = subprocess.run(
-                command, cwd=WORKSPACE, capture_output=True, text=True,
+                ["nice", "-n", "15", *command], cwd=WORKSPACE, capture_output=True, text=True,
                 errors="replace", timeout=timeout,
             )
         except subprocess.TimeoutExpired:
@@ -791,6 +802,13 @@ class Rebuild:
             120,
         )
         self.step("Fetching your changes", ["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], 60)
+        # A request can arrive twice: when its answer is lost on the way back,
+        # it is sent again. The code is then the same as what is running, and
+        # building it once more would only restart the app under the user.
+        commit = self.commit()
+        if commit and commit == self.built:
+            log("rebuild: this code is already running")
+            return
         if os.path.exists(os.path.join(WORKSPACE, "project.yml")):
             self.step("Generating the Xcode project", ["xcodegen", "generate", "--quiet"], 120)
         projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
@@ -817,6 +835,18 @@ class Rebuild:
             ["xcrun", "simctl", "launch", "--terminate-running-process", SIM_UDID, bundle],
             60,
         )
+        self.built = commit
+
+    def commit(self):
+        """The commit that is checked out, or nothing when git cannot say."""
+        try:
+            done = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=WORKSPACE, capture_output=True, text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
 
 
 # Pictures waiting to be encoded. Kept short so the video never lags behind.
@@ -1027,6 +1057,9 @@ class Handler(BaseHTTPRequestHandler):
                     "height": DEVICE.height,
                     "device": os.environ.get("SIM_NAME", ""),
                     "runtime": os.environ.get("SIM_RUNTIME", ""),
+                    # GitHub hands out Macs with three cores and with five,
+                    # and big animations are only smooth on the larger.
+                    "cores": os.cpu_count() or 0,
                     "seconds_left": max(0, int(SESSION_ENDS - time.time())),
                     "video": VIDEO.codec is not None,
                     "pictures_per_second": PICTURES.per_second(),

@@ -20,9 +20,9 @@ use serde_json::Value;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -56,8 +56,15 @@ const MAX_REPLY: u64 = 16 * 1024 * 1024;
 const MAX_BODY: usize = 4096;
 /// The longest input message passed on from the viewer page.
 const MAX_INPUT: usize = 1024;
-/// Frames in a row that may fail before the session counts as lost.
-const MAX_FAILURES: u32 = 12;
+/// How long the Mac may go without answering before the session counts as
+/// lost. A small Mac that loses its connection is back within a minute or
+/// two: measured, 17 to 108 seconds. So this is generous.
+const LOST_AFTER: Duration = Duration::from_secs(240);
+/// How long it may be silent before the terminal says so.
+const SLOW_AFTER: Duration = Duration::from_secs(8);
+/// What the viewer page is answered when the Mac did not answer. The page
+/// takes it to mean "out of reach for now", and keeps asking.
+const AWAY: u16 = 504;
 /// How often the project is checked for changes while a session is open.
 const WATCH_EVERY: Duration = Duration::from_millis(1200);
 /// Time an editor is given to finish saving before a change is sent.
@@ -219,11 +226,17 @@ fn session(
         key: random_hex(12)?,
         host: format!("127.0.0.1:{port}"),
         ended: AtomicBool::new(false),
-        failures: AtomicU32::new(0),
+        silence: Mutex::new(Silence::default()),
     });
     let address = format!("http://{}/{}/", viewer.host, viewer.key);
 
-    let device = [info["device"].as_str(), info["runtime"].as_str()]
+    // How large a Mac GitHub handed out says a lot about how smooth the
+    // session will be, so it is shown next to the device.
+    let mac = info["cores"]
+        .as_u64()
+        .filter(|cores| *cores > 0)
+        .map(|cores| format!("{cores}-core Mac"));
+    let device = [info["device"].as_str(), info["runtime"].as_str(), mac.as_deref()]
         .into_iter()
         .flatten()
         .filter(|part| !part.is_empty())
@@ -259,10 +272,13 @@ fn session(
 
     let seconds = info["seconds_left"].as_u64().unwrap_or(600);
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    while !viewer.ended.load(Ordering::Relaxed)
-        && viewer.failures.load(Ordering::Relaxed) < MAX_FAILURES
-        && Instant::now() < deadline
-    {
+    let mut lost = false;
+    while !viewer.ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+        let silent = viewer.silent_for();
+        if silent >= LOST_AFTER {
+            lost = true;
+            break;
+        }
         while let Ok(update) = updates.try_recv() {
             match update {
                 Update::Line(line) => live.println(line),
@@ -272,6 +288,10 @@ fn session(
         }
         let left = deadline.saturating_duration_since(Instant::now()).as_secs();
         live.set_message(&match &busy {
+            _ if silent >= SLOW_AFTER => format!(
+                "The Mac is slow to answer, waiting for it  ·  {} left",
+                ui::duration(left)
+            ),
             Some(doing) => format!("{doing}  ·  {} left", ui::duration(left)),
             None => format!(
                 "Simulator is live in your browser  ·  {} left",
@@ -291,6 +311,12 @@ fn session(
     }
 
     watching.store(false, Ordering::Relaxed);
+    if lost {
+        live.println(ui::fail_line(format!(
+            "The Mac stopped answering  {}",
+            style(format!("nothing for {}", ui::duration(LOST_AFTER.as_secs()))).dim()
+        )));
+    }
     let stopped = remote
         .post("/stop", b"{}")
         .map(|reply| reply.status == 200)
@@ -370,7 +396,24 @@ fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Upd
     let _ = tell.send(Update::Busy(Some("Sending your changes".to_string())));
     let (branch, sha, changed) = build::commit_and_push(dir)?;
 
-    let reply = remote.post("/reload", b"{}")?;
+    // The Mac can be out of reach for a moment, and the change is already on
+    // GitHub by now, so it is asked until it answers.
+    let asked = Instant::now();
+    let reply = loop {
+        match remote.post("/reload", b"{}") {
+            Ok(reply) => break reply,
+            Err(err) if asked.elapsed() >= LOST_AFTER => return Err(err),
+            Err(_) => {
+                if !watching.load(Ordering::Relaxed) {
+                    return Ok(true);
+                }
+                let _ = tell.send(Update::Busy(Some(
+                    "Waiting for the Mac to take your changes".to_string(),
+                )));
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
     if reply.status != 200 {
         bail!("the session cannot rebuild (status {})", reply.status);
     }
@@ -566,10 +609,17 @@ impl Remote {
             Ok(response) => response,
             // An error status still has a body worth passing on.
             Err(ureq::Error::Status(_, response)) => response,
-            Err(err) => bail!("the simulator is not reachable: {err}"),
+            // Only the kind of failure is passed on. The error itself names
+            // the tunnel's address, which is not for the terminal or a log.
+            Err(ureq::Error::Transport(transport)) => {
+                bail!("the simulator is not reachable: {}", transport.kind())
+            }
         };
         let status = response.status();
         let kind = response.content_type().to_string();
+        if from_tunnel(status, &kind) {
+            bail!("the simulator is not reachable: the tunnel has lost it (status {status})")
+        }
         let frame = response.header("X-Frame").map(str::to_string);
         let mut body = Vec::new();
         response
@@ -633,6 +683,17 @@ impl Remote {
     }
 }
 
+/// Whether an answer came from the tunnel and not from the Mac behind it.
+///
+/// A Mac that is starved for a few seconds loses its connection to Cloudflare
+/// and takes up to a minute to get it back. Until then Cloudflare answers in
+/// its place, with a status of its own or a gateway error that is a web page
+/// where the agent's are JSON. Such an answer says nothing about the session
+/// except that it cannot be reached right now.
+fn from_tunnel(status: u16, kind: &str) -> bool {
+    matches!(status, 520..=530) || (matches!(status, 502..=504) && !kind.contains("json"))
+}
+
 /// What the local viewer page talks to.
 struct Viewer {
     remote: Remote,
@@ -641,8 +702,50 @@ struct Viewer {
     /// The only `Host` header accepted.
     host: String,
     ended: AtomicBool,
-    /// Frames in a row that could not be fetched.
-    failures: AtomicU32,
+    /// Whether the Mac has stopped answering, and since when.
+    silence: Mutex<Silence>,
+}
+
+impl Viewer {
+    /// Notes whether a request to the Mac was answered.
+    fn heard(&self, answered: bool) {
+        if let Ok(mut silence) = self.silence.lock() {
+            silence.heard(answered, Instant::now());
+        }
+    }
+
+    /// How long the Mac has gone without answering anything.
+    fn silent_for(&self) -> Duration {
+        self.silence
+            .lock()
+            .map(|silence| silence.lasted(Instant::now()))
+            .unwrap_or_default()
+    }
+}
+
+/// Keeps track of a Mac that has stopped answering. Silence starts with the
+/// first request that fails and ends with the first that is answered, so a
+/// session nobody is looking at, which sends no requests, is never taken
+/// for a lost one.
+#[derive(Default)]
+struct Silence {
+    since: Option<Instant>,
+}
+
+impl Silence {
+    fn heard(&mut self, answered: bool, now: Instant) {
+        if answered {
+            self.since = None;
+        } else if self.since.is_none() {
+            self.since = Some(now);
+        }
+    }
+
+    fn lasted(&self, now: Instant) -> Duration {
+        self.since
+            .map(|since| now.saturating_duration_since(since))
+            .unwrap_or_default()
+    }
 }
 
 /// The viewer page. When working on its design, set `SWIFTBRIDGE_VIEWER` to
@@ -705,14 +808,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
                 .strip_prefix("after=")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0);
-            let reply = viewer.remote.get(&format!("/frame?after={after}"));
-            match &reply {
-                Ok(reply) if reply.status < 400 => viewer.failures.store(0, Ordering::Relaxed),
-                _ => {
-                    viewer.failures.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            reply
+            viewer.remote.get(&format!("/frame?after={after}"))
         }
         (Method::Post, "stop") => {
             // The main loop tells the agent to stop once it sees this.
@@ -733,6 +829,8 @@ fn handle(mut request: Request, viewer: &Viewer) {
         _ => return not_found(request),
     };
 
+    // Any answer from the Mac, even a refusal, shows it is still there.
+    viewer.heard(reply.is_ok());
     match reply {
         Ok(reply) => {
             let frame = reply.frame.map(|number| header("X-Frame", &number));
@@ -740,7 +838,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
         }
         Err(_) => send(
             request,
-            502,
+            AWAY,
             "application/json",
             br#"{"error":"the simulator is not reachable"}"#.to_vec(),
             None,
@@ -834,6 +932,42 @@ fn join_sockets(request: Request, viewer: &Viewer, path: &str) -> Option<(PageSo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_lasts_from_the_first_failure_to_the_next_answer() {
+        let start = Instant::now();
+        let later = |seconds| start + Duration::from_secs(seconds);
+        let mut silence = Silence::default();
+        assert_eq!(silence.lasted(later(100)), Duration::ZERO);
+
+        silence.heard(false, later(10));
+        silence.heard(false, later(40));
+        assert_eq!(silence.lasted(later(70)), Duration::from_secs(60));
+
+        silence.heard(true, later(71));
+        assert_eq!(silence.lasted(later(500)), Duration::ZERO);
+
+        silence.heard(false, later(600));
+        assert_eq!(silence.lasted(later(605)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn answers_from_the_tunnel_are_not_taken_for_the_mac() {
+        // Cloudflare's own statuses, and its gateway errors, which are pages.
+        assert!(from_tunnel(530, "text/html"));
+        assert!(from_tunnel(524, "text/plain"));
+        assert!(from_tunnel(502, "text/html"));
+        // The agent's refusals, which are JSON, and everything ordinary.
+        assert!(!from_tunnel(502, "application/json"));
+        assert!(!from_tunnel(503, "application/json"));
+        assert!(!from_tunnel(200, "text/html"));
+        assert!(!from_tunnel(401, "application/json"));
+    }
+
+    #[test]
+    fn the_viewer_knows_the_status_for_a_mac_out_of_reach() {
+        assert!(VIEWER.contains(&format!("const AWAY = {AWAY};")));
+    }
 
     #[test]
     fn the_workflow_uses_every_session_file() {

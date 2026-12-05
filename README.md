@@ -90,9 +90,26 @@ What to expect, measured from Europe against GitHub's runners in the US:
 | A code change | rebuilt and running again in about 15 seconds on a quick runner, over a minute on a slow one |
 | Start-up | two minutes on a quick runner, up to ten on a slow one, most of it booting the simulator |
 
-GitHub hands out runners of very different speeds, and sometimes has no Mac
-free for several minutes. If none turns up, the session is asked for again, up
-to three times.
+GitHub hands out Macs of two sizes, with three cores or with five, and
+sometimes has none free for several minutes. If none turns up, the session is
+asked for again, up to three times. The CLI says which size you got. On the
+larger one the simulator is smooth throughout. On the smaller one a simulator
+that has just started keeps every core busy with its own background work for a
+long while: your app stays fluid, but iOS's big animations, such as going to
+the home screen or opening Control Center, drop to a few pictures a second.
+
+A session is built to hold up on the smaller Mac. It opens only once the video
+can start, so the first thing you see moves. A rebuild runs at low priority,
+taking what drawing and recording the screen leave over.
+
+A Mac that busy sometimes loses its connection for a moment, and is out of
+reach for a minute or two. The session is still there, so nothing gives up on
+it: the viewer shows "waiting for the Mac" and picks the video up again, a
+change you saved meanwhile is sent once the Mac answers, and the CLI waits
+four minutes before it calls the session lost.
+
+A click shows a mark on the picture at once, before the simulator's own answer
+has made the trip.
 
 While a session is open, SwiftBridge watches your project. Save a file and the
 change is pushed, the app is rebuilt on the same Mac and launched again in the

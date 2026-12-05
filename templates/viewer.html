@@ -160,6 +160,24 @@
   }
   .glass canvas { position: absolute; inset: 0; }
   .glass canvas[hidden] { display: none; }
+  /* Where the finger is. It is drawn here the moment the mouse goes down,
+     because the simulator's own answer takes a trip to the Mac and back. */
+  .touch {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 34px;
+    height: 34px;
+    margin: -17px 0 0 -17px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.35);
+    box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85), 0 2px 10px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+    will-change: transform, opacity;
+  }
+  .touch.down { opacity: 1; transition: none; }
   .veil {
     position: absolute;
     inset: 10px;
@@ -252,6 +270,7 @@
     <div class="glass" id="surface">
       <img id="screen" alt="The iOS Simulator's screen" draggable="false">
       <canvas id="video" hidden></canvas>
+      <span class="touch" id="touch"></span>
     </div>
     <div class="veil" id="veil">
       <strong id="veil-title">Connecting to the simulator</strong>
@@ -279,6 +298,17 @@
   let videoLive = false; // true while video frames are arriving and showing
   let windowMode = false; // true when the picture is the Simulator's own window
   let live = null;       // the connection that carries touches as they happen
+  let away = false;      // true while the Mac is not answering
+
+  // What the program on this computer answers when the Mac did not.
+  const AWAY = 504;
+  function setAway(now) {
+    if (ended || away === now) return;
+    away = now;
+    if (away) label("speed", "waiting for the Mac", "warn");
+    // Back, but nothing has been shown yet: there is no speed to give.
+    else if (frame === 0 && !videoLive) element("speed").hidden = true;
+  }
 
   // Sets a status label's text and tone ("live", "warn" or none).
   function label(id, text, tone) {
@@ -332,6 +362,7 @@
   async function loadInfo() {
     try {
       const reply = await fetch(base + "info", { cache: "no-store" });
+      setAway(reply.status === AWAY);
       if (!reply.ok) return;
       info = await reply.json();
       secondsLeft = info.seconds_left;
@@ -354,39 +385,53 @@
 
   // Single pictures, asked for one at a time. This is what shows until video
   // starts, and what the viewer falls back to if video stops.
+  //
+  // Two things can go wrong, and they are told apart. When the program on
+  // this computer does not answer, it has stopped, and so has the session.
+  // When it answers that the Mac did not, the Mac is only out of reach: busy,
+  // or its connection dropped. That passes, usually within a minute or two,
+  // so the page keeps asking, and the program decides when to give up.
   async function watchScreen() {
-    let failures = 0;
+    let unanswered = 0;
     while (!ended) {
       if (videoLive) {
         await sleep(400);
         continue;
       }
+      let reply = null;
       try {
-        const reply = await fetch(base + "frame?after=" + frame, { cache: "no-store" });
-        // A picture that arrives after the session ended must not undo the
-        // "session ended" message.
-        if (ended) return;
-        if (reply.status === 200) {
-          frame = Number(reply.headers.get("X-Frame")) || frame + 1;
+        reply = await fetch(base + "frame?after=" + frame, { cache: "no-store" });
+      } catch (error) {
+        reply = null;
+      }
+      // A picture that arrives after the session ended must not undo the
+      // "session ended" message.
+      if (ended) return;
+      if (!reply) {
+        unanswered += 1;
+        if (unanswered > 6) {
+          end("The session has ended", "Start a new one with `swiftbridge sim`.");
+          return;
+        }
+        await sleep(500);
+        continue;
+      }
+      unanswered = 0;
+      setAway(reply.status === AWAY);
+      if (reply.status === 200) {
+        frame = Number(reply.headers.get("X-Frame")) || frame + 1;
+        try {
           const next = URL.createObjectURL(await reply.blob());
           screen.src = next;
           if (picture) URL.revokeObjectURL(picture);
           picture = next;
           shown += 1;
-          failures = 0;
           element("veil").hidden = true;
-        } else if (reply.status === 204) {
-          failures = 0;
-        } else {
-          throw new Error("status " + reply.status);
+        } catch (error) {
+          await sleep(500);
         }
-      } catch (error) {
-        failures += 1;
-        if (failures > 16) {
-          end("The session has ended", "Start a new one with `swiftbridge sim`.");
-          return;
-        }
-        await sleep(500);
+      } else if (reply.status !== 204) {
+        await sleep(1000);
       }
     }
   }
@@ -498,6 +543,17 @@
     return windowMode ? at : { x: at.x * info.width, y: at.y * info.height };
   }
 
+  // The finger drawn on the picture straight away, ahead of the video.
+  const touch = document.getElementById("touch");
+  function showTouch(at) {
+    const box = surface.getBoundingClientRect();
+    touch.style.transform = "translate(" + at.x * box.width + "px, " + at.y * box.height + "px)";
+    touch.classList.add("down");
+  }
+  function hideTouch() {
+    touch.classList.remove("down");
+  }
+
   let press = null;
   let pendingMove = null;
   function flushMove() {
@@ -509,18 +565,22 @@
     event.preventDefault();
     surface.setPointerCapture(event.pointerId);
     const at = point(event);
+    showTouch(spot(event));
     // With live input the touch goes down now and follows the mouse.
     const sent = windowMode && sendLive("d " + places(at.x) + " " + places(at.y));
     press = { at, time: performance.now(), live: sent };
   });
   surface.addEventListener("pointermove", (event) => {
-    if (!press || !press.live) return;
+    if (!press) return;
+    showTouch(spot(event));
+    if (!press.live) return;
     const first = pendingMove === null;
     pendingMove = point(event);
     if (first) requestAnimationFrame(flushMove);
   });
   surface.addEventListener("pointerup", (event) => {
     if (!press) return;
+    hideTouch();
     const from = press.at;
     const to = point(event);
     const seconds = (performance.now() - press.time) / 1000;
@@ -544,6 +604,7 @@
   surface.addEventListener("pointercancel", () => {
     if (press && press.live) sendLive("u " + places(press.at.x) + " " + places(press.at.y));
     press = null;
+    hideTouch();
   });
 
   // Scrolling. With live input the wheel drags a finger along the screen as
@@ -644,7 +705,9 @@
   setInterval(() => {
     if (ended) return;
     // The speed means nothing until the first picture has arrived.
-    if (frame > 0 || videoLive) {
+    if (away) {
+      label("speed", "waiting for the Mac", "warn");
+    } else if (frame > 0 || videoLive) {
       // A window's video only sends a frame when something changed.
       const speed = windowMode && videoLive && shown === 0 ? "still" : shown + " fps";
       label("speed", speed + (videoLive ? " · video" : ""));

@@ -90,6 +90,44 @@ SHORTEST_PRESS = 0.05
 # With the encoder silent for this long, what it has sent is a whole frame.
 QUIET = 0.02
 
+# The most elements of the screen that one answer lists, and the longest a
+# name or a value in it may be.
+MAX_ELEMENTS = 250
+MAX_NAME = 200
+# The longest an answer about the screen's elements waits for a device that
+# has not described its screen yet. The CLI gives up on a call after 25
+# seconds, and one reading can take 7.
+ELEMENTS_WAIT = 14
+# How long after it was first asked a device may take to start describing its
+# screen. Measured: 9 to 30 seconds. After this long, a screen with nothing
+# on it is taken for one that has nothing with a name.
+ELEMENTS_START = 90
+# The Simulator's own view of the device runs a little behind the device.
+# Asked right after a touch, it still describes the screen from before.
+ELEMENTS_SETTLE = 2.0
+# Kinds of element that are worth listing even without a name, because they
+# can be touched.
+TOUCHED = {
+    "button", "link", "text field", "secure text field", "search field", "text area",
+    "switch", "toggle", "check box", "slider", "stepper", "picker", "picker wheel",
+    "pop up button", "menu button", "segmented control", "radio button", "tab", "cell",
+}
+# Kinds that only hold other elements. Their names say little, and a tap in
+# their middle lands on whatever happens to be there.
+HOLDERS = {
+    "application", "window", "group", "scroll area", "scroll view", "table",
+    "collection view", "list", "outline", "layout area", "split group", "tab group",
+    "tab bar", "navigation bar", "toolbar", "unknown",
+}
+# What macOS calls an element more exactly than by its role.
+SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle", "AXTabButton"}
+# What macOS calls the part of the Simulator's window that is the device's
+# screen. Everything the app shows lies inside it.
+DEVICE_SCREEN = "iOSContentGroup"
+# Kinds that go by a plainer name. The last two are what an element is
+# called that the app describes itself, such as a drawing with a label.
+KINDS = {"static text": "text", "generic element": "element", "other": "element", "tab button": "tab"}
+
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # The start of a unit inside an H.264 stream, with the byte that says its kind.
 UNIT_START = re.compile(b"\x00\x00\x01(.)", re.S)
@@ -364,6 +402,82 @@ def coordinate(value):
     return number
 
 
+def kind_of(name):
+    """An element's kind in plain words. "AXStaticText", as macOS calls it,
+    and "XCUIElementTypeStaticText", as WebDriverAgent does, both become
+    "text"."""
+    for prefix in ("XCUIElementType", "AX"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).lower()
+    return KINDS.get(words, words)
+
+
+def flagged(value):
+    """Whether a yes-or-no fact about an element is a yes. WebDriverAgent
+    writes them as "1" and "0"."""
+    return value in (True, 1, "1", "true")
+
+
+def listing(kind, name, value, box, bounds, touch=None, disabled=False, selected=False, focused=False):
+    """One element as it is listed, or nothing when it is not worth listing:
+    off the screen, or with neither a name nor a way to be touched.
+
+    `box` is (left, top, width, height) and `bounds` the screen's (left, top,
+    right, bottom), both in the unit that touches are sent in. What is listed
+    is the part of the element that is on the screen. `touch` is where the
+    element says a touch should land, which is passed on when it lies in
+    that part.
+    """
+    name = " ".join(str(name or "").split())[:MAX_NAME]
+    value = " ".join(str(value or "").split())[:MAX_NAME]
+    if kind in HOLDERS or not (name or value or kind in TOUCHED):
+        return None
+    if not name and kind == "text":
+        name, value = value, ""
+    if value == name:
+        value = ""
+    left, top = max(box[0], bounds[0]), max(box[1], bounds[1])
+    right, bottom = min(box[0] + box[2], bounds[2]), min(box[1] + box[3], bounds[3])
+    # What is left of it on the screen must be large enough to touch.
+    if right - left < (bounds[2] - bounds[0]) / 200 or bottom - top < (bounds[3] - bounds[1]) / 400:
+        return None
+    entry = {
+        "kind": kind, "label": name, "value": value,
+        "x": round(left, 4), "y": round(top, 4),
+        "width": round(right - left, 4), "height": round(bottom - top, 4),
+    }
+    if touch and left <= touch[0] <= right and top <= touch[1] <= bottom:
+        entry["touch_x"], entry["touch_y"] = round(touch[0], 4), round(touch[1], 4)
+    for flag, holds in (("disabled", disabled), ("selected", selected), ("focused", focused)):
+        if holds:
+            entry[flag] = True
+    return entry
+
+
+class NotYet(Exception):
+    """The device has not started describing its screen."""
+
+
+def device_part(everything):
+    """Picks the device's screen out of everything in the Simulator's window,
+    which also holds the window's own buttons and the device's side buttons.
+    Returns the screen and the elements on it.
+
+    `everything` lists the elements in the order they were met, each with how
+    deep it lies, so what is on the screen follows the screen itself for as
+    long as it lies deeper."""
+    for at, element in enumerate(everything):
+        if element["subrole"] == DEVICE_SCREEN and "x" in element:
+            inside = []
+            for inner in everything[at + 1:]:
+                if inner["depth"] <= element["depth"]:
+                    break
+                inside.append(inner)
+            return element, inside
+    raise RuntimeError("the Simulator's window shows no device")
+
+
 class Window:
     """The simulator as its own window on the Mac's screen.
 
@@ -385,6 +499,14 @@ class Window:
         self.capture = {"rate": WINDOW_RATE}
         self.input = None
         self.pressed_at = 0.0
+        # One reading of the screen's elements at a time.
+        self.reading = threading.Lock()
+        # Whether the device has described its screen yet. It starts doing
+        # so only once somebody asks, and the first answers are empty.
+        self.described = False
+        # When it was first asked to, and when the simulator was last touched.
+        self.asked_at = None
+        self.touched_at = 0.0
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -499,10 +621,91 @@ class Window:
                     log(f"picture failed: {error}")
                     time.sleep(1)
 
+    # Reading
+
+    def read_window(self):
+        """Everything macOS accessibility says is in the Simulator's window,
+        in the order it is met, each with how deep it lies."""
+        with self.reading:
+            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
+        if found.returncode != 0:
+            raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
+        return json.loads(found.stdout)
+
+    def elements(self):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is as fractions of the picture.
+
+        The Simulator passes the device's accessibility on to the Mac, so the
+        helper reads it from the Simulator's window like any Mac app's."""
+        # An empty screen is asked about again. Between two screens of the
+        # app that is over in a moment. Before the device has ever described
+        # its screen it was measured at 9 seconds, and can be more.
+        began = time.time()
+        if self.asked_at is None:
+            self.asked_at = began
+        settling = self.touched_at + ELEMENTS_SETTLE - began
+        if settling > 0:
+            time.sleep(settling)
+        until = began + (5 if self.described else ELEMENTS_WAIT)
+        while True:
+            seen = self.read_window()
+            screen, inside = device_part(seen["elements"])
+            if inside or time.time() >= until:
+                break
+            time.sleep(1.5)
+        if not self.described:
+            waited = time.time() - self.asked_at
+            if not inside and waited < ELEMENTS_START:
+                raise NotYet()
+            self.described = True
+            if inside:
+                log(f"the device describes its screen, {waited:.0f} s after it was first asked")
+            else:
+                log(f"the device described nothing in {waited:.0f} s; its screen is taken to have no names")
+
+        across, down = max(self.width - 1, 1), max(self.height - 1, 1)
+
+        def placed(element):
+            """An element's box as fractions of the picture."""
+            return (
+                (element["x"] - self.left) / across, (element["y"] - self.top) / down,
+                element["width"] / across, element["height"] / down,
+            )
+
+        def touched(element):
+            """Where a touch on it should land, as fractions of the picture."""
+            if "touch_x" not in element:
+                return None
+            return (element["touch_x"] - self.left) / across, (element["touch_y"] - self.top) / down
+
+        left, top, width, height = placed(screen)
+        listed = []
+        for element in inside:
+            if "x" not in element:
+                continue
+            kind = kind_of(element["subrole"] if element["subrole"] in SUBROLES else element["role"])
+            value, selected = element["value"], element.get("selected") is True
+            if kind == "tab":
+                # A tab says whether it is the open one as a 1 or a 0.
+                value, selected = "", selected or value == "1"
+            entry = listing(
+                kind, element["label"] or element["title"], value,
+                placed(element), (left, top, left + width, top + height),
+                touch=touched(element),
+                disabled=element.get("enabled") is False,
+                selected=selected,
+                focused=element.get("focused") is True,
+            )
+            if entry:
+                listed.append(entry)
+        return {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
+
     # Touching
 
     def send(self, line):
         """Hands one input command to the helper and waits for its answer."""
+        self.touched_at = time.time()
         with self.lock:
             if self.input is None or self.input.poll() is not None:
                 self.input = subprocess.Popen(
@@ -685,6 +888,36 @@ class WebDriver:
 
     def home(self):
         self.post("/wda/pressButton", {"name": "home"})
+
+    def elements(self):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is in the device's points."""
+        with self.lock:
+            tree = wda("GET", f"/session/{self.session}/source?format=json", timeout=30)["value"]
+        listed = []
+
+        def walk(node, depth):
+            if not isinstance(node, dict) or depth > 80:
+                return
+            box = node.get("rect") or {}
+            if flagged(node.get("isVisible", True)) and all(
+                    isinstance(box.get(side), (int, float)) for side in ("x", "y", "width", "height")):
+                entry = listing(
+                    kind_of(str(node.get("type") or "")),
+                    node.get("label") or node.get("name"), node.get("value"),
+                    (box["x"], box["y"], box["width"], box["height"]),
+                    (0, 0, self.width, self.height),
+                    disabled=not flagged(node.get("isEnabled", True)),
+                    selected=flagged(node.get("isSelected")),
+                    focused=flagged(node.get("isFocused")),
+                )
+                if entry:
+                    listed.append(entry)
+            for child in node.get("children") or []:
+                walk(child, depth + 1)
+
+        walk(tree, 0)
+        return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
 
     def live(self, message):
         raise ValueError("live input needs the window route")
@@ -1078,6 +1311,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(204)
             number, kind, data = frame
             self.reply(200, data, kind, {"X-Frame": str(number)})
+        elif url.path == "/elements":
+            try:
+                found = DEVICE.elements()
+            except NotYet:
+                return self.reply(503, {"error": "the device is not describing its screen yet"})
+            except Exception as error:
+                log(f"elements failed: {error}")
+                return self.reply(502, {"error": "what is on the screen could not be read"})
+            self.reply(200, found)
         elif url.path == "/video":
             self.stream_video()
         elif url.path == "/input":

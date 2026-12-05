@@ -11,6 +11,8 @@
 //   sim_screen window                prints "id x y width height" of the device
 //                                    window, then the display's width and height
 //   sim_screen serve                 takes input commands, one per line
+//   sim_screen elements              prints what is in the device window, as
+//                                    macOS accessibility describes it, in JSON
 //
 // Input commands give positions in points on the Mac's screen:
 //   down X Y | move X Y | up X Y     the mouse button, for taps and drags
@@ -219,6 +221,253 @@ func perform(_ line: String) -> Bool {
     return true
 }
 
+// MARK: - What is on the screen
+
+/// What macOS calls the part of the Simulator's window that is the device's
+/// screen. Everything the app shows lies inside it.
+let deviceScreen = "iOSContentGroup"
+
+/// One attribute of an accessibility element, or nothing when it has none.
+func axValue(_ element: AXUIElement, _ name: String) -> AnyObject? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+    return value
+}
+
+/// Several attributes in one question, which is far quicker than asking for
+/// each: every question goes to the Simulator and from there to the device.
+func axValues(_ element: AXUIElement, _ names: [String]) -> [AnyObject?] {
+    var values: CFArray?
+    let asked = AXUIElementCopyMultipleAttributeValues(
+        element, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values
+    )
+    if asked == .success, let all = values as? [AnyObject], all.count == names.count {
+        return all.map { $0 as AnyObject? }
+    }
+    return names.map { axValue(element, $0) }
+}
+
+func axText(_ value: AnyObject?) -> String {
+    var text = ""
+    if let string = value as? String {
+        text = string
+    } else if let attributed = value as? NSAttributedString {
+        text = attributed.string
+    } else if let number = value as? NSNumber {
+        text = number.stringValue
+    }
+    return String(text.prefix(400))
+}
+
+func axFlag(_ value: AnyObject?) -> Bool? {
+    guard let value = value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+    return (value as? NSNumber)?.boolValue
+}
+
+func axPoint(_ value: AnyObject?) -> CGPoint? {
+    guard let value = value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    guard AXValueGetValue(value as! AXValue, .cgPoint, &point), point.x.isFinite, point.y.isFinite
+    else { return nil }
+    return point
+}
+
+func axFrame(_ position: AnyObject?, _ size: AnyObject?) -> CGRect? {
+    guard let position = position, let size = size,
+          CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
+    else { return nil }
+    var origin = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+          AXValueGetValue(size as! AXValue, .cgSize, &extent),
+          origin.x.isFinite, origin.y.isFinite, extent.width.isFinite, extent.height.isFinite
+    else { return nil }
+    return CGRect(origin: origin, size: extent)
+}
+
+/// Everything macOS accessibility says is in the device window: the window's
+/// own buttons and, among them, what the app on the device shows. The
+/// Simulator passes the device's accessibility on to the Mac, so nothing has
+/// to be installed on the device for this.
+///
+/// Elements come in the order they are met, each with how deep it lies, and
+/// with positions in points on the Mac's screen, as the mouse uses them.
+func screenElements() -> [String: Any]? {
+    guard let window = deviceWindow() else { return nil }
+    let app = AXUIElementCreateApplication(window.process)
+    AXUIElementSetMessagingTimeout(app, 3)
+
+    // The device's window is the one that lies where the picture is taken.
+    var top: AXUIElement?
+    var nearest = CGFloat.greatestFiniteMagnitude
+    let windows: [AXUIElement] = (axValue(app, "AXWindows") as? [AXUIElement]) ?? []
+    for candidate in windows {
+        let placed = axValues(candidate, ["AXPosition", "AXSize"])
+        guard let frame = axFrame(placed[0], placed[1]) else { continue }
+        let off = abs(frame.minX - window.frame.minX) + abs(frame.minY - window.frame.minY)
+            + abs(frame.width - window.frame.width) + abs(frame.height - window.frame.height)
+        if off < nearest {
+            nearest = off
+            top = candidate
+        }
+    }
+    guard let root = top else { return nil }
+
+    let names = [
+        "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
+        "AXHelp", "AXIdentifier", "AXPosition", "AXSize", "AXEnabled", "AXFocused",
+        "AXSelected", "AXChildren", "AXActivationPoint",
+    ]
+    // A screen has a few dozen elements. The limits are for one that never
+    // ends, such as a list that makes its rows as they are asked for.
+    let deadline = Date().addingTimeInterval(10)
+    var found: [[String: Any]] = []
+    var cut = false
+    // What is listed so far, by what it is and where, so that an element
+    // that is met a second time is listed once.
+    var listed = Set<String>()
+    // The device's screen, once it has been met.
+    var screen = CGRect.null
+
+    func mark(_ values: [AnyObject?], _ frame: CGRect?) -> String {
+        var place = "-"
+        if let frame = frame {
+            place = String(Int(frame.minX)) + "," + String(Int(frame.minY)) + ","
+                + String(Int(frame.width)) + "," + String(Int(frame.height))
+        }
+        return [axText(values[0]), axText(values[1]), axText(values[3]), axText(values[4]),
+                axText(values[5]), place].joined(separator: "|")
+    }
+
+    /// What lies in `area` and is not listed yet, found by asking at one
+    /// place after another what is there. A place inside something that was
+    /// already found is skipped.
+    func search(_ area: CGRect) -> [AXUIElement] {
+        let asking = [
+            "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
+            "AXPosition", "AXSize",
+        ]
+        let across: CGFloat = 22
+        let down: CGFloat = 16
+        var met: [AXUIElement] = []
+        var seen = Set<String>()
+        var covered: [CGRect] = []
+        var asked = 0
+        var y = area.minY + down / 2
+        while y < area.maxY {
+            var x = area.minX + across / 2
+            while x < area.maxX {
+                let place = CGPoint(x: x, y: y)
+                x += across
+                if covered.contains(where: { $0.contains(place) }) { continue }
+                if asked >= 240 || Date() > deadline {
+                    cut = true
+                    return met
+                }
+                asked += 1
+                var hit: AXUIElement?
+                guard AXUIElementCopyElementAtPosition(app, Float(place.x), Float(place.y), &hit) == .success,
+                      let first = hit
+                else { continue }
+                let values = axValues(first, asking)
+                let frame = axFrame(values[6], values[7])
+                let known = mark(values, frame)
+                // Smaller than the area, it need not be asked about again.
+                // The group itself, or one around it, lies at every place.
+                var within = false
+                if let frame = frame, frame.width * frame.height < area.width * area.height {
+                    within = true
+                    covered.append(frame)
+                }
+                if !within || listed.contains(known) || seen.contains(known) { continue }
+                seen.insert(known)
+                met.append(first)
+
+                // The group it lies in does name its children when it is
+                // reached from one of them, so the others come with it.
+                guard let parent = axValue(first, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID()
+                else { continue }
+                let around = axValues(parent as! AXUIElement, ["AXSubrole", "AXChildren"])
+                if axText(around[0]) == deviceScreen { continue }
+                let family: [AXUIElement] = (around[1] as? [AXUIElement]) ?? []
+                for member in family {
+                    let values = axValues(member, asking)
+                    let frame = axFrame(values[6], values[7])
+                    let known = mark(values, frame)
+                    if listed.contains(known) || seen.contains(known) { continue }
+                    seen.insert(known)
+                    if let frame = frame { covered.append(frame) }
+                    met.append(member)
+                }
+            }
+            y += down
+        }
+        return met
+    }
+
+    /// Lists an element and what lies in it.
+    func walk(_ element: AXUIElement, _ depth: Int, _ onDevice: Bool) {
+        if found.count >= 800 || depth > 60 || Date() > deadline {
+            cut = true
+            return
+        }
+        let values = axValues(element, names)
+        let frame = axFrame(values[8], values[9])
+        let known = mark(values, frame)
+        if listed.contains(known) { return }
+        listed.insert(known)
+
+        let role = axText(values[0])
+        let isScreen = axText(values[1]) == deviceScreen
+        if isScreen, let frame = frame { screen = frame }
+        var entry: [String: Any] = [
+            "depth": depth,
+            "role": role,
+            "subrole": axText(values[1]),
+            "kind": axText(values[2]),
+            "title": axText(values[3]),
+            "label": axText(values[4]),
+            "value": axText(values[5]),
+            "help": axText(values[6]),
+            "id": axText(values[7]),
+        ]
+        if let frame = frame {
+            entry["x"] = Double(frame.minX)
+            entry["y"] = Double(frame.minY)
+            entry["width"] = Double(frame.width)
+            entry["height"] = Double(frame.height)
+        }
+        if let enabled = axFlag(values[10]) { entry["enabled"] = enabled }
+        if let focused = axFlag(values[11]) { entry["focused"] = focused }
+        if let selected = axFlag(values[12]) { entry["selected"] = selected }
+        // Where the element says a touch should land to use it. For a
+        // switch with its name beside it, that is the switch, not the middle.
+        if let touch = axPoint(values[14]) {
+            entry["touch_x"] = Double(touch.x)
+            entry["touch_y"] = Double(touch.y)
+        }
+        found.append(entry)
+
+        var children: [AXUIElement] = (values[13] as? [AXUIElement]) ?? []
+        // On the device, a group inside a group names no children when it
+        // is asked for them: a tab bar comes without its tabs, a navigation
+        // bar without its title and buttons. They are there, and are found
+        // by asking what lies at each place in the group.
+        if onDevice, role == "AXGroup", children.isEmpty, let frame = frame {
+            let area = frame.intersection(screen)
+            if !area.isNull, area.width >= 20, area.height >= 20 {
+                children = search(area)
+            }
+        }
+        for child in children {
+            walk(child, depth + 1, onDevice || isScreen)
+        }
+    }
+
+    walk(root, 0, false)
+    return ["elements": found, "cut": cut]
+}
+
 // MARK: - Commands
 
 let arguments = CommandLine.arguments
@@ -255,6 +504,12 @@ case "serve":
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
+case "elements":
+    guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
+    guard JSONSerialization.isValidJSONObject(seen),
+          let data = try? JSONSerialization.data(withJSONObject: seen)
+    else { fail("what is on the screen could not be written down") }
+    FileHandle.standardOutput.write(data)
 default:
-    fail("usage: sim_screen check | display | window | serve")
+    fail("usage: sim_screen check | display | window | serve | elements")
 }

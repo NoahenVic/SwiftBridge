@@ -317,7 +317,8 @@ each call.
 | `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app |
 | `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
 | `sim_screenshot` | A picture of the simulator as it is now |
-| `sim_tap`, `sim_swipe`, `sim_type`, `sim_press` | Touches and keys, each answered with a picture taken just after |
+| `sim_elements` | What is on the screen by name: each button, field and piece of text, with what it holds and where it is |
+| `sim_tap`, `sim_swipe`, `sim_type`, `sim_press` | Touches and keys, each answered with a picture taken just after. A tap goes to a position, or to an element by its label |
 | `sim_reload` | Rebuilds the app inside the open session after a change; answers with the compiler's errors, or with a picture of the new app |
 | `sim_open_viewer` | Opens the live simulator in your browser, so you can watch the agent work |
 | `sim_end` | Ends the session and releases the Mac |
@@ -333,8 +334,15 @@ How it behaves:
   In a session on a 5-core Mac, a change that did not compile came back with
   its errors after 14 seconds, and the corrected one was running after 14
   seconds too.
-- The agent works from pictures. Positions are pixels in the newest
-  screenshot, and there is no list of the controls on screen.
+- The agent works from pictures, from names, or from both. `sim_elements`
+  lists what the app tells iOS accessibility: each button, field, tab and
+  piece of text, with its label, what it holds and where it is, in the pixels
+  of the newest screenshot. `sim_tap` takes one of those labels instead of a
+  position. Something the app only draws, without describing it, is in the
+  picture and not in the list. The simulator starts describing its screen the
+  first time it is asked, once in a session. On a 3-core Mac that took from
+  ten seconds to a couple of minutes, in which the agent is told to ask again;
+  after that a list takes one to four seconds.
 - After a build the agent gets a small copy of the screenshot, which the build
   workflow makes. A project created with an earlier version has no such step:
   there the agent gets the full screenshot when it is under 1.5 MB, and

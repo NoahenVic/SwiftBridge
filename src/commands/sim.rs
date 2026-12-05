@@ -904,6 +904,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
         (Method::Get, "video") => return relay_video(request, viewer),
         (Method::Get, "input") => return relay_input(request, viewer),
         (Method::Get, "info") => viewer.remote.get("/info"),
+        (Method::Get, "elements") => viewer.remote.get("/elements"),
         (Method::Get, "frame") => {
             let after: u64 = query
                 .strip_prefix("after=")
@@ -1076,6 +1077,19 @@ mod tests {
         for (path, _) in &SESSION_FILES[1..] {
             assert!(workflow.contains(path), "the workflow never mentions {path}");
         }
+    }
+
+    #[test]
+    fn the_screens_elements_are_read_where_the_probe_found_them() {
+        // The helper lists the Simulator's window, the agent picks the
+        // device's screen out of it by the name macOS gives that part, and
+        // serves the result at the address the viewer passes on.
+        let (agent, helper) = (SESSION_FILES[1].1, SESSION_FILES[2].1);
+        assert!(helper.contains(r#"case "elements":"#));
+        assert!(helper.contains(r#"let deviceScreen = "iOSContentGroup""#));
+        assert!(agent.contains(r#"[HELPER, "elements"]"#));
+        assert!(agent.contains(r#"DEVICE_SCREEN = "iOSContentGroup""#));
+        assert!(agent.contains(r#"url.path == "/elements""#));
     }
 
     #[test]

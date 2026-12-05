@@ -32,10 +32,12 @@ const TEMPLATES: [&str; 2] = ["swiftui", "demo"];
 pub const INSTRUCTIONS: &str = "SwiftBridge builds and runs iOS apps from a computer that is not a Mac, \
 on GitHub's macOS runners. Use `build` to check that a project compiles; it returns a screenshot of the \
 app in the iOS Simulator. To try the app out, open one live session with `sim_start` and keep using it: \
-look with `sim_screenshot`, act with `sim_tap`, `sim_swipe`, `sim_type` and `sim_press`, and after \
+look with `sim_screenshot`, or with `sim_elements`, which lists what is on the screen by name and \
+where; act with `sim_tap`, `sim_swipe`, `sim_type` and `sim_press`, and after \
 editing the app's source call `sim_reload`, which rebuilds the app inside the open session in well \
 under a minute. A session takes 3 to 6 minutes to start, so do not open a new one for every change. \
-Positions are pixels in the newest screenshot, measured from its top-left corner. A tool that has to \
+Positions are pixels in the newest screenshot, measured from its top-left corner; `sim_tap` also \
+takes the label of an element instead. A tool that has to \
 wait returns after about 50 seconds with what has happened so far; call `sim_status` or `build_status` \
 to keep waiting. Building and sessions commit the project's changes and push them to its GitHub \
 repository, and use the user's GitHub Actions minutes when that repository is private. Call `sim_end` \
@@ -205,11 +207,24 @@ pub fn list() -> Value {
             true,
         ),
         tool(
+            "sim_elements",
+            "List what is on the screen",
+            "Lists what the app shows, by name: each button, field, switch, tab and piece of text, with what it holds and where to tap it in the newest screenshot's pixels. Use it to find where to tap without guessing from a picture, and to check that a screen has arrived before acting on it. It reads what the app tells iOS accessibility, so something the app only draws is not listed; sim_screenshot shows that.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
             "sim_tap",
             "Tap",
-            "Taps the simulator's screen at a position taken from the newest screenshot.",
-            json!({ "x": x("Where to tap"), "y": y("Where to tap"), "screenshot": look }),
-            &["x", "y"],
+            "Taps the simulator's screen: at a position taken from the newest screenshot, or on the element that `label` names. Give `x` and `y`, or `label`.",
+            json!({
+                "x": x("Where to tap"),
+                "y": y("Where to tap"),
+                "label": { "type": "string", "description": "The label of the element to tap, as sim_elements lists it, for example \"Sign in\". Capitals do not matter, and a field without a label goes by what it holds. Used instead of x and y." },
+                "screenshot": look,
+            }),
+            &[],
             false,
         ),
         tool(
@@ -376,6 +391,7 @@ impl Tools {
             "sim_start" => self.sim_start(args, call),
             "sim_status" => self.sim_status(args, call),
             "sim_screenshot" => self.sim_screenshot(),
+            "sim_elements" => self.sim_elements(),
             "sim_tap" => self.sim_tap(args),
             "sim_swipe" => self.sim_swipe(args),
             "sim_type" => self.sim_type(args),
@@ -646,11 +662,49 @@ impl Tools {
         Ok(Answer::ok("The simulator's screen as it is now.").showing(picture))
     }
 
+    fn sim_elements(&self) -> Result<Answer> {
+        let session = self.open_session()?;
+        let seen = session.screen()?.elements()?;
+        let (width, height) = seen.picture;
+        let count = match seen.elements.len() {
+            0 => {
+                return Ok(Answer::ok(
+                    "Nothing on the screen has a name. The app may draw its screen without telling \
+                     iOS accessibility what is on it, or the screen may still be changing. \
+                     Look with sim_screenshot.",
+                ))
+            }
+            1 => "1 thing is".to_string(),
+            n => format!("{n} things are"),
+        };
+        Ok(Answer::ok(format!(
+            "{count} on the screen. Each position is where a tap on the element lands, in pixels \
+             of the newest screenshot ({width} by {height}), followed by the element's size. Tap \
+             one with sim_tap, by that position or by its label.\n{}",
+            seen.describe()
+        )))
+    }
+
     fn sim_tap(&self, args: &Value) -> Result<Answer> {
         let session = self.open_session()?;
-        let (x, y) = (number(args, "x")?, number(args, "y")?);
-        session.screen()?.tap(x, y)?;
-        Ok(Self::acted(&session, args, format!("Tapped at ({x}, {y}).")))
+        let screen = session.screen()?;
+        let what = match text(args, "label") {
+            Some(label) => {
+                let seen = screen.elements()?;
+                let element = seen.named(label)?;
+                screen.tap(element.x, element.y)?;
+                format!("Tapped {} at ({}, {}).", element.name(), element.x, element.y)
+            }
+            None if args["x"].is_null() && args["y"].is_null() => {
+                bail!("Say where to tap: `x` and `y`, or the `label` of an element.")
+            }
+            None => {
+                let (x, y) = (number(args, "x")?, number(args, "y")?);
+                screen.tap(x, y)?;
+                format!("Tapped at ({x}, {y}).")
+            }
+        };
+        Ok(Self::acted(&session, args, what))
     }
 
     fn sim_swipe(&self, args: &Value) -> Result<Answer> {
@@ -802,11 +856,23 @@ mod tests {
     fn tools_that_need_a_session_say_how_to_get_one() {
         let home = std::env::temp_dir();
         let tools = tools(&home);
-        for name in ["sim_screenshot", "sim_tap", "sim_swipe", "sim_type", "sim_press", "sim_reload", "sim_open_viewer"] {
+        for name in [
+            "sim_screenshot",
+            "sim_elements",
+            "sim_tap",
+            "sim_swipe",
+            "sim_type",
+            "sim_press",
+            "sim_reload",
+            "sim_open_viewer",
+        ] {
             let answer = quietly(&tools, name, json!({ "x": 1, "y": 1 }));
             assert!(answer.failed, "{name}");
             assert!(answer.text.contains("sim_start"), "{name}: {}", answer.text);
         }
+        // By its label too, a tap needs a session first.
+        let answer = quietly(&tools, "sim_tap", json!({ "label": "Sign in" }));
+        assert!(answer.failed && answer.text.contains("sim_start"), "{}", answer.text);
         assert!(!quietly(&tools, "sim_status", json!({})).failed);
         assert!(!quietly(&tools, "sim_end", json!({})).failed);
         assert!(!quietly(&tools, "build_status", json!({})).failed);

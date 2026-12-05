@@ -203,6 +203,9 @@ jobs:
             "$HELPER" display 1600 1200 || echo "The display keeps its own size"
             # The Dock would sit over the bottom of the window.
             defaults write com.apple.dock autohide -bool true || true
+            # So would the dialog macOS shows when a program quits
+            # unexpectedly, which the simulator's own apps sometimes do.
+            defaults write com.apple.CrashReporter DialogType none || true
             killall Dock > /dev/null 2>&1 || true
             open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID" || true
             for attempt in $(seq 1 90); do

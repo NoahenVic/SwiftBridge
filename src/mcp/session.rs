@@ -90,6 +90,10 @@ impl Session {
         let Some(screen) = self.screen.get() else {
             return;
         };
+        // The device describes its screen only after somebody has asked for
+        // it, and takes some seconds to start. Asking now, as the session
+        // opens, means the first sim_elements finds it ready.
+        let _ = screen.get("elements");
         let mut asked: Option<Instant> = None;
         while self.job.running() {
             if asked.is_none_or(|at| at.elapsed() >= KEEP_ALIVE) {
@@ -320,6 +324,131 @@ struct Facts {
     ends: Option<Instant>,
 }
 
+/// Something on the screen that has a name or can be touched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Element {
+    /// What it is, as in "button" or "text field".
+    pub kind: String,
+    pub label: String,
+    /// What it holds, for those that hold something: a field's text, a
+    /// switch's 1 or 0.
+    pub value: String,
+    /// Where a tap on it lands, in the last picture's pixels: the place the
+    /// element names for that, or else its middle.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub disabled: bool,
+    pub selected: bool,
+    pub focused: bool,
+}
+
+impl Element {
+    /// What it goes by: its label, or what it holds when it has none. An
+    /// empty field has no label, and holds the words that say what to type.
+    fn called(&self) -> &str {
+        match self.label.is_empty() {
+            true => &self.value,
+            false => &self.label,
+        }
+    }
+
+    /// As in `button "Sign in"`, with what it holds when it holds something:
+    /// `text field = "Email"`, `slider "Volume" = "40%"`.
+    pub fn name(&self) -> String {
+        let mut name = self.kind.clone();
+        if !self.label.is_empty() {
+            name.push_str(&format!(" \"{}\"", self.label));
+        }
+        if !self.value.is_empty() {
+            name.push_str(&format!(" = \"{}\"", self.value));
+        }
+        name
+    }
+
+    /// One line that says what it is, what it holds and where.
+    pub fn describe(&self) -> String {
+        let mut line = self.name();
+        line.push_str(&format!(" at ({}, {}), {} by {}", self.x, self.y, self.width, self.height));
+        for (set, word) in [
+            (self.selected, "selected"),
+            (self.focused, "has the keyboard"),
+            (self.disabled, "disabled"),
+        ] {
+            if set {
+                line.push_str(&format!(", {word}"));
+            }
+        }
+        line
+    }
+}
+
+/// What is on the screen at one moment.
+pub struct Elements {
+    pub elements: Vec<Element>,
+    /// Whether there was more than is listed.
+    pub more: bool,
+    /// The size of the picture that the positions are pixels in.
+    pub picture: (u32, u32),
+}
+
+impl Elements {
+    /// The one element that `label` names. Capitals do not matter. A name
+    /// that is only part of a label will do when no label is that name
+    /// exactly. When it fits several elements, one that can be used is
+    /// taken before one that cannot, and one made to be touched before one
+    /// that is only read, such as a text or a heading. A name that still
+    /// fits several is refused, since a tap on the wrong one cannot be
+    /// taken back.
+    pub fn named(&self, label: &str) -> Result<&Element> {
+        let wanted = label.trim().to_lowercase();
+        let all = || self.elements.iter();
+        let mut found: Vec<&Element> = all().filter(|element| element.called().to_lowercase() == wanted).collect();
+        if found.is_empty() && !wanted.is_empty() {
+            found = all().filter(|element| element.called().to_lowercase().contains(&wanted)).collect();
+        }
+        if found.is_empty() {
+            bail!(
+                "Nothing on the screen is called \"{}\". This is what is there:\n{}",
+                label.trim(),
+                self.describe()
+            );
+        }
+        let narrowings: [fn(&Element) -> bool; 2] = [
+            |element| !element.disabled,
+            |element| !matches!(element.kind.as_str(), "text" | "image" | "heading" | "element"),
+        ];
+        for keep in narrowings {
+            let fewer: Vec<&Element> = found.iter().copied().filter(|element| keep(element)).collect();
+            if !fewer.is_empty() {
+                found = fewer;
+            }
+        }
+        match found.as_slice() {
+            [only] => Ok(*only),
+            several => bail!(
+                "\"{}\" fits {} things on the screen. Tap the one you mean by its position:\n{}",
+                label.trim(),
+                several.len(),
+                several.iter().map(|element| element.describe()).collect::<Vec<_>>().join("\n")
+            ),
+        }
+    }
+
+    /// Every element on a line of its own.
+    pub fn describe(&self) -> String {
+        if self.elements.is_empty() {
+            return "(nothing with a name)".to_string();
+        }
+        let mut lines: Vec<String> = self.elements.iter().map(Element::describe).collect();
+        if self.more {
+            lines.push("(and more, which is not listed)".to_string());
+        }
+        lines.join("\n")
+    }
+}
+
 /// The simulator's screen, seen and touched through the viewer's address.
 #[derive(Clone)]
 pub struct Screen {
@@ -494,6 +623,81 @@ impl Screen {
         Ok((round(x / width * across), round(y / height * down)))
     }
 
+    /// What is on the screen by name, with positions in the last picture's
+    /// pixels, as `tap` takes them.
+    pub fn elements(&self) -> Result<Elements> {
+        let shown = *lock(&self.shown);
+        let (width, height) = match shown {
+            Some(size) => size,
+            // No picture was handed out yet, so its size is not known.
+            None => self.look()?.size().unwrap_or((1, 1)),
+        };
+        let reply = self.get("elements")?;
+        if reply.status == 404 {
+            bail!("This session cannot list what is on the screen.");
+        }
+        let body = serde_json::from_slice::<Value>(&reply.body).ok();
+        // The Mac answered, but had no list to give.
+        if let Some(why) = body.as_ref().and_then(|body| body["error"].as_str()) {
+            match reply.status {
+                503 => bail!(
+                    "The simulator is still getting ready to say what is on its screen. It does that \
+                     once in a session, which can take half a minute. Ask again in a few seconds, \
+                     or look with sim_screenshot meanwhile."
+                ),
+                502 => bail!(
+                    "The simulator could not say what is on its screen: {why}. Look with sim_screenshot instead."
+                ),
+                _ => {}
+            }
+        }
+        Self::accepted(Ok(reply))?;
+        let body = body.ok_or_else(|| anyhow!("the list of what is on the screen could not be read"))?;
+
+        if !lock(&self.facts).known {
+            self.learn()?;
+        }
+        let facts = lock(&self.facts);
+        // The reverse of `place`: from fractions of the picture, or the
+        // device's points, to the picture's pixels.
+        let (across, down) = if facts.fractions { (1.0, 1.0) } else { facts.points };
+        let (across, down) = (
+            f64::from(width) / across.max(f64::MIN_POSITIVE),
+            f64::from(height) / down.max(f64::MIN_POSITIVE),
+        );
+        let listed = body["elements"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let elements = listed
+            .iter()
+            .filter_map(|element| {
+                let number = |name: &str| element[name].as_f64().filter(|number| number.is_finite());
+                let (width, height) = (number("width")? * across, number("height")? * down);
+                let middle = (number("x")? * across + width / 2.0, number("y")? * down + height / 2.0);
+                // An element may name the place where a touch should land.
+                let touch = match (number("touch_x"), number("touch_y")) {
+                    (Some(x), Some(y)) => (x * across, y * down),
+                    _ => middle,
+                };
+                Some(Element {
+                    kind: element["kind"].as_str().unwrap_or_default().to_string(),
+                    label: element["label"].as_str().unwrap_or_default().to_string(),
+                    value: element["value"].as_str().unwrap_or_default().to_string(),
+                    x: touch.0.round(),
+                    y: touch.1.round(),
+                    width: width.round(),
+                    height: height.round(),
+                    disabled: element["disabled"] == true,
+                    selected: element["selected"] == true,
+                    focused: element["focused"] == true,
+                })
+            })
+            .collect();
+        Ok(Elements {
+            elements,
+            more: body["more"] == true,
+            picture: (width, height),
+        })
+    }
+
     pub fn tap(&self, x: f64, y: f64) -> Result<()> {
         let (x, y) = self.place(x, y)?;
         self.send("tap", &json!({ "x": x, "y": y }))
@@ -567,6 +771,29 @@ mod tests {
                             .with_header(Header::from_bytes("Content-Type", "image/jpeg").unwrap())
                             .with_header(Header::from_bytes("X-Frame", number.to_string()).unwrap()),
                     )
+                } else if path == "elements" && mode == "waking" {
+                    request.respond(
+                        json(r#"{"error":"the device is not describing its screen yet"}"#.to_string()).with_status_code(503),
+                    )
+                } else if path == "elements" && mode == "blind" {
+                    request.respond(
+                        json(r#"{"error":"what is on the screen could not be read"}"#.to_string()).with_status_code(502),
+                    )
+                } else if path == "elements" && mode == "window" {
+                    request.respond(json(
+                        r#"{"elements":[
+                            {"kind":"switch","label":"Clouds","value":"1","x":0.1,"y":0.1,"width":0.8,"height":0.05,"touch_x":0.8,"touch_y":0.125},
+                            {"kind":"text field","label":"","value":"Email","x":0.1,"y":0.5,"width":0.8,"height":0.05,"focused":true},
+                            {"kind":"button","label":"Sign in","value":"","x":0.25,"y":0.5,"width":0.5,"height":0.1,"disabled":true},
+                            {"kind":"button","label":"broken","value":"","x":"left","y":0.5,"width":0.5,"height":0.1}
+                        ],"more":true}"#
+                            .to_string(),
+                    ))
+                } else if path == "elements" {
+                    request.respond(json(
+                        r#"{"elements":[{"kind":"button","label":"Sign in","value":"","x":20,"y":301,"width":360,"height":50}],"more":false}"#
+                            .to_string(),
+                    ))
                 } else if path == "away" {
                     request.respond(json(r#"{"error":"the simulator is not reachable"}"#.to_string()).with_status_code(sim::AWAY))
                 } else if body.contains("\"x\":0.0") {
@@ -659,6 +886,125 @@ mod tests {
         assert!(refused.contains("position out of range"), "{refused}");
         let away = Screen::accepted(screen.get("away")).err().unwrap().to_string();
         assert!(away.contains("did not answer"), "{away}");
+    }
+
+    #[test]
+    fn what_is_on_the_screen_comes_in_the_pictures_pixels() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        let seen = screen.elements().unwrap();
+        // The picture's size was not known, so one was taken first.
+        assert_eq!(asked.lock().unwrap()[0], "GET frame?after=0");
+        assert_eq!(seen.picture, (400, 800));
+        assert!(seen.more);
+        // The one whose position could not be read is left out.
+        assert_eq!(seen.elements.len(), 3);
+
+        let button = &seen.elements[2];
+        assert_eq!((button.x, button.y, button.width, button.height), (200.0, 440.0, 200.0, 80.0));
+        assert!(button.disabled && !button.focused);
+        assert_eq!(button.describe(), "button \"Sign in\" at (200, 440), 200 by 80, disabled");
+        assert_eq!(
+            seen.elements[1].describe(),
+            "text field = \"Email\" at (200, 420), 320 by 40, has the keyboard"
+        );
+        assert!(seen.describe().ends_with("(and more, which is not listed)"));
+        // A switch says where to touch it, which is not its middle.
+        assert_eq!(seen.elements[0].describe(), "switch \"Clouds\" = \"1\" at (320, 100), 320 by 40");
+
+        // A tap on an element's middle lands where the simulator has it.
+        screen.tap(button.x, button.y).unwrap();
+        assert_eq!(asked.lock().unwrap().last().unwrap(), r#"POST tap {"x":0.5,"y":0.55}"#);
+    }
+
+    #[test]
+    fn what_is_on_the_screen_in_points_comes_in_pixels_too() {
+        // A picture at half the device's size in points.
+        let (address, _) = viewer("points", (201, 437), (402, 874));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        let seen = screen.elements().unwrap();
+        let button = &seen.elements[0];
+        assert_eq!((button.x, button.y, button.width, button.height), (100.0, 163.0, 180.0, 25.0));
+        assert!(!seen.more);
+    }
+
+    #[test]
+    fn a_screen_that_cannot_be_read_says_what_to_do_instead() {
+        let (address, _) = viewer("blind", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        let refused = screen.elements().err().unwrap().to_string();
+        assert!(refused.contains("could not be read"), "{refused}");
+        assert!(refused.contains("sim_screenshot"), "{refused}");
+
+        // A device that has not started describing its screen is another
+        // matter: that passes by itself.
+        let (address, _) = viewer("waking", (400, 800), (400, 800));
+        let waking = Screen::new(&address).elements().err().unwrap().to_string();
+        assert!(waking.contains("still getting ready"), "{waking}");
+        assert!(waking.contains("Ask again"), "{waking}");
+    }
+
+    fn element(kind: &str, label: &str, value: &str) -> Element {
+        Element {
+            kind: kind.to_string(),
+            label: label.to_string(),
+            value: value.to_string(),
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+            disabled: false,
+            selected: false,
+            focused: false,
+        }
+    }
+
+    fn screenful(elements: Vec<Element>) -> Elements {
+        Elements {
+            elements,
+            more: false,
+            picture: (400, 800),
+        }
+    }
+
+    #[test]
+    fn an_element_is_found_by_what_it_is_called() {
+        let seen = screenful(vec![
+            element("text", "Sign in", ""),
+            element("button", "Sign in", ""),
+            element("button", "Sign in with Apple", ""),
+            element("text field", "", "Email"),
+            element("image", "Lock", ""),
+            Element {
+                disabled: true,
+                ..element("button", "Delete", "")
+            },
+            element("button", "Delete", ""),
+            element("button", "Cancel", ""),
+            element("button", "Cancel", ""),
+            element("heading", "Commands", ""),
+            element("tab", "Commands", ""),
+        ]);
+        // The whole name before a part of it, and the button before the text.
+        assert_eq!(seen.named("sign in").unwrap(), &seen.elements[1]);
+        assert_eq!(seen.named("with Apple").unwrap(), &seen.elements[2]);
+        // A field without a label goes by what it holds.
+        assert_eq!(seen.named(" Email ").unwrap(), &seen.elements[3]);
+        // A picture is found when nothing else has the name.
+        assert_eq!(seen.named("lock").unwrap(), &seen.elements[4]);
+        // The one that can be used, not the one that cannot.
+        assert_eq!(seen.named("Delete").unwrap(), &seen.elements[6]);
+        // The tab, not the heading of the screen it opens.
+        assert_eq!(seen.named("commands").unwrap(), &seen.elements[10]);
+
+        let several = seen.named("Cancel").unwrap_err().to_string();
+        assert!(several.contains("fits 2 things"), "{several}");
+        assert!(several.contains("button \"Cancel\" at (10, 20), 30 by 40"), "{several}");
+
+        let none = seen.named("Sign out").unwrap_err().to_string();
+        assert!(none.contains("Nothing on the screen is called \"Sign out\""), "{none}");
+        assert!(none.contains("text field = \"Email\""), "{none}");
     }
 
     #[test]

@@ -68,7 +68,7 @@ fn the_server_speaks_the_protocol_over_its_pipes_and_leaves_when_they_close() {
     assert!(answer(1)["result"]["instructions"].as_str().unwrap().contains("sim_start"));
 
     let tools = answer(2)["result"]["tools"].as_array().unwrap();
-    for name in ["doctor", "build", "sim_start", "sim_screenshot", "sim_tap", "sim_reload", "sim_end"] {
+    for name in ["doctor", "build", "sim_start", "sim_screenshot", "sim_elements", "sim_tap", "sim_reload", "sim_end"] {
         assert!(tools.iter().any(|tool| tool["name"] == name), "{name} is missing");
     }
 

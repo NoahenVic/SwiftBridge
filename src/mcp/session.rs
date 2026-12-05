@@ -391,9 +391,31 @@ pub struct Elements {
     pub more: bool,
     /// The size of the picture that the positions are pixels in.
     pub picture: (u32, u32),
+    /// For how many seconds the simulator has been asked without ever
+    /// describing anything, when that is why nothing is listed. An empty
+    /// list then says little: the screen may have no names, or the
+    /// simulator may not have started describing it.
+    pub silent: Option<u64>,
 }
 
 impl Elements {
+    /// What to tell an agent when nothing is listed.
+    pub fn nothing(&self) -> String {
+        match self.silent {
+            Some(seconds) => format!(
+                "The simulator has described nothing on its screen in the {seconds} seconds since it \
+                 was first asked, so what is there cannot be told by name. Either the app tells iOS \
+                 accessibility nothing about its screen, or the simulator has not started describing \
+                 it, which on a small Mac can take minutes. Work from sim_screenshot, and ask again \
+                 later."
+            ),
+            None => "Nothing on the screen has a name. The app may draw its screen without telling \
+                     iOS accessibility what is on it, or the screen may still be changing. \
+                     Look with sim_screenshot."
+                .to_string(),
+        }
+    }
+
     /// The one element that `label` names. Capitals do not matter. A name
     /// that is only part of a label will do when no label is that name
     /// exactly. When it fits several elements, one that can be used is
@@ -407,6 +429,9 @@ impl Elements {
         let mut found: Vec<&Element> = all().filter(|element| element.called().to_lowercase() == wanted).collect();
         if found.is_empty() && !wanted.is_empty() {
             found = all().filter(|element| element.called().to_lowercase().contains(&wanted)).collect();
+        }
+        if self.elements.is_empty() {
+            bail!("\"{}\" could not be looked for. {}", label.trim(), self.nothing());
         }
         if found.is_empty() {
             bail!(
@@ -695,6 +720,7 @@ impl Screen {
             elements,
             more: body["more"] == true,
             picture: (width, height),
+            silent: body["silent"].as_u64(),
         })
     }
 
@@ -775,6 +801,8 @@ mod tests {
                     request.respond(
                         json(r#"{"error":"the device is not describing its screen yet"}"#.to_string()).with_status_code(503),
                     )
+                } else if path == "elements" && mode == "silent" {
+                    request.respond(json(r#"{"elements":[],"more":false,"silent":95}"#.to_string()))
                 } else if path == "elements" && mode == "blind" {
                     request.respond(
                         json(r#"{"error":"what is on the screen could not be read"}"#.to_string()).with_status_code(502),
@@ -945,6 +973,28 @@ mod tests {
         assert!(waking.contains("Ask again"), "{waking}");
     }
 
+    #[test]
+    fn a_simulator_that_never_described_anything_is_not_taken_for_an_empty_screen() {
+        let (address, _) = viewer("silent", (400, 800), (400, 800));
+        let seen = Screen::new(&address).elements().unwrap();
+        assert!(seen.elements.is_empty());
+        assert_eq!(seen.silent, Some(95));
+        let nothing = seen.nothing();
+        assert!(nothing.contains("described nothing on its screen in the 95 seconds"), "{nothing}");
+        assert!(nothing.contains("has not started"), "{nothing}");
+        assert!(!nothing.contains("has a name"), "{nothing}");
+        // A tap by name says the same, and not that the name is missing.
+        let unfound = seen.named("Sign in").unwrap_err().to_string();
+        assert!(unfound.starts_with("\"Sign in\" could not be looked for."), "{unfound}");
+        assert!(unfound.contains("ask again"), "{unfound}");
+
+        // One that has described a screen before does have an empty screen.
+        let empty = screenful(Vec::new());
+        assert!(empty.nothing().starts_with("Nothing on the screen has a name."));
+        let unfound = empty.named("Sign in").unwrap_err().to_string();
+        assert!(unfound.contains("Nothing on the screen has a name."), "{unfound}");
+    }
+
     fn element(kind: &str, label: &str, value: &str) -> Element {
         Element {
             kind: kind.to_string(),
@@ -965,6 +1015,7 @@ mod tests {
             elements,
             more: false,
             picture: (400, 800),
+            silent: None,
         }
     }
 

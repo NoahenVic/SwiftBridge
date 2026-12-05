@@ -667,13 +667,7 @@ impl Tools {
         let seen = session.screen()?.elements()?;
         let (width, height) = seen.picture;
         let count = match seen.elements.len() {
-            0 => {
-                return Ok(Answer::ok(
-                    "Nothing on the screen has a name. The app may draw its screen without telling \
-                     iOS accessibility what is on it, or the screen may still be changing. \
-                     Look with sim_screenshot.",
-                ))
-            }
+            0 => return Ok(Answer::ok(seen.nothing())),
             1 => "1 thing is".to_string(),
             n => format!("{n} things are"),
         };

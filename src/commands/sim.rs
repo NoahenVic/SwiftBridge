@@ -21,6 +21,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ const SECRET: &str = "SWIFTBRIDGE_SESSION_TOKEN";
 const OPEN_STEP: &str = "Keep session open";
 
 /// Files the session needs in the project, written if missing or out of date.
-const SESSION_FILES: [(&str, &str); 2] = [
+const SESSION_FILES: [(&str, &str); 3] = [
     (
         ".github/workflows/swiftbridge-sim.yml",
         include_str!("../../templates/sim.yml"),
@@ -42,6 +43,10 @@ const SESSION_FILES: [(&str, &str); 2] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
     ),
+    (
+        ".github/swiftbridge/sim_screen.swift",
+        include_str!("../../templates/sim_screen.swift"),
+    ),
 ];
 const VIEWER: &str = include_str!("../../templates/viewer.html");
 
@@ -49,8 +54,16 @@ const VIEWER: &str = include_str!("../../templates/viewer.html");
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 /// The largest request body accepted from the viewer page.
 const MAX_BODY: usize = 4096;
+/// The longest input message passed on from the viewer page.
+const MAX_INPUT: usize = 1024;
 /// Frames in a row that may fail before the session counts as lost.
 const MAX_FAILURES: u32 = 12;
+/// How often the project is checked for changes while a session is open.
+const WATCH_EVERY: Duration = Duration::from_millis(1200);
+/// Time an editor is given to finish saving before a change is sent.
+const SETTLE: Duration = Duration::from_millis(500);
+/// The longest a rebuild inside the session is waited for.
+const REBUILD_LIMIT: Duration = Duration::from_secs(900);
 
 pub fn run(args: SimArgs) -> Result<()> {
     let dir = std::env::current_dir().context("cannot read the current folder")?;
@@ -230,17 +243,41 @@ fn session(
         build::open(address.as_ref());
     }
 
+    // While the session is open, saved changes are sent to it and the app is
+    // rebuilt in place, which takes seconds instead of a new session.
+    let (tell, updates) = mpsc::channel();
+    let watching = Arc::new(AtomicBool::new(!args.no_watch));
+    if !args.no_watch {
+        live.println(format!(
+            "    {}",
+            style("Save a file and the app is rebuilt in this session.").dim()
+        ));
+        let (dir, remote, watching) = (dir.to_path_buf(), remote.clone(), Arc::clone(&watching));
+        thread::spawn(move || watch_source(&dir, &remote, &watching, &tell));
+    }
+    let mut busy: Option<String> = None;
+
     let seconds = info["seconds_left"].as_u64().unwrap_or(600);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while !viewer.ended.load(Ordering::Relaxed)
         && viewer.failures.load(Ordering::Relaxed) < MAX_FAILURES
         && Instant::now() < deadline
     {
+        while let Ok(update) = updates.try_recv() {
+            match update {
+                Update::Line(line) => live.println(line),
+                Update::Busy(now) => busy = now,
+                Update::Mood(mood) => live.set_mood(mood),
+            }
+        }
         let left = deadline.saturating_duration_since(Instant::now()).as_secs();
-        live.set_message(&format!(
-            "Simulator is live in your browser  ·  {} left",
-            ui::duration(left)
-        ));
+        live.set_message(&match &busy {
+            Some(doing) => format!("{doing}  ·  {} left", ui::duration(left)),
+            None => format!(
+                "Simulator is live in your browser  ·  {} left",
+                ui::duration(left)
+            ),
+        });
         match server.recv_timeout(Duration::from_millis(250)) {
             Ok(Some(request)) => {
                 // Frames wait for the next picture, so each request gets its
@@ -253,6 +290,7 @@ fn session(
         }
     }
 
+    watching.store(false, Ordering::Relaxed);
     let stopped = remote
         .post("/stop", b"{}")
         .map(|reply| reply.status == 200)
@@ -260,6 +298,134 @@ fn session(
     live.finish(Mood::Calm, "Session ended", "The Mac has been released");
     println!();
     Ok(stopped)
+}
+
+/// What the source watcher tells the session's main loop.
+enum Update {
+    /// A line to keep on screen.
+    Line(String),
+    /// What is happening right now, or `None` when nothing is.
+    Busy(Option<String>),
+    Mood(Mood),
+}
+
+/// The project's uncommitted changes as git lists them, or `None` when git
+/// could not be asked. Ignored files never show up here.
+fn pending_changes(dir: &Path) -> Option<String> {
+    let out = proc::exec("git", &["status", "--porcelain"], Some(dir)).ok()?;
+    out.ok.then(|| out.stdout.trim().to_string())
+}
+
+/// Watches the project while a session is open. Each change is pushed to
+/// GitHub, and the session is asked to rebuild the app from it.
+fn watch_source(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Update>) {
+    // The changes that last failed to go through. They are not tried again
+    // until something else changes, so one failure is reported once.
+    let mut failed: Option<String> = None;
+    while watching.load(Ordering::Relaxed) {
+        thread::sleep(WATCH_EVERY);
+        let Some(pending) = pending_changes(dir) else {
+            continue;
+        };
+        if pending.is_empty() {
+            failed = None;
+            continue;
+        }
+        if failed.as_deref() == Some(pending.as_str()) {
+            continue;
+        }
+        thread::sleep(SETTLE);
+        if !watching.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let _ = tell.send(Update::Mood(Mood::Waiting));
+        let result = rebuild(dir, remote, watching, tell);
+        let _ = tell.send(Update::Busy(None));
+        match result {
+            Ok(true) => {
+                failed = None;
+                let _ = tell.send(Update::Mood(Mood::Success));
+            }
+            Ok(false) => {
+                failed = None;
+                let _ = tell.send(Update::Mood(Mood::Failure));
+            }
+            Err(err) => {
+                failed = Some(pending);
+                let _ = tell.send(Update::Line(ui::fail_line(format!(
+                    "Could not update the simulator  {}",
+                    style(err).dim()
+                ))));
+                let _ = tell.send(Update::Mood(Mood::Failure));
+            }
+        }
+    }
+}
+
+/// Sends the project's changes to the session and waits for the app to be
+/// rebuilt there. Returns whether the new code built.
+fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Update>) -> Result<bool> {
+    let began = Instant::now();
+    let _ = tell.send(Update::Busy(Some("Sending your changes".to_string())));
+    let (branch, sha, changed) = build::commit_and_push(dir)?;
+
+    let reply = remote.post("/reload", b"{}")?;
+    if reply.status != 200 {
+        bail!("the session cannot rebuild (status {})", reply.status);
+    }
+    let number = serde_json::from_slice::<Value>(&reply.body)
+        .ok()
+        .and_then(|reply| reply["build"].as_u64())
+        .unwrap_or(0);
+
+    let report = loop {
+        if !watching.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        if began.elapsed() > REBUILD_LIMIT {
+            bail!("the rebuild did not finish");
+        }
+        thread::sleep(Duration::from_millis(600));
+        let Ok(reply) = remote.get("/info") else {
+            continue;
+        };
+        let Ok(info) = serde_json::from_slice::<Value>(&reply.body) else {
+            continue;
+        };
+        let report = info["build"].clone();
+        if report["finished"].as_u64().unwrap_or(0) >= number {
+            break report;
+        }
+        let stage = report["stage"].as_str().unwrap_or_default();
+        let doing = if stage.is_empty() { "Rebuilding" } else { stage };
+        let _ = tell.send(Update::Busy(Some(format!("Rebuilding  ·  {doing}"))));
+    };
+
+    let what = match changed {
+        1 => "1 file changed".to_string(),
+        n => format!("{n} files changed"),
+    };
+    let errors: Vec<&str> = report["errors"]
+        .as_array()
+        .map(|lines| lines.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if errors.is_empty() {
+        let _ = tell.send(Update::Line(ui::ok_line(format!(
+            "App updated in {}  {}",
+            ui::duration(began.elapsed().as_secs()),
+            style(format!("{what} · {branch}@{sha}")).dim()
+        ))));
+        return Ok(true);
+    }
+    let _ = tell.send(Update::Line(ui::fail_line(format!(
+        "Your change did not build  {}",
+        style(format!("{what} · {branch}@{sha}")).dim()
+    ))));
+    for line in errors {
+        let _ = tell.send(Update::Line(format!("    {}", style(line).dim())));
+    }
+    Ok(false)
 }
 
 /// Releases the runner and removes the session's secret. Errors are ignored:
@@ -419,24 +585,26 @@ impl Remote {
         })
     }
 
-    /// Opens the agent's video stream, a WebSocket through the same tunnel.
-    fn open_video(
+    /// Opens one of the agent's WebSockets through the same tunnel: `/video`
+    /// for the picture, `/input` for touches and keys.
+    fn open_socket(
         &self,
+        path: &str,
     ) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>>
     {
         use tungstenite::client::IntoClientRequest;
 
-        let address = format!("{}/video", self.base.replacen("https://", "wss://", 1));
+        let address = format!("{}{path}", self.base.replacen("https://", "wss://", 1));
         let mut request = address
             .into_client_request()
-            .context("the video address is not valid")?;
+            .context("the session's address is not valid")?;
         let bearer = self
             .bearer
             .parse::<tungstenite::http::HeaderValue>()
             .context("the session token cannot be sent")?;
         request.headers_mut().insert("Authorization", bearer);
         let (socket, _) =
-            tungstenite::connect(request).map_err(|err| anyhow!("no video yet: {err}"))?;
+            tungstenite::connect(request).map_err(|err| anyhow!("not available yet: {err}"))?;
         Ok(socket)
     }
 
@@ -530,6 +698,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
             return send(request, 200, "text/html; charset=utf-8", viewer_page(), None);
         }
         (Method::Get, "video") => return relay_video(request, viewer),
+        (Method::Get, "input") => return relay_input(request, viewer),
         (Method::Get, "info") => viewer.remote.get("/info"),
         (Method::Get, "frame") => {
             let after: u64 = query
@@ -550,7 +719,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
             viewer.ended.store(true, Ordering::Relaxed);
             return send(request, 200, "application/json", b"{}".to_vec(), None);
         }
-        (Method::Post, "tap" | "swipe" | "type" | "home" | "tune") => {
+        (Method::Post, "tap" | "swipe" | "type" | "home" | "tune" | "reload") => {
             let mut body = Vec::new();
             let read = request
                 .as_reader()
@@ -585,28 +754,11 @@ fn handle(mut request: Request, viewer: &Viewer) {
 /// session's token, and passes every message along. The page therefore gets
 /// video pushed to it without ever holding the token.
 fn relay_video(request: Request, viewer: &Viewer) {
-    let refuse = |request: Request, status: u16| {
-        send(request, status, "text/plain", b"no video".to_vec(), None)
-    };
-    let key = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Sec-WebSocket-Key"))
-        .map(|h| h.value.as_str().to_string());
-    let Some(key) = key else {
-        return refuse(request, 400);
-    };
     // Connect to the agent first, so the page is only told "yes" when there
     // is video to give it. Until then it keeps asking for single pictures.
-    let Ok(mut agent) = viewer.remote.open_video() else {
-        return refuse(request, 502);
+    let Some((mut page, mut agent)) = join_sockets(request, viewer, "/video") else {
+        return;
     };
-
-    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-    let response = Response::empty(101).with_header(header("Sec-WebSocket-Accept", &accept));
-    let stream = request.upgrade("websocket", response);
-    let mut page =
-        tungstenite::WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
 
     while !viewer.ended.load(Ordering::Relaxed) {
         match agent.read() {
@@ -624,9 +776,80 @@ fn relay_video(request: Request, viewer: &Viewer) {
     let _ = agent.close(None);
 }
 
+/// Carries touches and keys from the viewer page to the agent as they
+/// happen, over one connection that stays open, so nothing waits for a new
+/// request to be set up.
+fn relay_input(request: Request, viewer: &Viewer) {
+    let Some((mut page, mut agent)) = join_sockets(request, viewer, "/input") else {
+        return;
+    };
+    while !viewer.ended.load(Ordering::Relaxed) {
+        match page.read() {
+            Ok(message) if message.is_text() && message.len() <= MAX_INPUT => {
+                if agent.send(message).is_err() {
+                    break;
+                }
+            }
+            Ok(message) if message.is_close() => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = page.close(None);
+    let _ = agent.close(None);
+}
+
+type PageSocket = tungstenite::WebSocket<Box<dyn tiny_http::ReadWrite + Send>>;
+type AgentSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+/// Answers the page's request for a WebSocket by opening the matching one on
+/// the agent, with the session's token, and accepting the page's. The page is
+/// refused when the agent cannot be reached, and tries again later.
+fn join_sockets(request: Request, viewer: &Viewer, path: &str) -> Option<(PageSocket, AgentSocket)> {
+    let refuse = |request: Request, status: u16| {
+        send(request, status, "text/plain", b"not available".to_vec(), None)
+    };
+    let key = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Sec-WebSocket-Key"))
+        .map(|h| h.value.as_str().to_string());
+    let Some(key) = key else {
+        refuse(request, 400);
+        return None;
+    };
+    let Ok(agent) = viewer.remote.open_socket(path) else {
+        refuse(request, 502);
+        return None;
+    };
+
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let response = Response::empty(101).with_header(header("Sec-WebSocket-Accept", &accept));
+    let stream = request.upgrade("websocket", response);
+    let page =
+        tungstenite::WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
+    Some((page, agent))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_workflow_uses_every_session_file() {
+        let workflow = SESSION_FILES[0].1;
+        for (path, _) in &SESSION_FILES[1..] {
+            assert!(workflow.contains(path), "the workflow never mentions {path}");
+        }
+    }
+
+    #[test]
+    fn the_screen_recording_has_no_bitrate_cap() {
+        // A cap on a recording of the screen makes every frame come out flat
+        // grey, because the encoder misjudges the frame rate.
+        let agent = SESSION_FILES[1].1;
+        assert!(agent.contains("encoder_command(source, WINDOW_RATE * 2),"));
+    }
 
     #[test]
     fn only_cloudflare_tunnels_are_trusted_with_the_token() {

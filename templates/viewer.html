@@ -15,7 +15,9 @@
     --ink: #0b3f8a;
     --ink-soft: #3d6fae;
     --storm: #c2372f;
-    --ratio: 402 / 874;
+    /* The picture's width divided by its height, and the tallest it is drawn. */
+    --shape: 0.46;
+    --tallest: 900px;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
@@ -106,6 +108,7 @@
   }
   .pill.live { color: #0a7a3e; }
   .pill.warn { color: #a05a00; }
+  .pill.bad { color: var(--storm); }
   .pill[hidden] { display: none; }
 
   main {
@@ -117,12 +120,15 @@
     align-items: center;
     justify-content: center;
     padding: 12px 20px 10px;
+    /* Lets the device below be sized from the room there is here. */
+    container-type: size;
   }
   .device {
     position: relative;
-    height: 100%;
-    max-height: 900px;
-    aspect-ratio: var(--ratio);
+    flex: none;
+    /* As large as fits, whichever way round the picture is. */
+    height: min(100cqh, var(--tallest), calc(100cqw / var(--shape)));
+    width: min(100cqw, calc(100cqh * var(--shape)), calc(var(--tallest) * var(--shape)));
     padding: 10px;
     border-radius: 54px;
     background: #05070c;
@@ -171,6 +177,39 @@
   .veil span { opacity: 0.7; }
   .veil[hidden] { display: none; }
 
+  /* When the picture is the Simulator's own window, the device and its
+     buttons are already in it, so the frame drawn here steps back. */
+  .device.window {
+    padding: 0;
+    border-radius: 30px;
+    background: #05080d;
+    --tallest: 1000px;
+  }
+  .device.window .glass { border-radius: 30px; background: #05080d; cursor: default; }
+  .device.window .veil { inset: 0; border-radius: 30px; }
+
+  /* Why a rebuild failed, as the compiler said it. */
+  .errors {
+    position: absolute;
+    z-index: 2;
+    left: 50%;
+    bottom: 44px;
+    transform: translateX(-50%);
+    width: min(720px, calc(100vw - 40px));
+    max-height: 34vh;
+    margin: 0;
+    padding: 14px 18px;
+    overflow: auto;
+    border-radius: 18px;
+    background: var(--cloud);
+    color: var(--storm);
+    font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace;
+    white-space: pre-wrap;
+    user-select: text;
+    filter: drop-shadow(0 8px 14px rgba(6, 50, 120, 0.35));
+  }
+  .errors[hidden] { display: none; }
+
   footer {
     position: relative;
     z-index: 1;
@@ -200,6 +239,7 @@
   <div class="group">
     <div class="cloud pill" id="device">connecting</div>
     <div class="cloud pill" id="speed" hidden></div>
+    <div class="cloud pill" id="build" hidden></div>
   </div>
   <div class="group controls">
     <div class="cloud pill" id="left" hidden></div>
@@ -208,7 +248,7 @@
   </div>
 </header>
 <main>
-  <div class="device">
+  <div class="device" id="device-frame">
     <div class="glass" id="surface">
       <img id="screen" alt="The iOS Simulator's screen" draggable="false">
       <canvas id="video" hidden></canvas>
@@ -219,7 +259,8 @@
     </div>
   </div>
 </main>
-<footer>Click to tap, drag to swipe, scroll to scroll, and type to use the keyboard. This is a remote simulator, so expect a short delay.</footer>
+<pre class="errors" id="errors" hidden></pre>
+<footer id="hint">Click to tap, drag to swipe, scroll to scroll, and type to use the keyboard. This is a remote simulator, so expect a short delay.</footer>
 
 <script>
   const base = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
@@ -236,6 +277,8 @@
   let secondsLeft = null;
   let picture = null;   // object URL of the frame on screen
   let videoLive = false; // true while video frames are arriving and showing
+  let windowMode = false; // true when the picture is the Simulator's own window
+  let live = null;       // the connection that carries touches as they happen
 
   // Sets a status label's text and tone ("live", "warn" or none).
   function label(id, text, tone) {
@@ -265,7 +308,25 @@
     element("veil").hidden = false;
     label("device", "ended");
     element("speed").hidden = true;
+    element("build").hidden = true;
+    element("errors").hidden = true;
     element("left").hidden = true;
+  }
+
+  // A change saved on the user's machine is rebuilt inside the session. This
+  // shows how that is going, and the compiler's words when it fails.
+  function showBuild(build) {
+    const errors = element("errors");
+    if (!build || !build.asked) return;
+    if (build.state === "building") {
+      label("build", "rebuilding · " + (build.stage || "starting").toLowerCase(), "warn");
+    } else if (build.state === "failed") {
+      label("build", "did not build", "bad");
+    } else {
+      label("build", "updated in " + Math.round(build.seconds) + " s", "live");
+    }
+    errors.hidden = build.state !== "failed";
+    if (build.state === "failed") errors.textContent = (build.errors || []).join("\n");
   }
 
   async function loadInfo() {
@@ -275,10 +336,17 @@
       info = await reply.json();
       secondsLeft = info.seconds_left;
       if (info.width && info.height) {
-        document.documentElement.style.setProperty("--ratio", info.width + " / " + info.height);
+        document.documentElement.style.setProperty("--shape", String(info.width / info.height));
       }
       const name = [info.device, info.runtime].filter(Boolean).join(" · ");
       label("device", name || "simulator", "live");
+      if (info.mode === "window" && !windowMode) {
+        windowMode = true;
+        element("device-frame").classList.add("window");
+        element("hint").textContent = "This is the Simulator's own window: click, drag, scroll and type as you would on the Mac. Its buttons at the top work too.";
+        openInput();
+      }
+      showBuild(info.build);
     } catch (error) {
       // Tried again on the next round.
     }
@@ -382,37 +450,89 @@
       }));
     };
     socket.onclose = () => {
+      // Video that was playing is restarted at once: it stops like this when
+      // the device is rotated. Video that never started is not ready yet.
+      const wasLive = videoLive;
       stop();
-      // Video may simply not be ready yet, so keep trying quietly.
-      if (!ended) setTimeout(watchVideo, 4000);
+      if (!ended) setTimeout(watchVideo, wasLive ? 700 : 3000);
     };
     socket.onerror = () => socket.close();
   }
 
-  // Turns a mouse position into a point on the simulator's screen.
-  function point(event) {
-    const box = surface.getBoundingClientRect();
-    const clamp = (value, max) => Math.min(Math.max(value, 0), max);
-    return {
-      x: clamp(((event.clientX - box.left) * info.width) / box.width, info.width),
-      y: clamp(((event.clientY - box.top) * info.height) / box.height, info.height),
+  const socketBase = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base;
+
+  // Live input: one connection that stays open, so a touch is on its way the
+  // moment it happens instead of waiting for a request to be set up.
+  function openInput() {
+    if (ended) return;
+    const socket = new WebSocket(socketBase + "input");
+    socket.onopen = () => { live = socket; };
+    socket.onclose = () => {
+      if (live === socket) live = null;
+      if (!ended) setTimeout(openInput, 2000);
     };
+    socket.onerror = () => socket.close();
+  }
+  function sendLive(text) {
+    if (!live || live.readyState !== WebSocket.OPEN) return false;
+    live.send(text);
+    return true;
+  }
+  setInterval(() => sendLive("p"), 20000);
+
+  const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
+  const places = (value) => value.toFixed(5);
+
+  // Where the mouse is on the picture, as fractions from 0 to 1.
+  function spot(event) {
+    const box = surface.getBoundingClientRect();
+    return {
+      x: clamp((event.clientX - box.left) / box.width, 0, 1),
+      y: clamp((event.clientY - box.top) / box.height, 0, 1),
+    };
+  }
+  // The same place in the units the simulator is reached with: fractions of
+  // its window, or points on the device's screen.
+  function point(event) {
+    const at = spot(event);
+    return windowMode ? at : { x: at.x * info.width, y: at.y * info.height };
   }
 
   let press = null;
+  let pendingMove = null;
+  function flushMove() {
+    if (pendingMove) sendLive("m " + places(pendingMove.x) + " " + places(pendingMove.y));
+    pendingMove = null;
+  }
   surface.addEventListener("pointerdown", (event) => {
-    if (!info || ended) return;
+    if (!info || ended || event.button !== 0) return;
     event.preventDefault();
     surface.setPointerCapture(event.pointerId);
-    press = { at: point(event), time: performance.now() };
+    const at = point(event);
+    // With live input the touch goes down now and follows the mouse.
+    const sent = windowMode && sendLive("d " + places(at.x) + " " + places(at.y));
+    press = { at, time: performance.now(), live: sent };
+  });
+  surface.addEventListener("pointermove", (event) => {
+    if (!press || !press.live) return;
+    const first = pendingMove === null;
+    pendingMove = point(event);
+    if (first) requestAnimationFrame(flushMove);
   });
   surface.addEventListener("pointerup", (event) => {
     if (!press) return;
     const from = press.at;
     const to = point(event);
     const seconds = (performance.now() - press.time) / 1000;
+    const wasLive = press.live;
     press = null;
-    if (Math.hypot(to.x - from.x, to.y - from.y) < 8) {
+    if (wasLive) {
+      flushMove();
+      sendLive("u " + places(to.x) + " " + places(to.y));
+      return;
+    }
+    const small = windowMode ? 0.01 : 8;
+    if (Math.hypot(to.x - from.x, to.y - from.y) < small) {
       post("tap", from);
     } else {
       post("swipe", {
@@ -421,49 +541,100 @@
       });
     }
   });
-  surface.addEventListener("pointercancel", () => { press = null; });
+  surface.addEventListener("pointercancel", () => {
+    if (press && press.live) sendLive("u " + places(press.at.x) + " " + places(press.at.y));
+    press = null;
+  });
 
-  // Scrolling becomes one swipe once the wheel has stopped turning.
+  // Scrolling. With live input the wheel drags a finger along the screen as
+  // it turns. Without it, it becomes one swipe once the wheel has stopped.
   let wheel = 0;
   let wheelTimer = null;
+  let finger = null;
+  function liftFinger() {
+    if (finger) sendLive("u " + places(finger.x) + " " + places(finger.y));
+    finger = null;
+  }
   surface.addEventListener("wheel", (event) => {
     if (!info || ended) return;
     event.preventDefault();
-    wheel += event.deltaY;
     clearTimeout(wheelTimer);
+    if (windowMode && live && !press) {
+      const box = surface.getBoundingClientRect();
+      if (!finger) {
+        finger = spot(event);
+        if (!sendLive("d " + places(finger.x) + " " + places(finger.y))) { finger = null; return; }
+      }
+      finger.y -= event.deltaY / box.height;
+      // At the edge of the picture the finger is lifted; the next turn of
+      // the wheel puts it down again where the mouse is.
+      if (finger.y < 0.04 || finger.y > 0.96) {
+        finger.y = clamp(finger.y, 0.04, 0.96);
+        sendLive("m " + places(finger.x) + " " + places(finger.y));
+        liftFinger();
+        return;
+      }
+      sendLive("m " + places(finger.x) + " " + places(finger.y));
+      wheelTimer = setTimeout(liftFinger, 140);
+      return;
+    }
+    wheel += event.deltaY;
     wheelTimer = setTimeout(() => {
-      const reach = info.height * 0.35;
-      const distance = Math.min(Math.max(wheel * 0.6, -reach), reach);
+      const height = windowMode ? 1 : info.height;
+      const width = windowMode ? 1 : info.width;
+      const reach = height * 0.35;
+      const distance = clamp(wheel * (windowMode ? 0.0007 : 0.6), -reach, reach);
       wheel = 0;
-      const x = info.width / 2;
-      const y = info.height / 2;
+      const x = width / 2;
+      const y = height / 2;
       post("swipe", { x1: x, y1: y + distance / 2, x2: x, y2: y - distance / 2, seconds: 0.25 });
     }, 120);
   }, { passive: false });
 
-  // Keys are collected for a moment and sent together.
+  // The keyboard. Text is collected for a moment and sent together; with live
+  // input the other keys are pressed on the Mac as real keys.
+  const KEY_CODES = {
+    Enter: 36, Tab: 48, Backspace: 51, Escape: 53, Delete: 117,
+    ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
+  };
+  const encodeText = (text) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
   let typed = "";
   let typeTimer = null;
-  addEventListener("keydown", (event) => {
-    if (ended || event.ctrlKey || event.metaKey || event.altKey) return;
-    let key = null;
-    if (event.key.length === 1) key = event.key;
-    else if (event.key === "Enter") key = "\n";
-    else if (event.key === "Backspace") key = "\b";
-    if (key === null) return;
-    event.preventDefault();
-    typed += key;
+  function flushTyped() {
     clearTimeout(typeTimer);
-    typeTimer = setTimeout(() => {
-      const text = typed.slice(0, 200);
-      typed = typed.slice(200);
-      if (text) post("type", { text });
-    }, 180);
+    const text = typed.slice(0, 200);
+    typed = typed.slice(200);
+    if (!text) return;
+    // The pictures-only route takes Enter and Backspace as characters.
+    if (!(windowMode && sendLive("t " + encodeText(text)))) post("type", { text });
+    if (typed) flushTyped();
+  }
+  addEventListener("keydown", (event) => {
+    if (ended || !info || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key.length === 1) {
+      event.preventDefault();
+      typed += event.key;
+      clearTimeout(typeTimer);
+      typeTimer = setTimeout(flushTyped, windowMode ? 40 : 180);
+      return;
+    }
+    if (windowMode && live && event.key in KEY_CODES) {
+      event.preventDefault();
+      flushTyped();
+      sendLive("k " + KEY_CODES[event.key]);
+      return;
+    }
+    const character = { Enter: "\n", Backspace: "\b" }[event.key];
+    if (character === undefined) return;
+    event.preventDefault();
+    typed += character;
+    clearTimeout(typeTimer);
+    typeTimer = setTimeout(flushTyped, 180);
   });
 
   element("home").addEventListener("click", (event) => {
     event.currentTarget.blur();
-    post("home");
+    if (!sendLive("h")) post("home");
   });
   element("end").addEventListener("click", async () => {
     await post("stop");
@@ -473,7 +644,11 @@
   setInterval(() => {
     if (ended) return;
     // The speed means nothing until the first picture has arrived.
-    if (frame > 0 || videoLive) label("speed", shown + " fps" + (videoLive ? " · video" : ""));
+    if (frame > 0 || videoLive) {
+      // A window's video only sends a frame when something changed.
+      const speed = windowMode && videoLive && shown === 0 ? "still" : shown + " fps";
+      label("speed", speed + (videoLive ? " · video" : ""));
+    }
     shown = 0;
     if (secondsLeft !== null) {
       secondsLeft = Math.max(0, secondsLeft - 1);
@@ -482,7 +657,7 @@
       label("left", minutes + ":" + seconds + " left", secondsLeft < 60 ? "warn" : "");
     }
   }, 1000);
-  setInterval(() => { if (!ended) loadInfo(); }, 15000);
+  setInterval(() => { if (!ended) loadInfo(); }, 2000);
 
   loadInfo().then(() => {
     watchScreen();

@@ -58,6 +58,7 @@ swiftbridge build
 | `swiftbridge build --release` | Builds the Release configuration |
 | `swiftbridge build --device "iPhone 16 Pro"` | Picks the simulator to run on |
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
+| `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project |
 
 Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, the
@@ -75,32 +76,53 @@ zipped `.app`, and a small `build.json` describing the simulator and toolchain.
 ## Live simulator (prototype)
 
 `swiftbridge sim` builds your app, runs it in an iOS Simulator on the runner and
-opens a viewer in your browser. Click to tap, drag to swipe, type to use the
-keyboard. It is a proof of concept: expect 20 to 27 frames a second, about a
-second between a tap and seeing its result, and several minutes of start-up.
-If GitHub has no Mac free, the session is asked for again, up to three times.
+opens a viewer in your browser. What you see is the Simulator's own window, so
+you use it the way you would on a Mac: click to tap, drag to swipe, scroll with
+the wheel, type on your keyboard, and use the Home, screenshot and rotate
+buttons in its title bar.
 
-The picture is H.264 video. The runner encodes it with ffmpeg, it travels over a
-WebSocket, and the browser decodes it with WebCodecs. Until the video starts,
-and whenever it is unavailable, the viewer shows single pictures instead.
-Everything on the runner uses public tools, so an Xcode update should not
-break it.
+What to expect, measured from Europe against GitHub's runners in the US:
+
+| | |
+| --- | --- |
+| Picture | H.264 video, 45 to 57 frames a second |
+| A tap | on screen 0.3 to 0.5 seconds later, most of it the trip across the ocean and back |
+| A code change | rebuilt and running again in about 15 seconds on a quick runner, over a minute on a slow one |
+| Start-up | two minutes on a quick runner, up to ten on a slow one, most of it booting the simulator |
+
+GitHub hands out runners of very different speeds, and sometimes has no Mac
+free for several minutes. If none turns up, the session is asked for again, up
+to three times.
+
+While a session is open, SwiftBridge watches your project. Save a file and the
+change is pushed, the app is rebuilt on the same Mac and launched again in the
+simulator, so you see it without starting a new session. Compiler errors show
+up in the terminal and in the viewer. Pass `--no-watch` to turn this off.
+
+How it works on the runner:
+
+- The Simulator's window is recorded with ffmpeg and sent as H.264 over a
+  WebSocket; the browser decodes it with WebCodecs. Until the video starts, and
+  in a browser without WebCodecs, the viewer shows single pictures instead.
+- Your clicks and keys travel the other way over a second WebSocket, and a
+  small helper replays them as mouse and keyboard events on the Mac. Typing
+  uses the keys of a US keyboard; characters that have no key there are
+  skipped.
+- Both use only public macOS tools and APIs, so an Xcode update should not
+  break them. If macOS does not allow recording or input on a runner, the
+  session falls back to [WebDriverAgent](https://github.com/appium/WebDriverAgent),
+  which is slower to start and to respond.
 
 How it stays private:
 
-- The runner starts [WebDriverAgent](https://github.com/appium/WebDriverAgent)
-  for the screen and touches, and a small agent in front of it.
-- The agent is reached through a Cloudflare quick tunnel, so the simulator's
-  screen and your touches pass through Cloudflare's servers.
+- The agent on the runner is reached through a Cloudflare quick tunnel, so the
+  simulator's screen and your touches pass through Cloudflare's servers.
 - Every request must carry a random token made for that session. It is stored
   as a repository secret, never printed, and deleted when the session ends.
 - The viewer talks only to the CLI on your own machine; the token never reaches
   the browser.
-
-The first session in a repository compiles WebDriverAgent, which takes a few
-minutes. The result is cached, so later sessions skip that until Xcode on the
-runner changes. Start-up is still several minutes, most of it booting the
-simulator.
+- A rebuild always takes the code from your repository. Nothing to build or
+  run is accepted through the tunnel.
 
 Sessions end when you close them, after three minutes with nobody connected, or
 after the time limit (`--minutes`, 10 by default and 30 at most). Interactive

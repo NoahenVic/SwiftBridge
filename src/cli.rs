@@ -53,6 +53,10 @@ pub struct SimArgs {
     #[arg(long)]
     pub no_open: bool,
 
+    /// Do not rebuild the app in the session when your files change
+    #[arg(long)]
+    pub no_watch: bool,
+
     /// Skip prompts; a missing GitHub repository is created as private
     #[arg(long, short = 'y')]
     pub yes: bool,

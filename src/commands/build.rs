@@ -244,7 +244,9 @@ pub(crate) fn sync_source(dir: &Path) -> Result<String> {
     Ok(branch)
 }
 
-fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
+/// Commits whatever changed and pushes it. Returns the branch, the short
+/// commit id and how many files changed.
+pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
     ensure_ignored(dir)?;
     proc::run("git", &["add", "-A"], Some(dir))?;
     let pending = proc::run("git", &["status", "--porcelain"], Some(dir))?;

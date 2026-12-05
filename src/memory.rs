@@ -1,0 +1,284 @@
+//! What SwiftBridge remembers on this machine between runs: the apps it has
+//! worked on, where new apps go, and the simulators the Mac offered last.
+//!
+//! It is a convenience and nothing depends on it. A file that is missing or
+//! cannot be read counts as empty, and a file that cannot be written is left
+//! alone.
+
+use crate::config::{self, Config};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// How many apps are remembered.
+const MAX_APPS: usize = 20;
+/// How many simulators are kept from what a Mac reports.
+const MAX_SIMULATORS: usize = 80;
+/// How many folders are looked into when searching for apps nearby.
+const MAX_SEARCHED: usize = 400;
+
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Memory {
+    /// Folders of apps that were created, opened, built or run, newest first.
+    pub apps: Vec<PathBuf>,
+    /// The folder the last new app was created in.
+    pub projects: Option<PathBuf>,
+    /// The start of the last new app's bundle identifier, such as `com.you`.
+    pub bundle_prefix: Option<String>,
+    /// The simulators the Mac had at the last build or session.
+    pub simulators: Vec<String>,
+    /// The iOS version those simulators run, such as `iOS 26.5`.
+    pub runtime: String,
+}
+
+/// An app that can be opened.
+#[derive(Debug, PartialEq)]
+pub struct KnownApp {
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+impl Memory {
+    /// Puts an app's folder at the front of the list.
+    pub fn touch_app(&mut self, dir: &Path) {
+        self.apps.retain(|known| !same_folder(known, dir));
+        self.apps.insert(0, dir.to_path_buf());
+        self.apps.truncate(MAX_APPS);
+    }
+
+    /// Takes over the simulators a Mac reported. Names that could not be sent
+    /// back to a Mac later are left out.
+    pub fn learn_simulators(&mut self, names: &[String], runtime: &str) {
+        let mut kept: Vec<String> = Vec::new();
+        for name in names {
+            let name = name.trim();
+            if config::validate_device(name).is_ok() && !kept.iter().any(|known| known == name) {
+                kept.push(name.to_string());
+            }
+        }
+        kept.truncate(MAX_SIMULATORS);
+        if kept.is_empty() {
+            return;
+        }
+        self.simulators = kept;
+        self.runtime = runtime.trim().chars().take(40).collect();
+    }
+}
+
+/// Windows does not tell `C:\Apps` and `c:\apps` apart, so neither does this.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let plain = |path: &Path| {
+        let text = path.to_string_lossy();
+        let text = text.trim_end_matches(['/', '\\']);
+        if cfg!(windows) {
+            text.replace('/', "\\").to_lowercase()
+        } else {
+            text.to_string()
+        }
+    };
+    plain(a) == plain(b)
+}
+
+/// Where the file is kept: `SWIFTBRIDGE_HOME` when set, otherwise the place
+/// this system keeps a program's settings.
+fn file() -> Option<PathBuf> {
+    let from = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let folder = from("SWIFTBRIDGE_HOME")
+        .or_else(|| from("APPDATA").filter(|_| cfg!(windows)).map(|base| base.join("SwiftBridge")))
+        .or_else(|| from("XDG_CONFIG_HOME").map(|base| base.join("swiftbridge")))
+        .or_else(|| from("HOME").map(|base| base.join(".config").join("swiftbridge")))?;
+    Some(folder.join("memory.json"))
+}
+
+fn read(path: &Path) -> Memory {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write(path: &Path, memory: &Memory) {
+    let Ok(text) = serde_json::to_string_pretty(memory) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, text);
+}
+
+pub fn load() -> Memory {
+    file().map(|path| read(&path)).unwrap_or_default()
+}
+
+/// Changes what is remembered. Nothing is written when nothing changed.
+pub fn update(change: impl FnOnce(&mut Memory)) {
+    let Some(path) = file() else {
+        return;
+    };
+    let before = read(&path);
+    let mut after = read(&path);
+    change(&mut after);
+    if after != before {
+        write(&path, &after);
+    }
+}
+
+/// Notes that the app in `dir` was worked on just now.
+pub fn remember_app(dir: &Path) {
+    update(|memory| memory.touch_app(dir));
+}
+
+/// The app in a folder, when the folder holds a valid project.
+fn app_in(dir: &Path) -> Option<KnownApp> {
+    if !dir.join(config::FILE).is_file() {
+        return None;
+    }
+    let cfg = Config::load(dir).ok()?;
+    Some(KnownApp {
+        name: cfg.app.name,
+        dir: dir.to_path_buf(),
+    })
+}
+
+/// Apps in the folders below `here`, up to two levels down. Folders that are
+/// hidden, or that only hold what a build produced, are not looked into.
+fn apps_below(here: &Path) -> Vec<KnownApp> {
+    const SKIPPED: [&str; 6] = ["node_modules", "build", "target", "DerivedData", "Pods", "dist"];
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                !name.starts_with(['.', '$']) && !SKIPPED.contains(&name.as_ref())
+            })
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        found
+    };
+
+    let mut apps = Vec::new();
+    let mut searched = 0;
+    for child in folders(here) {
+        searched += 1;
+        if let Some(app) = app_in(&child) {
+            apps.push(app);
+            continue;
+        }
+        for grandchild in folders(&child) {
+            searched += 1;
+            if searched > MAX_SEARCHED {
+                return apps;
+            }
+            apps.extend(app_in(&grandchild));
+        }
+    }
+    apps
+}
+
+/// Every app that can be opened from `here`: the ones worked on before,
+/// newest first, then any others found in the folders below. The app in
+/// `here` itself is left out, and so are apps whose folder is gone.
+pub fn known_apps(memory: &Memory, here: &Path) -> Vec<KnownApp> {
+    let mut apps: Vec<KnownApp> = Vec::new();
+    let remembered = memory.apps.iter().filter_map(|dir| app_in(dir));
+    for app in remembered.chain(apps_below(here)) {
+        let seen = apps.iter().any(|known| same_folder(&known.dir, &app.dir));
+        if !seen && !same_folder(&app.dir, here) {
+            apps.push(app);
+        }
+    }
+    apps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("swiftbridge-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_app(dir: &Path, name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(config::FILE), format!("[app]\nname = \"{name}\"\n")).unwrap();
+    }
+
+    #[test]
+    fn the_app_worked_on_last_comes_first_and_only_once() {
+        let mut memory = Memory::default();
+        memory.touch_app(Path::new("/apps/One"));
+        memory.touch_app(Path::new("/apps/Two"));
+        memory.touch_app(Path::new("/apps/One/"));
+        assert_eq!(memory.apps, [PathBuf::from("/apps/One/"), PathBuf::from("/apps/Two")]);
+
+        for number in 0..40 {
+            memory.touch_app(Path::new(&format!("/apps/App{number}")));
+        }
+        assert_eq!(memory.apps.len(), MAX_APPS);
+    }
+
+    #[test]
+    fn only_simulators_that_can_be_asked_for_are_kept() {
+        let mut memory = Memory::default();
+        let reported = ["iPhone 17 Pro", "iPhone 17 Pro", "iPad Pro 13-inch (M5)", "bad; name", ""];
+        memory.learn_simulators(&reported.map(String::from), "iOS 26.5");
+        assert_eq!(memory.simulators, ["iPhone 17 Pro", "iPad Pro 13-inch (M5)"]);
+        assert_eq!(memory.runtime, "iOS 26.5");
+
+        // A report with nothing usable does not wipe what was known.
+        memory.learn_simulators(&[String::from("?")], "iOS 99");
+        assert_eq!(memory.simulators.len(), 2);
+        assert_eq!(memory.runtime, "iOS 26.5");
+    }
+
+    #[test]
+    fn what_is_remembered_survives_being_written_and_read() {
+        let dir = scratch("memory");
+        let path = dir.join("deep").join("memory.json");
+        assert_eq!(read(&path), Memory::default());
+
+        let mut memory = Memory::default();
+        memory.touch_app(Path::new("/apps/One"));
+        memory.projects = Some(PathBuf::from("/apps"));
+        memory.bundle_prefix = Some("com.you".to_string());
+        write(&path, &memory);
+        assert_eq!(read(&path), memory);
+
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(read(&path), Memory::default());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn apps_are_found_nearby_and_from_before_without_repeats() {
+        let dir = scratch("apps");
+        make_app(&dir.join("Here"), "Here");
+        make_app(&dir.join("Here").join("Inner"), "Inner");
+        make_app(&dir.join("Here").join("group").join("Deep"), "Deep");
+        make_app(&dir.join("Here").join(".hidden").join("Ghost"), "Ghost");
+        make_app(&dir.join("Elsewhere"), "Elsewhere");
+
+        let mut memory = Memory::default();
+        memory.touch_app(&dir.join("Gone"));
+        memory.touch_app(&dir.join("Here").join("Inner"));
+        memory.touch_app(&dir.join("Elsewhere"));
+        memory.touch_app(&dir.join("Here"));
+
+        let names: Vec<String> = known_apps(&memory, &dir.join("Here"))
+            .into_iter()
+            .map(|app| app.name)
+            .collect();
+        assert_eq!(names, ["Elsewhere", "Inner", "Deep"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+}

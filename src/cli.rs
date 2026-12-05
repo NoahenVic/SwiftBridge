@@ -2,6 +2,7 @@
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
 fn styles() -> Styles {
     Styles::styled()
@@ -35,8 +36,20 @@ pub enum Command {
     Build(BuildArgs),
     /// Open a live simulator you can see and touch (prototype)
     Sim(SimArgs),
+    /// Choose the simulator this app runs on
+    Device(DeviceArgs),
     /// Check that this machine is ready
     Doctor,
+}
+
+#[derive(Args)]
+pub struct DeviceArgs {
+    /// Simulator to use, for example "iPhone 17 Pro" (chosen from a list when left out)
+    pub name: Option<String>,
+
+    /// Let the Mac pick its newest iPhone Pro
+    #[arg(long)]
+    pub auto: bool,
 }
 
 #[derive(Args)]
@@ -70,6 +83,10 @@ pub struct CreateArgs {
     /// Bundle identifier [default: com.example.<NAME>]
     #[arg(long, value_name = "ID")]
     pub bundle_id: Option<String>,
+
+    /// Folder to create the app's folder in [default: the current folder]
+    #[arg(long, value_name = "FOLDER")]
+    pub dir: Option<PathBuf>,
 
     /// Project template
     #[arg(long, value_enum, default_value_t = Template::Swiftui)]

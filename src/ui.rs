@@ -262,6 +262,7 @@ pub fn overview() {
         ("create [name]", "Create a new SwiftUI app project"),
         ("build", "Build on a macOS runner and fetch a simulator screenshot"),
         ("sim", "Open a live simulator you can see and touch (prototype)"),
+        ("device [name]", "Choose the simulator this app runs on"),
         ("doctor", "Check that this machine is ready"),
     ];
     for (name, about) in commands {

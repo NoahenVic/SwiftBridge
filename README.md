@@ -30,6 +30,19 @@ building an app:
 swiftbridge
 ```
 
+The menu is short, and each line opens what belongs to it:
+
+- **Build** has the Debug and the Release build, and the last screenshot.
+- **Simulator** opens the live simulator, or chooses the device the app runs
+  on, from the list the Mac reported at your last build or session.
+- **Manage apps** lists the apps you have worked on and any in the folders
+  below the current one, so you can carry on with one from any folder. It is
+  also where a new app is made: it asks where the app should go, with the
+  folder your last app went into on top, and lets you walk through your
+  folders or make a new one.
+
+Esc goes back one step, and out of the program from the main menu.
+
 The contrails from the icon are the mascot. They fly in when the menu opens and
 keep moving while it waits. During a build they sit beside the current step:
 amber while the build waits in GitHub's queue, blue once a Mac has picked it
@@ -54,15 +67,26 @@ swiftbridge build
 | --- | --- |
 | `swiftbridge` | Opens the interactive menu |
 | `swiftbridge create [name]` | Creates a SwiftUI project with a build workflow; asks for the name when left out |
+| `swiftbridge create MyApp --dir D:\Projects` | Creates it in another folder than the current one |
 | `swiftbridge build` | Pushes your code, builds it on a macOS runner and downloads a simulator screenshot |
 | `swiftbridge build --release` | Builds the Release configuration |
-| `swiftbridge build --device "iPhone 16 Pro"` | Picks the simulator to run on |
+| `swiftbridge build --device "iPhone 17 Pro"` | Runs on that simulator, this once |
+| `swiftbridge device` | Chooses the simulator this app runs on, from a list, and remembers it |
+| `swiftbridge device "iPhone 17"` | Sets it by name; `--auto` goes back to the Mac's newest iPhone Pro |
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project |
 
 Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, the
 zipped `.app`, and a small `build.json` describing the simulator and toolchain.
+
+Which simulators exist depends on the Xcode on the Mac, so the list comes from
+there: every build and session reports it, and the CLI keeps the latest. The
+choice is saved as `device` in the app's `swiftbridge.toml`. If the Mac does
+not have the one you asked for, it runs its newest iPhone Pro and the CLI says
+so. What the CLI remembers between runs (your apps, where new ones go, the
+simulator list) is one file, `%APPDATA%\SwiftBridge\memory.json`; deleting
+it only empties those lists.
 
 ## How it works
 

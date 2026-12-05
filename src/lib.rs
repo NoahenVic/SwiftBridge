@@ -3,11 +3,13 @@
 //! The program is installed under two names, `swiftbridge` and the shorter
 //! `sb`. Both are thin wrappers around `run`.
 
+mod browse;
 mod cli;
 mod commands;
 mod config;
 mod live;
 mod mascot;
+mod memory;
 mod proc;
 mod ui;
 
@@ -44,6 +46,7 @@ pub fn run() -> ExitCode {
         Some(cli::Command::Create(args)) => commands::create::run(args),
         Some(cli::Command::Build(args)) => commands::build::run(args),
         Some(cli::Command::Sim(args)) => commands::sim::run(args),
+        Some(cli::Command::Device(args)) => commands::device::run(args),
         Some(cli::Command::Doctor) => commands::doctor::run(),
     };
 

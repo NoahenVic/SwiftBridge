@@ -2,6 +2,7 @@
 //! shows its progress and brings the simulator screenshot back.
 
 use crate::cli::BuildArgs;
+use crate::commands::device;
 use crate::config::{self, Config};
 use crate::live::Live;
 use crate::mascot::Mood;
@@ -47,6 +48,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
     if !device.is_empty() {
         config::validate_device(&device)?;
     }
+    crate::memory::remember_app(&dir);
 
     ui::title("build", &format!("{} · {configuration}", cfg.app.name));
     println!();
@@ -110,7 +112,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
     let total = started.elapsed().as_secs();
 
     match conclusion.as_str() {
-        "success" => succeed(&dir, &cfg, &slug, &run, configuration, total, &args, live),
+        "success" => succeed(&dir, &cfg, &slug, &run, configuration, &device, total, &args, live),
         "cancelled" => {
             live.clear();
             Err(ui::hinted("The build was cancelled", run.url))
@@ -528,6 +530,7 @@ fn succeed(
     slug: &str,
     run: &Run,
     configuration: &str,
+    wanted: &str,
     total: u64,
     args: &BuildArgs,
     live: Live,
@@ -553,6 +556,8 @@ fn succeed(
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
     let screenshot = out_dir.join("screenshot.png");
+    // The Mac says which simulators it has, for the picker to offer next time.
+    device::learn(&meta);
 
     let mut rows = vec![("App", format!("{} ({configuration})", cfg.app.name))];
     if let (Some(device), Some(runtime)) = (meta["device"].as_str(), meta["runtime"].as_str()) {
@@ -570,6 +575,11 @@ fn succeed(
     println!();
     ui::panel(&format!("Build #{}", run.number), &rows, Tone::Good);
     println!("  {}", style(&run.url).dim());
+    if let Some(note) = device::mismatch(wanted, meta["device"].as_str()) {
+        println!();
+        ui::warn(note);
+        ui::hint("Pick one this Mac has with `swiftbridge device`.");
+    }
     println!();
 
     if screenshot.exists() && !args.no_open {

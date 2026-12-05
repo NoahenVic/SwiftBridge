@@ -10,6 +10,7 @@
 
 use crate::cli::SimArgs;
 use crate::commands::build::{self, Run, Watched};
+use crate::commands::device;
 use crate::config::{self, Config};
 use crate::live::Live;
 use crate::mascot::Mood;
@@ -83,6 +84,7 @@ pub fn run(args: SimArgs) -> Result<()> {
         config::validate_device(&device)?;
     }
     let minutes = args.minutes.clamp(1, 30);
+    crate::memory::remember_app(&dir);
 
     ui::title("sim", &format!("{} · live simulator", cfg.app.name));
     println!();
@@ -129,7 +131,7 @@ pub fn run(args: SimArgs) -> Result<()> {
         }
         let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
         let may_retry = attempt < build::RUNNER_ATTEMPTS;
-        let result = session(&dir, &slug, &run, &token, &args, live, may_retry);
+        let result = session(&dir, &slug, &run, &token, &args, &device, live, may_retry);
         ui::set_interrupt_hook(None);
 
         // GitHub sometimes has no Mac to give. The token is still in place,
@@ -161,12 +163,14 @@ impl std::error::Error for NoRunner {}
 
 /// Runs the session from the runner starting up to the viewer closing.
 /// Returns whether the agent confirmed that it stopped.
+#[allow(clippy::too_many_arguments)]
 fn session(
     dir: &Path,
     slug: &str,
     run: &Run,
     token: &str,
     args: &SimArgs,
+    wanted: &str,
     live: Live,
     may_retry: bool,
 ) -> Result<bool> {
@@ -247,6 +251,9 @@ fn session(
         "Simulator ready  {}",
         style(device).dim()
     )));
+    if let Some(note) = device::mismatch(wanted, info["device"].as_str()) {
+        live.println(format!("  {} {note}", style("!").yellow().bold()));
+    }
     live.println(ui::info_line(format!("Viewer  {address}")));
     live.println(format!(
         "    {}",
@@ -536,6 +543,8 @@ fn session_address(dir: &Path, slug: &str, run: &Run) -> Result<String> {
         let _ = fs::remove_dir_all(&folder);
         let details: Value =
             serde_json::from_str(&text).context("the session's address could not be read")?;
+        // The Mac says which simulators it has, for the picker to offer next time.
+        device::learn(&details);
         let address = details["url"].as_str().unwrap_or_default().to_string();
         // The token is sent to this address, so it must be a tunnel and
         // nothing else.

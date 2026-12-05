@@ -1,10 +1,10 @@
 //! `swiftbridge create`: writes a new app project from the embedded template.
 
 use crate::cli::{CreateArgs, Template};
-use crate::{config, proc, ui};
+use crate::{browse, config, memory, proc, ui};
 use anyhow::{Context, Result};
 use console::style;
-use dialoguer::Input;
+use dialoguer::{Input, Select};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,24 +23,28 @@ pub fn run(args: CreateArgs) -> Result<()> {
     create(args, true).map(|_| ())
 }
 
-/// Creates the project and returns its folder. `show_next` prints the
-/// commands to run afterwards, which the interactive session does not need.
-pub fn create(args: CreateArgs, show_next: bool) -> Result<PathBuf> {
+/// Creates the project and returns its folder, or `None` when the user
+/// backed out of choosing where it goes. `show_next` prints the commands to
+/// run afterwards, which the interactive session does not need.
+pub fn create(args: CreateArgs, show_next: bool) -> Result<Option<PathBuf>> {
     let here = std::env::current_dir().context("cannot read the current folder")?;
     let template = match args.template {
         Template::Swiftui => "SwiftUI",
     };
 
-    let (name, bundle_id) = match args.name {
+    let remembered = memory::load();
+    let given = args.dir.as_deref().map(|dir| browse::resolve(&dir.to_string_lossy(), &here));
+
+    let (name, bundle_id, parent) = match args.name {
         Some(name) => {
             let name = name.trim().to_string();
             config::validate_app_name(&name)?;
             let bundle_id = args
                 .bundle_id
-                .unwrap_or_else(|| format!("com.example.{name}"));
+                .unwrap_or_else(|| format!("{}.{name}", bundle_prefix(&remembered)));
             ui::title("create", &format!("{name} · {template}"));
             println!();
-            (name, bundle_id)
+            (name, bundle_id, given.unwrap_or_else(|| here.clone()))
         }
         None => {
             if !ui::is_interactive() {
@@ -51,15 +55,37 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<PathBuf> {
             }
             ui::title("create", &format!("new {template} app"));
             println!();
-            ask(&here, args.bundle_id)?
+            // Where it goes is settled first, so the name can be checked
+            // against the folders already there.
+            let parent = match given {
+                Some(dir) => dir,
+                None => match ask_where(&here, &remembered)? {
+                    Some(dir) => dir,
+                    None => {
+                        ui::hint("No app was created.");
+                        return Ok(None);
+                    }
+                },
+            };
+            let (name, bundle_id) = ask(&parent, args.bundle_id, &remembered)?;
+            (name, bundle_id, parent)
         }
     };
     config::validate_bundle_id(&bundle_id)?;
 
-    let root = here.join(&name);
+    if parent.is_file() {
+        return Err(ui::hinted(
+            format!("{} is a file, not a folder", parent.display()),
+            "Give --dir the folder the app's own folder should be made in.",
+        ));
+    }
+    let root = parent.join(&name);
     if occupied(&root) {
         return Err(ui::hinted(
-            format!("A folder named {name} already exists here and is not empty"),
+            format!(
+                "A folder named {name} already exists in {} and is not empty",
+                parent.display()
+            ),
             "Pick another name, or remove that folder first.",
         ));
     }
@@ -101,7 +127,22 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<PathBuf> {
         .map(|out| out.ok)
         .unwrap_or(false);
 
-    ui::ok(format!("Created {}", style(&name).bold()));
+    // Remembered for next time: the app itself, where apps go, and the
+    // start of the bundle identifier.
+    let prefix = bundle_id.rsplit_once('.').map(|(prefix, _)| prefix.to_string());
+    memory::update(|memory| {
+        memory.touch_app(&root);
+        memory.projects = Some(parent.clone());
+        if let Some(prefix) = prefix.filter(|prefix| prefix != DEFAULT_PREFIX) {
+            memory.bundle_prefix = Some(prefix);
+        }
+    });
+
+    ui::ok(format!(
+        "Created {}  {}",
+        style(&name).bold(),
+        style(root.display()).dim()
+    ));
     println!();
     println!("    {}", style(format!("{name}/")).bold());
     for (i, (path, _)) in files.iter().enumerate() {
@@ -117,15 +158,76 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<PathBuf> {
 
     if show_next {
         ui::section("Next");
-        println!("    {}", ui::code(&format!("cd {name}")));
+        let shown = root.strip_prefix(&here).unwrap_or(&root).display().to_string();
+        let shown = if shown.contains(' ') { format!("\"{shown}\"") } else { shown };
+        println!("    {}", ui::code(&format!("cd {shown}")));
         println!("    {}", ui::code("swiftbridge build"));
         println!();
     }
-    Ok(root)
+    Ok(Some(root))
+}
+
+/// The start of a new app's bundle identifier until the user has chosen one.
+const DEFAULT_PREFIX: &str = "com.example";
+
+fn bundle_prefix(remembered: &memory::Memory) -> &str {
+    remembered.bundle_prefix.as_deref().unwrap_or(DEFAULT_PREFIX)
+}
+
+/// Asks which folder the new app's folder is made in. Returns `None` when
+/// the user backs out.
+fn ask_where(here: &Path, remembered: &memory::Memory) -> Result<Option<PathBuf>> {
+    let last = remembered
+        .projects
+        .as_deref()
+        .filter(|dir| dir.is_dir() && *dir != here);
+
+    // An app does not go inside another app: from an app's folder, the
+    // folder that app is in is offered instead.
+    let inside_an_app = here.join(config::FILE).exists();
+    let beside = if inside_an_app { here.parent() } else { Some(here) };
+    let beside = beside.filter(|dir| Some(*dir) != last);
+
+    let mut places: Vec<(String, Option<&Path>)> = Vec::new();
+    if let Some(dir) = last {
+        places.push((
+            format!("{}  {}", dir.display(), style("where your last app went").dim()),
+            Some(dir),
+        ));
+    }
+    if let Some(dir) = beside {
+        let note = if inside_an_app { "next to this app" } else { "this folder" };
+        places.push((format!("{}  {}", dir.display(), style(note).dim()), Some(dir)));
+    }
+    places.push(("Another folder…".to_string(), None));
+
+    let labels: Vec<&str> = places.iter().map(|(label, _)| label.as_str()).collect();
+    let picked = Select::with_theme(&ui::theme())
+        .with_prompt("Where should the app go?")
+        .items(&labels)
+        .default(0)
+        .report(false)
+        .interact_opt()
+        .context("could not read your choice")?;
+    let Some(index) = picked else {
+        return Ok(None);
+    };
+    let chosen = match places[index].1 {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => browse::folder(last.or(beside).unwrap_or(here), "Create the app here")?,
+    };
+    if let Some(dir) = &chosen {
+        ui::ok(format!("In {}", style(dir.display()).cyan()));
+    }
+    Ok(chosen)
 }
 
 /// Asks for the app's name and bundle identifier.
-fn ask(here: &Path, bundle_id: Option<String>) -> Result<(String, String)> {
+fn ask(
+    here: &Path,
+    bundle_id: Option<String>,
+    remembered: &memory::Memory,
+) -> Result<(String, String)> {
     let theme = ui::theme();
 
     let name: String = Input::with_theme(&theme)
@@ -136,7 +238,7 @@ fn ask(here: &Path, bundle_id: Option<String>) -> Result<(String, String)> {
                 return Err("Use letters and digits only, starting with a letter, like MyApp");
             }
             if occupied(&here.join(name)) {
-                return Err("A folder with that name already exists here");
+                return Err("A folder with that name already exists there");
             }
             Ok(())
         })
@@ -150,7 +252,7 @@ fn ask(here: &Path, bundle_id: Option<String>) -> Result<(String, String)> {
             ui::hint("A unique id for the app, usually your reversed domain plus its name.");
             Input::with_theme(&theme)
                 .with_prompt("Bundle identifier")
-                .default(format!("com.example.{name}"))
+                .default(format!("{}.{name}", bundle_prefix(remembered)))
                 .validate_with(|input: &String| -> Result<(), &'static str> {
                     config::validate_bundle_id(input.trim()).map_err(|_| {
                         "Use letters, digits, hyphens and dots, like com.yourname.MyApp"

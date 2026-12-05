@@ -121,7 +121,8 @@ The menu is short, and each line opens what belongs to it:
   below the current one, so you can carry on with one from any folder. It is
   also where a new app is made: it asks where the app should go, with the
   folder your last app went into on top, and lets you walk through your
-  folders or make a new one.
+  folders or make a new one. Then it asks whether the app starts empty or as
+  [the demo app](#the-demo-app).
 
 Esc goes back one step, and out of the program from the main menu.
 
@@ -150,6 +151,7 @@ swiftbridge build
 | `swiftbridge` | Opens the interactive menu |
 | `swiftbridge create [name]` | Creates a SwiftUI project with a build workflow; asks for the name when left out |
 | `swiftbridge create MyApp --dir D:\Projects` | Creates it in another folder than the current one |
+| `swiftbridge create MyApp --template demo` | Starts from [the demo app](#the-demo-app) instead of one empty screen |
 | `swiftbridge build` | Pushes your code, builds it on a macOS runner and downloads a simulator screenshot |
 | `swiftbridge build --release` | Builds the Release configuration |
 | `swiftbridge build --device "iPhone 17 Pro"` | Runs on that simulator, this once |
@@ -172,6 +174,32 @@ not have the one you asked for, it runs its newest iPhone Pro and the CLI says
 so. What the CLI remembers between runs (your apps, where new ones go, the
 simulator list) is one file, `%APPDATA%\SwiftBridge\memory.json`; deleting
 it only empties those lists.
+
+## The demo app
+
+A new app starts as one screen with its name on it. To see what an app made
+this way can look like, start from the demo instead:
+
+```powershell
+swiftbridge create Skyline --template demo
+```
+
+<p align="center">
+  <img src="assets/demo-app.png" width="820" alt="Four screens of the demo app in the iOS Simulator: signing in below the mascot in a terminal window, a build whose steps have all succeeded, the list of commands, and the mascot in its amber waiting mood">
+</p>
+
+It is an app about SwiftBridge itself, with a sign-in screen that accepts
+anything and four tabs:
+
+- **Today** runs a pretend build step by step, and can break one on purpose.
+- **Commands** lists what the CLI does, to search and to pin.
+- **Mascot** is the contrails from the icon, with their four moods to try.
+- **You** has a few switches and the way out.
+
+It uses the Liquid Glass of iOS 26 where there is one, and ordinary materials
+on iOS 17 and 18. Nothing typed into it leaves the phone. All of it is yours
+to change or take apart: the Swift files are in `Sources/<name>/`, like those
+of any other app.
 
 ## How it works
 
@@ -285,7 +313,7 @@ each call.
 | Tool | What it does |
 | --- | --- |
 | `doctor` | Checks the tools, the GitHub sign-in and the project |
-| `create_app` | Creates a new SwiftUI app project |
+| `create_app` | Creates a new SwiftUI app project, empty or as the demo app |
 | `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app |
 | `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
 | `sim_screenshot` | A picture of the simulator as it is now |

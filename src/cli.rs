@@ -103,14 +103,17 @@ pub struct CreateArgs {
     #[arg(long, value_name = "FOLDER")]
     pub dir: Option<PathBuf>,
 
-    /// Project template
-    #[arg(long, value_enum, default_value_t = Template::Swiftui)]
-    pub template: Template,
+    /// What the app starts as [default: swiftui]
+    #[arg(long, value_enum, value_name = "TEMPLATE")]
+    pub template: Option<Template>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Template {
+    /// One screen, ready for your own code
     Swiftui,
+    /// A finished app about SwiftBridge: four tabs, its icon and its mascot
+    Demo,
 }
 
 #[derive(Args)]

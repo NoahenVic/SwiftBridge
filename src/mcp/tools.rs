@@ -25,6 +25,8 @@ const SETTLE: Duration = Duration::from_millis(700);
 const LAUNCH: Duration = Duration::from_millis(2500);
 /// The most text typed by one call.
 const LONGEST_TEXT: usize = 2000;
+/// What a new app can start as: the names `swiftbridge create --template` takes.
+const TEMPLATES: [&str; 2] = ["swiftui", "demo"];
 
 /// What the server tells a client about itself and how to use it.
 pub const INSTRUCTIONS: &str = "SwiftBridge builds and runs iOS apps from a computer that is not a Mac, \
@@ -145,11 +147,12 @@ pub fn list() -> Value {
         tool(
             "create_app",
             "Create a new iOS app",
-            "Creates a new SwiftUI app project in a folder of its own: source, an Xcode project description and the build workflow. Nothing is sent to GitHub until the app is first built.",
+            "Creates a new SwiftUI app project in a folder of its own: source, an Xcode project description and the build workflow. It starts as one empty screen, or as the demo app when `template` is demo. Nothing is sent to GitHub until the app is first built.",
             json!({
                 "name": { "type": "string", "description": "The app's name, for example MyApp: letters and digits, starting with a letter." },
                 "folder": { "type": "string", "description": "The folder to make the app's folder in. Leave out to use the folder the server was started in." },
                 "bundle_id": { "type": "string", "description": "The bundle identifier, for example com.example.MyApp. Leave out for a default." },
+                "template": { "type": "string", "enum": TEMPLATES, "description": "What the app starts as. swiftui (the default) is one screen, ready for your own code. demo is a finished app about SwiftBridge: a sign-in screen and four tabs, with its icon and its mascot." },
             }),
             &["name"],
             false,
@@ -474,6 +477,12 @@ impl Tools {
         ];
         if let Some(bundle_id) = text(args, "bundle_id") {
             command.extend(["--bundle-id".to_string(), bundle_id.to_string()]);
+        }
+        if let Some(template) = text(args, "template") {
+            if !TEMPLATES.contains(&template) {
+                bail!("`template` must be one of: {}.", TEMPLATES.join(", "));
+            }
+            command.extend(["--template".to_string(), template.to_string()]);
         }
         let (lines, succeeded) = self.run(&self.home, &command, call, Duration::from_secs(60))?;
         if !succeeded {
@@ -816,6 +825,28 @@ mod tests {
         }
         let answer = quietly(&tools, "build", json!({ "project": "missing" }));
         assert!(answer.text.contains("is not a folder"), "{}", answer.text);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_new_app_starts_from_a_template_that_exists() {
+        // The names offered to an agent are the ones `create` takes.
+        use crate::cli::Template;
+        use clap::ValueEnum;
+        let known: Vec<String> = Template::value_variants()
+            .iter()
+            .filter_map(|template| template.to_possible_value())
+            .map(|value| value.get_name().to_string())
+            .collect();
+        assert_eq!(known, TEMPLATES);
+
+        let home = std::env::temp_dir().join(format!("swiftbridge-mcp-template-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let tools = tools(&home);
+        let answer = quietly(&tools, "create_app", json!({ "name": "MyApp", "template": "flutter" }));
+        assert!(answer.failed);
+        assert!(answer.text.contains("swiftui, demo"), "{}", answer.text);
+        assert!(!home.join("MyApp").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -5,7 +5,7 @@
 //! Build holds the kinds of build, Simulator the live session and its device,
 //! Manage apps the other apps and making a new one.
 
-use crate::cli::{BuildArgs, CreateArgs, SimArgs, Template, UpdateArgs};
+use crate::cli::{BuildArgs, CreateArgs, SimArgs, UpdateArgs};
 use crate::commands::update::{self, Version};
 use crate::commands::{build, create, device, doctor, sim};
 use crate::config::{self, Config};
@@ -535,7 +535,7 @@ fn new_app() -> Result<bool> {
             name: None,
             bundle_id: None,
             dir: None,
-            template: Template::Swiftui,
+            template: None,
         },
         false,
     )?;

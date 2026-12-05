@@ -5,7 +5,8 @@
 //! Build holds the kinds of build, Simulator the live session and its device,
 //! Manage apps the other apps and making a new one.
 
-use crate::cli::{BuildArgs, CreateArgs, SimArgs, Template};
+use crate::cli::{BuildArgs, CreateArgs, SimArgs, Template, UpdateArgs};
+use crate::commands::update::{self, Version};
 use crate::commands::{build, create, device, doctor, sim};
 use crate::config::{self, Config};
 use crate::mascot::{self, Actor, Mood};
@@ -46,6 +47,7 @@ enum Action {
     FindApp,
     Create,
     Doctor,
+    Update,
     Back,
     Quit,
 }
@@ -82,6 +84,11 @@ pub fn run() -> Result<()> {
     let mut seen = 0.0;
     let mut first = true;
     let mut created = false;
+    let mut updated = false;
+
+    // Whether a newer version is out is asked in the background, so the menu
+    // never waits for it. The answer shows up once it is in.
+    update::check_quietly();
 
     loop {
         let dir = std::env::current_dir().context("cannot read the current folder")?;
@@ -89,12 +96,16 @@ pub fn run() -> Result<()> {
         if app.is_some() {
             memory::remember_app(&dir);
         }
-        let others = memory::known_apps(&memory::load(), &dir);
+        let remembered = memory::load();
+        let others = memory::known_apps(&remembered, &dir);
+        // Once installed, the newer version is no longer news, even though
+        // this window still runs the old one.
+        let newer = update::waiting(&remembered).filter(|_| !updated);
 
         actor.set_mood(mood);
         // The mood is for the result just shown; a menu drawn again is calm.
         mood = Mood::Calm;
-        let main = main_menu(app.as_ref(), &others);
+        let main = main_menu(app.as_ref(), &others, newer.as_ref());
         let picked = choose(&mut actor, &mut seen, first, &status, main)?;
         first = false;
         let Some(mut action) = picked else { break };
@@ -147,6 +158,14 @@ pub fn run() -> Result<()> {
                 Mood::Calm
             }),
             Action::Doctor => doctor::run().map(|_| Mood::Success),
+            Action::Update => update::run(UpdateArgs {
+                check: false,
+                beta: false,
+            })
+            .map(|_| {
+                updated = true;
+                Mood::Success
+            }),
             Action::Quit => break,
             // These only open or leave a list, which has happened by now.
             Action::Builds | Action::Simulators | Action::Apps | Action::Back => Ok(Mood::Calm),
@@ -190,7 +209,7 @@ fn name_some(apps: &[KnownApp]) -> String {
     }
 }
 
-fn main_menu(app: Option<&Project>, others: &[KnownApp]) -> Menu {
+fn main_menu(app: Option<&Project>, others: &[KnownApp], newer: Option<&Version>) -> Menu {
     let mut items = Vec::new();
     if let Some(Project { name, device }) = app {
         items.push(item(
@@ -211,6 +230,13 @@ fn main_menu(app: Option<&Project>, others: &[KnownApp]) -> Menu {
         (false, false) => format!("Continue with {}, or create a new app", name_some(others)),
     };
     items.push(item("Manage apps", apps, Action::Apps));
+    if let Some(newer) = newer {
+        items.push(item(
+            "Update",
+            format!("Version {newer} is out · you have {}", Version::current()),
+            Action::Update,
+        ));
+    }
     items.push(item(
         "Check setup",
         "Verify git, your GitHub sign-in and this folder",
@@ -634,14 +660,20 @@ mod tests {
 
     #[test]
     fn the_main_menu_is_short_and_groups_what_belongs_together() {
-        let with_app = main_menu(Some(&app()), &[]);
+        let with_app = main_menu(Some(&app()), &[], None);
         assert_eq!(names(&with_app), ["Build", "Simulator", "Manage apps", "Check setup", "Quit"]);
         assert!(!with_app.inner);
 
         // Without an app there is nothing to build or to run.
-        let without = main_menu(None, &[other("Notes")]);
+        let without = main_menu(None, &[other("Notes")], None);
         assert_eq!(names(&without), ["Manage apps", "Check setup", "Quit"]);
         assert!(without.items[0].about.contains("Notes"));
+
+        // A newer version gets a line of its own, and only then.
+        let newer = Version::parse("99.0.0").unwrap();
+        let with_news = main_menu(None, &[], Some(&newer));
+        assert_eq!(names(&with_news), ["Manage apps", "Update", "Check setup", "Quit"]);
+        assert!(with_news.items[1].about.contains("99.0.0"));
     }
 
     #[test]

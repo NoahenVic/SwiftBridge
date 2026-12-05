@@ -1,14 +1,21 @@
 //! What SwiftBridge remembers on this machine between runs: the apps it has
 //! worked on, where new apps go, and the simulators the Mac offered last.
 //!
-//! It is a convenience and nothing depends on it. A file that is missing or
-//! cannot be read counts as empty, and a file that cannot be written is left
-//! alone.
+//! It is a convenience and nothing depends on it. A file that is missing
+//! counts as empty, and a file that cannot be written is left alone.
+//!
+//! An update of the program must never cost the user what is kept here. The
+//! file lives outside the program's folder, so replacing the program does not
+//! touch it. Entries this version does not know, written by a newer one, are
+//! carried along unchanged. And a file that cannot be understood is set aside
+//! under another name instead of being overwritten.
 
 use crate::config::{self, Config};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// How many apps are remembered.
 const MAX_APPS: usize = 20;
@@ -17,7 +24,7 @@ const MAX_SIMULATORS: usize = 80;
 /// How many folders are looked into when searching for apps nearby.
 const MAX_SEARCHED: usize = 400;
 
-#[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(default)]
 pub struct Memory {
     /// Folders of apps that were created, opened, built or run, newest first.
@@ -30,6 +37,14 @@ pub struct Memory {
     pub simulators: Vec<String>,
     /// The iOS version those simulators run, such as `iOS 26.5`.
     pub runtime: String,
+    /// When GitHub was last asked for a newer version, in seconds since 1970.
+    pub update_checked: u64,
+    /// The newest version GitHub had then, such as `0.3.0`.
+    pub update_latest: Option<String>,
+    /// Whatever else the file holds: entries from a newer version of the
+    /// program, kept so that this one does not drop them.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
 }
 
 /// An app that can be opened.
@@ -91,13 +106,19 @@ fn file() -> Option<PathBuf> {
     Some(folder.join("memory.json"))
 }
 
-fn read(path: &Path) -> Memory {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// Reads the file. `None` means it is there but cannot be understood, which
+/// is different from not being there at all.
+fn read(path: &Path) -> Option<Memory> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).ok(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Memory::default()),
+        Err(_) => None,
+    }
 }
 
+/// Writes the file in one step: to a file beside it first, which then takes
+/// its place. A reader never finds half a file, and a failure halfway leaves
+/// the old one as it was.
 fn write(path: &Path, memory: &Memory) {
     let Ok(text) = serde_json::to_string_pretty(memory) else {
         return;
@@ -105,23 +126,43 @@ fn write(path: &Path, memory: &Memory) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, text);
+    let draft = path.with_extension("json.new");
+    if fs::write(&draft, text).is_ok() && fs::rename(&draft, path).is_err() {
+        let _ = fs::remove_file(&draft);
+    }
 }
 
 pub fn load() -> Memory {
-    file().map(|path| read(&path)).unwrap_or_default()
+    file().and_then(|path| read(&path)).unwrap_or_default()
 }
+
+/// One change at a time: the menu and the check for a newer version both
+/// write here, from different threads.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// Changes what is remembered. Nothing is written when nothing changed.
 pub fn update(change: impl FnOnce(&mut Memory)) {
     let Some(path) = file() else {
         return;
     };
-    let before = read(&path);
-    let mut after = read(&path);
+    let _writing = WRITING.lock();
+    change_file(&path, change);
+}
+
+fn change_file(path: &Path, change: impl FnOnce(&mut Memory)) {
+    let before = match read(path) {
+        Some(memory) => memory,
+        None => {
+            // Not something to overwrite: it may be the user's, damaged, or
+            // from a version this one cannot read. Keep it, and start anew.
+            let _ = fs::rename(path, path.with_extension("unreadable.json"));
+            Memory::default()
+        }
+    };
+    let mut after = before.clone();
     change(&mut after);
     if after != before {
-        write(&path, &after);
+        write(path, &after);
     }
 }
 
@@ -245,17 +286,45 @@ mod tests {
     fn what_is_remembered_survives_being_written_and_read() {
         let dir = scratch("memory");
         let path = dir.join("deep").join("memory.json");
-        assert_eq!(read(&path), Memory::default());
+        assert_eq!(read(&path), Some(Memory::default()));
 
         let mut memory = Memory::default();
         memory.touch_app(Path::new("/apps/One"));
         memory.projects = Some(PathBuf::from("/apps"));
         memory.bundle_prefix = Some("com.you".to_string());
         write(&path, &memory);
-        assert_eq!(read(&path), memory);
+        assert_eq!(read(&path), Some(memory));
+        assert!(!path.with_extension("json.new").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
 
-        fs::write(&path, "not json").unwrap();
-        assert_eq!(read(&path), Memory::default());
+    #[test]
+    fn entries_from_a_newer_version_are_carried_along() {
+        let dir = scratch("newer");
+        let path = dir.join("memory.json");
+        fs::write(&path, r#"{"apps": ["/apps/One"], "theme": "dark", "later": {"a": 1}}"#).unwrap();
+
+        change_file(&path, |memory| memory.touch_app(Path::new("/apps/Two")));
+
+        let kept: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(kept["theme"], "dark");
+        assert_eq!(kept["later"]["a"], 1);
+        assert_eq!(kept["apps"].as_array().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_understood_is_set_aside_not_overwritten() {
+        let dir = scratch("unreadable");
+        let path = dir.join("memory.json");
+        fs::write(&path, "not json at all").unwrap();
+        assert_eq!(read(&path), None);
+
+        change_file(&path, |memory| memory.touch_app(Path::new("/apps/One")));
+
+        let aside = fs::read_to_string(path.with_extension("unreadable.json")).unwrap();
+        assert_eq!(aside, "not json at all");
+        assert_eq!(read(&path).unwrap().apps.len(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 

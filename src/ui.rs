@@ -264,6 +264,7 @@ pub fn overview() {
         ("sim", "Open a live simulator you can see and touch (prototype)"),
         ("device [name]", "Choose the simulator this app runs on"),
         ("doctor", "Check that this machine is ready"),
+        ("update", "Install the newest version of SwiftBridge"),
     ];
     for (name, about) in commands {
         let pad = " ".repeat(15usize.saturating_sub(name.len()));

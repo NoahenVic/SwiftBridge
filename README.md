@@ -14,6 +14,56 @@ server, and your code and credentials never go anywhere else.
 > Early days: this is the first milestone. Code signing, TestFlight and the
 > live simulator stream are not built yet.
 
+## Install
+
+In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/NoahenVic/SwiftBridge/main/install.ps1 | iex
+```
+
+That downloads the newest published version, checks it against the release's
+SHA-256 list, puts `swiftbridge.exe` and `sb.exe` in
+`%LOCALAPPDATA%\Programs\SwiftBridge` and adds that folder to your PATH. It
+needs no administrator rights and no Rust. To see what it does first, or to
+install somewhere else, save
+[install.ps1](install.ps1) and run it with `-To`, `-NoPath` or `-Beta`.
+
+### Updating
+
+```powershell
+swiftbridge update
+```
+
+| Command | What it does |
+| --- | --- |
+| `swiftbridge update` | Installs the newest version over the one you have |
+| `swiftbridge update --check` | Only says whether a newer version is out |
+| `swiftbridge update --beta` | Takes beta versions into account as well |
+| `swiftbridge --version` | Shows the version you have |
+
+An update is downloaded over HTTPS from this repository's releases and from
+nowhere else. Each program is checked against the release's SHA-256 list
+before anything installed is touched. The new program is then started once to
+see that it runs; if it does not, or if replacing fails halfway, the version
+you had is put back. Only the two programs are replaced: your apps, your
+settings and what the CLI remembers are not part of the installation and stay
+as they are.
+
+An update that is cut off, by a closed terminal or a power cut, leaves you
+with programs that run: each one is the old version or the new one, never
+half of either. What the update left beside them is cleared away the next
+time you start SwiftBridge. If only one of the two programs got the new
+version, `swiftbridge update` brings the other one level.
+
+Beta versions are published as pre-releases. They are offered only when you
+ask with `--beta`, or when the version you have is a beta itself.
+
+The menu looks for a newer version at most once a day, in the background, and
+shows an **Update** line when there is one. That is a single request to
+GitHub that carries the program's name and version and nothing about you. Set
+`SWIFTBRIDGE_NO_UPDATE_CHECK=1` to switch it off.
+
 ## Requirements
 
 - [git](https://git-scm.com/download/win)
@@ -182,7 +232,21 @@ than Linux minutes, so check GitHub's current pricing.
 cargo build --release
 ```
 
-The binary is `target\release\swiftbridge.exe`.
+The binary is `target\release\swiftbridge.exe`. A copy built this way is
+updated by building it again; `swiftbridge update` leaves it alone.
+
+## Releasing a version
+
+Set the version in `Cargo.toml`, commit, and push a tag with the same number:
+
+```powershell
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+The [release workflow](.github/workflows/release.yml) tests and builds that
+commit on a Windows runner and publishes the programs with their SHA-256 list.
+A tag with a hyphen, such as `v0.3.0-beta.1`, becomes a pre-release.
 
 ## Working on the mascot
 

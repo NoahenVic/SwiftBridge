@@ -40,6 +40,19 @@ pub enum Command {
     Device(DeviceArgs),
     /// Check that this machine is ready
     Doctor,
+    /// Install the newest version of SwiftBridge
+    Update(UpdateArgs),
+}
+
+#[derive(Args)]
+pub struct UpdateArgs {
+    /// Only say whether a newer version is out
+    #[arg(long)]
+    pub check: bool,
+
+    /// Take beta versions into account as well
+    #[arg(long)]
+    pub beta: bool,
 }
 
 #[derive(Args)]

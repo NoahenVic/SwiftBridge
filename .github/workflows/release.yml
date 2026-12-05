@@ -1,0 +1,69 @@
+name: Release
+
+# Publishes a version when its tag is pushed:
+#
+#   git tag v0.3.0 && git push origin v0.3.0
+#
+# The tag must match the version in Cargo.toml. A tag with a hyphen, such as
+# v0.3.0-beta.1, is published as a pre-release: `swiftbridge update` only
+# offers those to someone who asks for betas.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Check the tag against the version
+        shell: bash
+        run: |
+          VERSION=$(grep -m 1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "error: the tag is $TAG but Cargo.toml says version $VERSION"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # The names here are the ones `swiftbridge update` and install.ps1 ask
+      # for. SHA256SUMS is what both check a download against.
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/swiftbridge.exe dist/swiftbridge-windows-x64.exe
+          cp target/release/sb.exe dist/sb-windows-x64.exe
+          (cd target/release && 7z a -tzip ../../dist/swiftbridge-windows-x64.zip swiftbridge.exe sb.exe > /dev/null)
+          cd dist
+          sha256sum swiftbridge-windows-x64.exe sb-windows-x64.exe swiftbridge-windows-x64.zip > SHA256SUMS
+          cat SHA256SUMS
+          ./swiftbridge-windows-x64.exe --version
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          KIND=""
+          case "$TAG" in *-*) KIND="--prerelease" ;; esac
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "SwiftBridge ${TAG#v}" \
+            --generate-notes --verify-tag $KIND

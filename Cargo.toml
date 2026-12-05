@@ -1,6 +1,6 @@
 [package]
 name = "swiftbridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Build native iOS apps from Windows, on GitHub's macOS runners."
 readme = "README.md"
@@ -17,6 +17,7 @@ getrandom = "0.2"
 indicatif = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tiny_http = "0.12"
 toml = "0.8"
 tungstenite = { version = "0.24", features = ["native-tls"] }

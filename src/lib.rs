@@ -30,6 +30,11 @@ fn invoked_as() -> &'static str {
 }
 
 pub fn run() -> ExitCode {
+    // Puts right what an earlier update left behind, finished or cut off.
+    // First of all, because `--version` and `--help` end the program while
+    // the command line is being read.
+    commands::update::recover();
+
     let matches = cli::Cli::command().bin_name(invoked_as()).get_matches();
     let args = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     ui::install_interrupt_handler();
@@ -48,6 +53,7 @@ pub fn run() -> ExitCode {
         Some(cli::Command::Sim(args)) => commands::sim::run(args),
         Some(cli::Command::Device(args)) => commands::device::run(args),
         Some(cli::Command::Doctor) => commands::doctor::run(),
+        Some(cli::Command::Update(args)) => commands::update::run(args),
     };
 
     match result {

@@ -14,6 +14,16 @@ Build native iOS apps from Windows. SwiftBridge sends your Swift code to a macOS
 runner on GitHub Actions, builds it there, launches it in a real iOS Simulator
 and brings a screenshot back to your terminal. No Mac required.
 
+<p align="center">
+  <img src="assets/demo-simulator.gif" width="820" alt="A terminal runs sb sim; an iPhone simulator opens in the browser, is tapped, and shows a code change seconds after it is saved">
+</p>
+
+<p align="center"><sub>
+  A real session. The terminal is the program's own output and the simulator
+  is its own video; the windows around them are drawn. Waiting is sped up
+  where the picture says so.
+</sub></p>
+
 It runs on your own GitHub account and repository. There is no SwiftBridge
 server, and your code and credentials never go anywhere else.
 
@@ -91,6 +101,15 @@ building an app:
 ```powershell
 swiftbridge
 ```
+
+<p align="center">
+  <img src="assets/demo-build.gif" width="820" alt="The menu opens, Build and Debug are chosen, the build's steps complete on a Mac, and the simulator's screenshot comes back">
+</p>
+
+<p align="center"><sub>
+  A real build from the menu, with the wait for the Mac sped up. It ends with
+  the screenshot the build brought back.
+</sub></p>
 
 The menu is short, and each line opens what belongs to it:
 

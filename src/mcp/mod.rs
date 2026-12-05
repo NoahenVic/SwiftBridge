@@ -23,6 +23,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use tools::{Answer, Call, Tools};
 
 /// The versions of the protocol this server speaks, newest first.
@@ -32,6 +33,10 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+
+/// How long calls that are still running get to answer once the client has
+/// closed its end.
+const LAST_ANSWERS: Duration = Duration::from_secs(3);
 
 pub fn run() -> Result<()> {
     proc::run_without_windows();
@@ -60,18 +65,32 @@ pub fn run() -> Result<()> {
 
     let mut input = std::io::stdin().lock();
     let mut line = Vec::new();
+    let mut calls: Vec<JoinHandle<()>> = Vec::new();
     loop {
         line.clear();
         match input.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                server.take(&String::from_utf8_lossy(&line));
+                calls.retain(|call| !call.is_finished());
+                calls.extend(server.take(&String::from_utf8_lossy(&line)));
             }
         }
     }
-    // The client has gone, so nothing may be left running for it.
+
+    // The client has closed its end. A call that is about to answer gets the
+    // moment it needs, as one sent just before the end deserves.
+    let until = Instant::now() + LAST_ANSWERS;
+    while calls.iter().any(|call| !call.is_finished()) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Nothing may be left running for a client that has gone.
     ui::set_interrupt_hook(None);
     server.tools.shut_down();
+    // Held until the program ends, so that no call is cut off in the middle
+    // of a line.
+    let mut out = server.out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = out.flush();
+    std::mem::forget(out);
     Ok(())
 }
 
@@ -133,8 +152,10 @@ impl Server {
 
     /// Writes one message to the client, on a line of its own.
     fn send(&self, message: &Value) {
+        // Written in one piece: a client must never see part of a line.
+        let line = format!("{message}\n");
         let mut out = self.out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = writeln!(out, "{message}");
+        let _ = out.write_all(line.as_bytes());
         let _ = out.flush();
     }
 

@@ -4,6 +4,12 @@
 
 <h1 align="center">SwiftBridge</h1>
 
+<p align="center">
+  <a href="https://github.com/NoahenVic/SwiftBridge/releases/latest"><img src="https://img.shields.io/github/v/release/NoahenVic/SwiftBridge?label=version" alt="Newest version"></a>
+  <a href="https://github.com/NoahenVic/SwiftBridge/actions/workflows/test.yml"><img src="https://github.com/NoahenVic/SwiftBridge/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/NoahenVic/SwiftBridge" alt="MIT license"></a>
+</p>
+
 Build native iOS apps from Windows. SwiftBridge sends your Swift code to a macOS
 runner on GitHub Actions, builds it there, launches it in a real iOS Simulator
 and brings a screenshot back to your terminal. No Mac required.
@@ -11,12 +17,13 @@ and brings a screenshot back to your terminal. No Mac required.
 It runs on your own GitHub account and repository. There is no SwiftBridge
 server, and your code and credentials never go anywhere else.
 
-> Early days: this is the first milestone. Code signing, TestFlight and the
-> live simulator stream are not built yet.
+> Early days. Building for the simulator works, and so does a
+> [live simulator](#live-simulator-prototype) in your browser, as a prototype.
+> Code signing, running on a real iPhone and TestFlight are not built yet.
 
 ## Install
 
-In PowerShell:
+SwiftBridge runs on Windows 10 and 11, on x64. In PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/NoahenVic/SwiftBridge/main/install.ps1 | iex
@@ -25,9 +32,14 @@ irm https://raw.githubusercontent.com/NoahenVic/SwiftBridge/main/install.ps1 | i
 That downloads the newest published version, checks it against the release's
 SHA-256 list, puts `swiftbridge.exe` and `sb.exe` in
 `%LOCALAPPDATA%\Programs\SwiftBridge` and adds that folder to your PATH. It
-needs no administrator rights and no Rust. To see what it does first, or to
-install somewhere else, save
-[install.ps1](install.ps1) and run it with `-To`, `-NoPath` or `-Beta`.
+needs no administrator rights and no Rust. Open a new terminal afterwards, so
+that it knows the new PATH, and run `swiftbridge doctor`.
+
+To see what it does first, or to install somewhere else, save
+[install.ps1](install.ps1) and run it with `-To`, `-NoPath` or `-Beta`. The
+programs and their SHA-256 list are also on the
+[releases page](https://github.com/NoahenVic/SwiftBridge/releases), to
+download by hand.
 
 ### Updating
 
@@ -126,6 +138,7 @@ swiftbridge build
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project |
+| `swiftbridge update` | Installs the newest version; see [Updating](#updating) |
 
 Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, the
 zipped `.app`, and a small `build.json` describing the simulator and toolchain.
@@ -235,6 +248,14 @@ cargo build --release
 The binary is `target\release\swiftbridge.exe`. A copy built this way is
 updated by building it again; `swiftbridge update` leaves it alone.
 
+```powershell
+cargo test
+```
+
+The tests for updating talk to a stand-in on your own machine, not to GitHub.
+All of them also run on GitHub, on a Windows runner, for every push to `main`
+and every pull request ([test workflow](.github/workflows/test.yml)).
+
 ## Releasing a version
 
 Set the version in `Cargo.toml`, commit, and push a tag with the same number:
@@ -246,7 +267,11 @@ git push origin v0.3.0
 
 The [release workflow](.github/workflows/release.yml) tests and builds that
 commit on a Windows runner and publishes the programs with their SHA-256 list.
-A tag with a hyphen, such as `v0.3.0-beta.1`, becomes a pre-release.
+A tag with a hyphen, such as `v0.3.0-beta.1`, becomes a pre-release. If the
+tag and the version in `Cargo.toml` differ, nothing is published.
+
+From then on `swiftbridge update` offers that version to everyone who has an
+older one, so wait for the tests on `main` to pass before pushing a tag.
 
 ## Working on the mascot
 

@@ -1,0 +1,57 @@
+name: Tests
+
+# Runs the tests on every push to main and on every pull request, so that a
+# broken test shows up here and not in the middle of a release.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the run for the older one pointless.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      # What Cargo downloaded and built last time, as long as the
+      # dependencies have not changed.
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: tests-${{ runner.os }}-
+
+      - name: Test
+        run: cargo test --locked
+
+      # The same check the release makes of what it publishes: both programs
+      # are built, start, and report the version in Cargo.toml.
+      - name: Check that both programs start
+        shell: bash
+        run: |
+          cargo build --locked
+          VERSION=$(grep -m 1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          for PROGRAM in swiftbridge sb; do
+            SAID=$(./target/debug/$PROGRAM.exe --version)
+            echo "$PROGRAM says: $SAID"
+            if [ "$SAID" != "swiftbridge $VERSION" ]; then
+              echo "error: expected swiftbridge $VERSION"
+              exit 1
+            fi
+          done

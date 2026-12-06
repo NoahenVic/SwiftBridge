@@ -152,6 +152,12 @@ impl Session {
         }
     }
 
+    /// The branch the session was started from, as the line about syncing
+    /// names it: "Source synced  2 files changed · main@1a2b3c4".
+    fn branch(&self) -> Option<String> {
+        self.job.lines().iter().find_map(|line| branch_in(line))
+    }
+
     /// What `swiftbridge sim` has printed that is worth passing on.
     pub fn progress(&self) -> Vec<String> {
         let mut lines = current(self.job.lines().into_iter().filter(|line| worth_telling(line)).collect());
@@ -197,6 +203,13 @@ impl Session {
                         let left = ends.saturating_duration_since(Instant::now()).as_secs();
                         text.push_str(&format!(" It closes by itself in {}.", ui::duration(left)));
                     }
+                }
+                // Which app this is: an agent may work on several projects,
+                // and the other sim_ tools do not take one.
+                text.push_str(&format!(" It runs the project in {}", self.dir.display()));
+                match self.branch() {
+                    Some(branch) => text.push_str(&format!(", branch {branch}.")),
+                    None => text.push('.'),
                 }
                 if let Some(report) = self.rebuild_report() {
                     text.push('\n');
@@ -276,8 +289,11 @@ impl Session {
             ),
             Rebuild::Done(rebuilt) if rebuilt.errors.is_empty() => (
                 format!(
-                    "The app was rebuilt and started again in {} ({}).",
+                    "The app was rebuilt and started again in {}: {} to send the change, {} for the Mac \
+                     to build and start it ({}).",
                     ui::duration(rebuilt.seconds),
+                    ui::duration(rebuilt.sending),
+                    ui::duration(rebuilt.seconds.saturating_sub(rebuilt.sending)),
                     rebuilt.what()
                 ),
                 false,
@@ -332,6 +348,14 @@ impl Session {
             sim::forget_token(&slug);
         }
     }
+}
+
+/// The branch that a line about syncing names.
+fn branch_in(line: &str) -> Option<String> {
+    let synced = line.split_once("Source synced")?.1;
+    let (branch, _) = synced.rsplit_once(" · ")?.1.rsplit_once('@')?;
+    let branch = branch.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 /// Whether the line names a step that was going on when it was printed.
@@ -1144,6 +1168,20 @@ mod tests {
         let (address, asked) = viewer("window", (400, 800), (400, 800));
         Screen::new(&address).clear().unwrap();
         assert_eq!(asked.lock().unwrap().last().unwrap(), "POST clear {}");
+    }
+
+    #[test]
+    fn the_branch_is_read_from_the_line_about_syncing() {
+        assert_eq!(
+            branch_in("  ✓ Source synced  2 files changed · agent-trial@3a9ef70").as_deref(),
+            Some("agent-trial")
+        );
+        assert_eq!(
+            branch_in("  ✓ Source synced  no local changes · feature/sign-in@1a2b3c4").as_deref(),
+            Some("feature/sign-in")
+        );
+        assert_eq!(branch_in("  ✓ Session #39 started  https://github.com/o/n/actions/runs/1"), None);
+        assert_eq!(branch_in("  ✓ Source synced"), None);
     }
 
     #[test]

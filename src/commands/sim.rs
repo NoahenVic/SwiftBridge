@@ -98,8 +98,17 @@ pub fn run(args: SimArgs) -> Result<()> {
             "Run `gh auth login`, then try again.",
         ));
     }
-    if install_session_files(&dir)? {
-        ui::ok("Added the simulator session files to this project");
+    // Said with their number, because the line about syncing counts them
+    // among the files that changed.
+    match install_session_files(&dir)? {
+        0 => {}
+        written => ui::ok(format!(
+            "Added the simulator session files to this project  {}",
+            style(format!(
+                "{written} under .github, counted with your own changes below"
+            ))
+            .dim()
+        )),
     }
 
     let slug = build::ensure_repository(&dir, &cfg, args.yes)?;
@@ -454,6 +463,9 @@ pub(crate) struct Rebuilt {
     pub(crate) errors: Vec<String>,
     /// How long it took, from sending the changes to the app starting again.
     pub(crate) seconds: u64,
+    /// How much of that went into committing the changes, pushing them and
+    /// reaching the Mac. The rest was the Mac building and starting the app.
+    pub(crate) sending: u64,
 }
 
 impl Rebuilt {
@@ -503,6 +515,7 @@ pub(crate) fn send_changes(
     if reply.status != 200 {
         bail!("the session cannot rebuild (status {})", reply.status);
     }
+    let sending = began.elapsed().as_secs();
     let number = serde_json::from_slice::<Value>(&reply.body)
         .ok()
         .and_then(|reply| reply["build"].as_u64())
@@ -544,6 +557,7 @@ pub(crate) fn send_changes(
         changed,
         errors,
         seconds: began.elapsed().as_secs(),
+        sending,
     }))
 }
 
@@ -562,9 +576,9 @@ pub(crate) fn forget_token(slug: &str) {
 }
 
 /// Writes the session's workflow and agent into the project when they are
-/// missing or differ from this version. Returns whether anything changed.
-fn install_session_files(dir: &Path) -> Result<bool> {
-    let mut changed = false;
+/// missing or differ from this version. Returns how many were written.
+fn install_session_files(dir: &Path) -> Result<usize> {
+    let mut changed = 0;
     for (path, contents) in SESSION_FILES {
         // Shell and Python on the runner need Unix line endings.
         let wanted = contents.replace("\r\n", "\n");
@@ -576,7 +590,7 @@ fn install_session_files(dir: &Path) -> Result<bool> {
             fs::create_dir_all(parent).with_context(|| format!("cannot create {path}"))?;
         }
         fs::write(&target, wanted).with_context(|| format!("cannot write {path}"))?;
-        changed = true;
+        changed += 1;
     }
     Ok(changed)
 }
@@ -1130,6 +1144,7 @@ mod tests {
             changed: 1,
             errors: Vec::new(),
             seconds: 12,
+            sending: 3,
         };
         assert_eq!(rebuilt.what(), "1 file changed \u{b7} main@1a2b3c4");
         rebuilt.changed = 3;

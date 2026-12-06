@@ -66,6 +66,9 @@ const SLOW_AFTER: Duration = Duration::from_secs(8);
 /// What the viewer page is answered when the Mac did not answer. The page
 /// takes it to mean "out of reach for now", and keeps asking.
 pub(crate) const AWAY: u16 = 504;
+/// What is answered with that status when it is certain that what was asked
+/// never reached the Mac.
+pub(crate) const NOT_SENT: &str = r#"{"error":"the simulator is not reachable","sent":false}"#;
 /// The header in which the Mac says, along with a picture, that the app is
 /// no longer running.
 pub(crate) const APP_HEADER: &str = "X-App";
@@ -687,6 +690,46 @@ pub(crate) struct Reply {
     pub(crate) body: Vec<u8>,
 }
 
+/// The Mac gave no answer.
+#[derive(Debug)]
+pub(crate) struct Lost {
+    why: String,
+    /// Whether what was asked can have reached the Mac all the same. It
+    /// cannot when no connection was made, or when the tunnel says that the
+    /// Mac's end of it is not there. After a wait that ran out it can: the
+    /// Mac may have done what was asked and been too slow to say so.
+    pub(crate) may_have_arrived: bool,
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the simulator is not reachable: {}", self.why)
+    }
+}
+
+impl std::error::Error for Lost {}
+
+/// Whether a failure to get an answer leaves open that the Mac was reached.
+fn may_have_arrived(kind: ureq::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ureq::ErrorKind::Dns
+            | ureq::ErrorKind::ConnectionFailed
+            | ureq::ErrorKind::InvalidUrl
+            | ureq::ErrorKind::UnknownScheme
+            | ureq::ErrorKind::InvalidProxyUrl
+            | ureq::ErrorKind::ProxyConnect
+            | ureq::ErrorKind::ProxyUnauthorized
+    )
+}
+
+/// Whether the tunnel's own error leaves that open. With these it says that
+/// it could not reach the Mac's end at all; a 502 or a wait that ran out
+/// says less.
+fn tunnel_may_have_delivered(status: u16) -> bool {
+    !matches!(status, 521..=523 | 530)
+}
+
 /// A way to ask the session's agent something: through the tunnel, as this
 /// command does, or through the viewer that this command serves, as
 /// `swiftbridge mcp` does.
@@ -748,13 +791,21 @@ impl Remote {
             // Only the kind of failure is passed on. The error itself names
             // the tunnel's address, which is not for the terminal or a log.
             Err(ureq::Error::Transport(transport)) => {
-                bail!("the simulator is not reachable: {}", transport.kind())
+                return Err(Lost {
+                    why: transport.kind().to_string(),
+                    may_have_arrived: may_have_arrived(transport.kind()),
+                }
+                .into());
             }
         };
         let status = response.status();
         let kind = response.content_type().to_string();
         if from_tunnel(status, &kind) {
-            bail!("the simulator is not reachable: the tunnel has lost it (status {status})")
+            return Err(Lost {
+                why: format!("the tunnel has lost it (status {status})"),
+                may_have_arrived: tunnel_may_have_delivered(status),
+            }
+            .into());
         }
         let frame = response.header("X-Frame").map(str::to_string);
         let app = response.header(APP_HEADER).map(str::to_string);
@@ -983,11 +1034,16 @@ fn handle(mut request: Request, viewer: &Viewer) {
                 .collect();
             send_with(request, reply.status, &reply.kind, reply.body, extra);
         }
-        Err(_) => send(
+        // Whoever asked is told when it is certain that the Mac was not
+        // reached: then a tap that was asked for has not happened.
+        Err(err) => send(
             request,
             AWAY,
             "application/json",
-            br#"{"error":"the simulator is not reachable"}"#.to_vec(),
+            match err.downcast_ref::<Lost>() {
+                Some(lost) if !lost.may_have_arrived => NOT_SENT.as_bytes().to_vec(),
+                _ => br#"{"error":"the simulator is not reachable"}"#.to_vec(),
+            },
             None,
         ),
     }
@@ -1165,6 +1221,25 @@ mod tests {
         assert_eq!(viewer_in("  \u{203a} Viewer  http://example.com:80/abc/"), None);
         assert_eq!(viewer_in("  \u{203a} Viewer  http://127.0.0.1:80/not-hex/"), None);
         assert_eq!(viewer_in("  \u{2713} Simulator ready  iPhone 17 Pro"), None);
+    }
+
+    #[test]
+    fn a_lost_answer_says_whether_the_mac_can_have_been_reached() {
+        // No connection, or a tunnel without its other end: nothing arrived.
+        assert!(!may_have_arrived(ureq::ErrorKind::ConnectionFailed));
+        assert!(!may_have_arrived(ureq::ErrorKind::Dns));
+        assert!(!tunnel_may_have_delivered(530));
+        assert!(!tunnel_may_have_delivered(522));
+        // A wait that ran out, or an answer cut off: it may have.
+        assert!(may_have_arrived(ureq::ErrorKind::Io));
+        assert!(tunnel_may_have_delivered(524));
+        assert!(tunnel_may_have_delivered(502));
+        let lost = Lost {
+            why: "timed out".to_string(),
+            may_have_arrived: true,
+        };
+        assert_eq!(lost.to_string(), "the simulator is not reachable: timed out");
+        assert_eq!(serde_json::from_str::<Value>(NOT_SENT).unwrap()["sent"], false);
     }
 
     #[test]

@@ -693,7 +693,10 @@ impl Tools {
             // The Mac says along with the picture when the app is gone from it.
             Ok((picture, true)) => Answer::ok(format!("{text}\n{APP_STOPPED}")).showing(picture),
             Ok((picture, false)) => Answer::ok(text).showing(picture),
-            Err(err) => Answer::ok(format!("{text}\nNo screenshot could be taken just now: {err}")),
+            // What the text says was done all the same.
+            Err(err) => Answer::ok(format!(
+                "{text}\nThat much is done, but no screenshot could be taken just now: {err}"
+            )),
         }
     }
 
@@ -774,7 +777,8 @@ impl Tools {
         let screen = session.screen()?;
         let what = match text(args, "label") {
             Some(label) => {
-                let seen = screen.elements()?;
+                // The list is read before anything is sent.
+                let seen = screen.elements().map_err(|err| anyhow!("{err} Nothing was tapped."))?;
                 let element = seen.named(label)?;
                 if element.covered {
                     bail!(
@@ -826,10 +830,16 @@ impl Tools {
         }
         let screen = session.screen()?;
         if replace {
-            screen.clear()?;
+            screen.clear().map_err(|err| match typed.is_empty() {
+                true => err,
+                false => anyhow!("{err} The text was not typed."),
+            })?;
         }
         if !typed.is_empty() {
-            screen.type_text(typed)?;
+            screen.type_text(typed).map_err(|err| match replace {
+                true => anyhow!("The field was emptied. {err}"),
+                false => err,
+            })?;
         }
         let emptied = if replace { "Emptied the field and typed" } else { "Typed" };
         let what = match length {

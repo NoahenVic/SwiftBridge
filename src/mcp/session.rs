@@ -38,6 +38,12 @@ const WAKE_LIMIT: Duration = Duration::from_secs(40);
 const LAUNCH: Duration = Duration::from_millis(2500);
 /// The longest a rebuilt app is waited for to show something.
 const APP_SHOWS: Duration = Duration::from_secs(12);
+/// For how long something that changes nothing is asked again when the Mac
+/// does not answer, and how long is waited in between. The first answer of
+/// a Mac that is out of reach can itself take 25 seconds; then it is not
+/// asked again.
+const READ_PATIENCE: Duration = Duration::from_secs(12);
+const READ_PAUSE: Duration = Duration::from_secs(2);
 /// The longest macOS's report of a crash is waited for, once the app is
 /// known to have stopped.
 const CRASH_REPORT: Duration = Duration::from_secs(8);
@@ -725,6 +731,25 @@ fn counted(shown: usize, of_more: bool) -> String {
     }
 }
 
+/// The Mac gave no answer to something.
+#[derive(Debug)]
+pub struct Away {
+    /// Whether what was asked can have reached the Mac, and so have been
+    /// done, all the same.
+    pub may_be_done: bool,
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The Mac did not answer just now. A small runner can drop out for a minute or two; \
+             wait a little and try again.",
+        )
+    }
+}
+
+impl std::error::Error for Away {}
+
 /// How a wait for an element ended.
 pub struct Waited {
     /// Whether what was waited for came about.
@@ -821,10 +846,16 @@ impl Screen {
         let reply = reply?;
         match reply.status {
             200 | 204 => Ok(reply),
-            sim::AWAY => bail!(
-                "The Mac did not answer just now. A small runner can drop out for a minute \
-                 or two; wait a little and try again."
-            ),
+            sim::AWAY => {
+                // Unless it is said that nothing was sent, something may have been.
+                let sent = serde_json::from_slice::<Value>(&reply.body)
+                    .ok()
+                    .and_then(|body| body["sent"].as_bool());
+                Err(Away {
+                    may_be_done: sent != Some(false),
+                }
+                .into())
+            }
             400 => {
                 let why = serde_json::from_slice::<Value>(&reply.body)
                     .ok()
@@ -833,6 +864,22 @@ impl Screen {
                 bail!("The simulator refused that: {why}.")
             }
             status => bail!("The simulator did not accept that (status {status})."),
+        }
+    }
+
+    /// Asks for something that changes nothing, and again when the Mac does
+    /// not answer: a small Mac drops out for moments, and asking twice does
+    /// no harm. Only while the answers come back soon, though: after a long
+    /// wait for nothing, whoever asked is told instead.
+    fn ask_again(&self, path: &str) -> Result<Reply> {
+        let began = Instant::now();
+        loop {
+            let reply = self.get(path);
+            let away = matches!(&reply, Ok(reply) if reply.status == sim::AWAY);
+            if !away || began.elapsed() + READ_PAUSE >= READ_PATIENCE {
+                return reply;
+            }
+            thread::sleep(READ_PAUSE);
         }
     }
 
@@ -875,13 +922,13 @@ impl Screen {
     /// under way before this was called. The one after that is asked for.
     pub fn look(&self) -> Result<Picture> {
         let until = Instant::now() + PICTURE_LIMIT;
-        let first = Self::accepted(self.get("frame?after=0"))?;
+        let first = Self::accepted(self.ask_again("frame?after=0"))?;
         let after = match first.status {
             200 => first.frame.as_deref().and_then(|number| number.parse::<u64>().ok()).unwrap_or(0) + 1,
             _ => 0,
         };
         loop {
-            let reply = Self::accepted(self.get(&format!("frame?after={after}")))?;
+            let reply = Self::accepted(self.ask_again(&format!("frame?after={after}")))?;
             if reply.status == 200 {
                 let picture = Picture {
                     kind: reply.kind,
@@ -936,7 +983,7 @@ impl Screen {
             // No picture was handed out yet, so its size is not known.
             None => self.look()?.size().unwrap_or((1, 1)),
         };
-        let reply = self.get("elements")?;
+        let reply = self.ask_again("elements")?;
         if reply.status == 404 {
             bail!("This session cannot list what is on the screen.");
         }
@@ -1059,7 +1106,7 @@ impl Screen {
 
     /// What the app has printed, whether it runs, and why it stopped.
     pub fn logs(&self) -> Result<AppLog> {
-        let reply = self.get("logs")?;
+        let reply = self.ask_again("logs")?;
         if reply.status == 404 {
             bail!("This session cannot say what the app printed.");
         }
@@ -1117,7 +1164,7 @@ impl Screen {
 
     pub fn tap(&self, x: f64, y: f64) -> Result<()> {
         let (x, y) = self.place(x, y)?;
-        self.send("tap", &json!({ "x": x, "y": y }))
+        self.send("tap", &json!({ "x": x, "y": y }), "tap")
     }
 
     pub fn swipe(&self, from: (f64, f64), to: (f64, f64), seconds: f64) -> Result<()> {
@@ -1126,6 +1173,7 @@ impl Screen {
         self.send(
             "swipe",
             &json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2, "seconds": seconds }),
+            "swipe",
         )
     }
 
@@ -1133,9 +1181,17 @@ impl Screen {
     /// Return, a tab presses Tab and a backspace character deletes.
     pub fn type_text(&self, text: &str) -> Result<()> {
         let characters: Vec<char> = text.chars().collect();
+        let mut typed = 0;
         for part in characters.chunks(TEXT_AT_ONCE) {
-            let part: String = part.iter().collect();
-            self.send("type", &json!({ "text": part }))?;
+            let text: String = part.iter().collect();
+            if let Err(err) = self.send("type", &json!({ "text": text }), "text") {
+                // Text goes in parts, and the parts before this one arrived.
+                match typed {
+                    0 => return Err(err),
+                    typed => bail!("The first {typed} characters were typed. Then: {err}"),
+                }
+            }
+            typed += part.len();
         }
         Ok(())
     }
@@ -1146,15 +1202,39 @@ impl Screen {
         if reply.status == 404 {
             bail!("This session cannot empty a field. Press delete with sim_press instead.");
         }
-        Self::accepted(Ok(reply)).map(|_| ())
+        Self::done(Ok(reply), "emptying of the field")
     }
 
     pub fn home(&self) -> Result<()> {
-        self.send("home", &json!({}))
+        self.send("home", &json!({}), "press of home")
     }
 
-    fn send(&self, path: &str, body: &Value) -> Result<()> {
-        Self::accepted(self.post(path, body.to_string().as_bytes())).map(|_| ())
+    /// Sends something that changes the simulator: once, never again by
+    /// itself, since a tap that arrives twice is two taps.
+    fn send(&self, path: &str, body: &Value, what: &str) -> Result<()> {
+        Self::done(self.post(path, body.to_string().as_bytes()), what)
+    }
+
+    /// Whether what was sent was done. When the Mac did not answer, that
+    /// is not always known, and whoever asked has to hear which it is.
+    fn done(reply: Result<Reply>, what: &str) -> Result<()> {
+        match Self::accepted(reply) {
+            Ok(_) => Ok(()),
+            Err(err) => match err.downcast_ref::<Away>() {
+                Some(away) if away.may_be_done => bail!(
+                    "The Mac did not answer after the {what} was sent, so it may or may not have \
+                     happened. A small runner can drop out for a minute or two. Look with \
+                     sim_screenshot or sim_elements before sending it again: sent twice, it could do \
+                     something else."
+                ),
+                Some(_) => bail!(
+                    "The Mac could not be reached, so the {what} was not sent and nothing has \
+                     changed. A small runner can drop out for a minute or two: wait a little and \
+                     send it again."
+                ),
+                None => Err(err),
+            },
+        }
     }
 }
 
@@ -1185,7 +1265,20 @@ mod tests {
                 };
                 // In the mode "crashed" the app has stopped, and every answer says so.
                 let crashed = mode == "crashed";
-                let _ = if path == "info" {
+                // How often this has been asked, this time included.
+                let times = |start: &str| seen.lock().unwrap().iter().filter(|line| line.starts_with(start)).count();
+                let sending = request.method().as_str() == "POST";
+                let lost = || json(r#"{"error":"the simulator is not reachable"}"#.to_string()).with_status_code(sim::AWAY);
+                let _ = if (mode == "lost" && sending) || (mode == "halfway" && sending && times("POST") >= 2) {
+                    // The Mac did not answer, and may have done what was asked.
+                    request.respond(lost())
+                } else if mode == "unreached" && sending {
+                    // The Mac was never reached.
+                    request.respond(json(sim::NOT_SENT.to_string()).with_status_code(sim::AWAY))
+                } else if mode == "flaky" && path == "elements" && times("GET elements") < 3 {
+                    // Out of reach for a moment: the third time it answers.
+                    request.respond(lost())
+                } else if path == "info" {
                     request.respond(json(format!(
                         r#"{{"mode":"{}","width":{},"height":{},"device":"iPhone 17 Pro",
                             "runtime":"iOS 26.5","cores":3,"seconds_left":600,"app_running":{}}}"#,
@@ -1597,6 +1690,59 @@ mod tests {
         let (address, _) = viewer("points", (201, 437), (402, 874));
         let old = Screen::new(&address).logs().err().unwrap().to_string();
         assert_eq!(old, "This session cannot say what the app printed.");
+    }
+
+    #[test]
+    fn something_that_changes_nothing_is_asked_again_when_the_mac_drops_out() {
+        let (address, asked) = viewer("flaky", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        let seen = screen.elements().unwrap();
+        assert_eq!(seen.elements.len(), 1);
+        let times = asked.lock().unwrap().iter().filter(|line| line.as_str() == "GET elements").count();
+        assert_eq!(times, 3);
+    }
+
+    #[test]
+    fn a_tap_is_sent_once_and_says_whether_it_can_have_happened() {
+        // The Mac did not answer: the tap may have arrived.
+        let (address, asked) = viewer("lost", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        let unsure = screen.tap(100.0, 600.0).unwrap_err().to_string();
+        assert!(unsure.contains("after the tap was sent, so it may or may not have happened"), "{unsure}");
+        assert!(unsure.contains("Look with sim_screenshot or sim_elements before sending it again"), "{unsure}");
+        // It was sent once, and not again.
+        let taps = asked.lock().unwrap().iter().filter(|line| line.starts_with("POST tap")).count();
+        assert_eq!(taps, 1);
+        let unsure = screen.clear().unwrap_err().to_string();
+        assert!(unsure.contains("after the emptying of the field was sent"), "{unsure}");
+
+        // The Mac was never reached: nothing happened, and that is said.
+        let (address, asked) = viewer("unreached", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        let unsent = screen.swipe((200.0, 700.0), (200.0, 100.0), 0.3).unwrap_err().to_string();
+        assert!(unsent.contains("so the swipe was not sent and nothing has changed"), "{unsent}");
+        let unsent = screen.home().unwrap_err().to_string();
+        assert!(unsent.contains("the press of home was not sent"), "{unsent}");
+        let posts = asked.lock().unwrap().iter().filter(|line| line.starts_with("POST")).count();
+        assert_eq!(posts, 2);
+    }
+
+    #[test]
+    fn text_that_stops_halfway_says_how_much_was_typed() {
+        // The first part arrives, the second one finds the Mac gone.
+        let (address, asked) = viewer("halfway", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        let stopped = screen.type_text(&"a".repeat(TEXT_AT_ONCE + 5)).unwrap_err().to_string();
+        assert!(
+            stopped.starts_with(&format!(
+                "The first {TEXT_AT_ONCE} characters were typed. Then: The Mac did not answer after the text was sent"
+            )),
+            "{stopped}"
+        );
+        assert_eq!(asked.lock().unwrap().iter().filter(|line| line.starts_with("POST type")).count(), 2);
     }
 
     #[test]

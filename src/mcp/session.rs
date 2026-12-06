@@ -765,6 +765,9 @@ fn message(line: &str) -> String {
     plain
 }
 
+/// What is kept free at the end of a line for how often it was written.
+const COUNT_ROOM: usize = 40;
+
 /// The lines of a text with each message in it once, where it was written
 /// last, and how often it was written when that is more than once. The
 /// system writes the same two lines among an app's errors at every key that
@@ -780,7 +783,15 @@ fn once(text: &str) -> String {
     for (at, line) in lines.iter().enumerate() {
         match written[&message(line)] {
             (1, _) => kept.push_str(line),
-            (times, last) if last == at => kept.push_str(&format!("{line}  ({times} times, this the last)")),
+            (times, last) if last == at => {
+                // The count is the point of the line, so a long one is cut
+                // here, before the count, and not after it with the rest.
+                let shown = match line.char_indices().nth(LONGEST_LINE - COUNT_ROOM) {
+                    Some((end, _)) => format!("{}…", &line[..end]),
+                    None => line.to_string(),
+                };
+                kept.push_str(&format!("{shown}  ({times} times, this the last)"));
+            }
             _ => continue,
         }
         kept.push('\n');
@@ -1941,6 +1952,14 @@ mod tests {
         assert!(lines[1].contains("CHHapticPattern.mm:487") && lines[1].ends_with("(16 times, this the last)"));
         assert!(lines[2].ends_with("[notes] there were 0 notes before this one"));
         assert!(lines[3].starts_with("2026-12-06 14:55:15.000001") && lines[3].ends_with("(2 times, this the last)"));
+
+        // A long line keeps its count: seen in session #50, where the
+        // keyboard's lines, 411 characters each, had theirs cut off.
+        let long = format!("[k] {}\n", "y".repeat(500));
+        let (lines, _) = last_lines(&once(&long.repeat(3)), 5, None);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with("…  (3 times, this the last)"), "{}", lines[0]);
+        assert!(lines[0].chars().count() <= LONGEST_LINE);
 
         // Two messages that differ in what they say stay two, and so does
         // an address that is part of another word.

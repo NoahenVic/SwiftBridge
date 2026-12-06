@@ -73,6 +73,113 @@ assert kinds == [
     ("button", "Sign in", "", True),
 ], kinds
 
+
+def node(kind, label, box, children=(), **more):
+    return dict({"type": kind, "label": label, "isVisible": "1", "isEnabled": "1",
+                 "rect": dict(zip(("x", "y", "width", "height"), box)),
+                 "children": list(children)}, **more)
+
+
+# The same route, with a screen as WebDriverAgent described it in a real
+# session (#46): a button is drawn with a picture and words of its own, a
+# switch is a row with the switch itself inside it, something the app
+# describes holds one thing of the same name, and the tabs are buttons in a
+# tab bar, of which the open one has the value "1".
+tree = {"value": node("Application", "Skyline", (0, 0, 402, 874), [
+    node("Other", "Notifications", (173, 33, 18, 18), [
+        node("Button", "Notifications", (174.5, 33, 15, 18))]),
+    node("Other", "Vertical scroll bar, 2 pages", (369, 116, 30, 675), [
+        node("Other", "Vertical scroll bar, 2 pages", (369, 116, 30, 675), value="0%")], value="0%"),
+    node("Other", "Vertical scroll bar, 2 pages", (369, 116, 30, 675), value="0%"),
+    node("Button", "Run a build", (10, 245, 120, 25), [
+        node("Image", "Build", (40, 252, 11, 11)),
+        node("StaticText", "Run a build", (10, 245, 120, 25))]),
+    node("Switch", "Sounds", (37.5, 493, 329, 29), [
+        node("Image", "Volume High", (38, 500, 20, 16)),
+        node("StaticText", "Sounds", (38, 497, 88, 21)),
+        node("Switch", None, (305, 493, 63, 29), value="0")], value="0"),
+    node("Switch", "Alone", (305, 560, 63, 29), value="1"),
+    node("Other", "A card", (20, 600, 300, 60), [
+        node("StaticText", "Inside the card", (30, 610, 200, 20))]),
+    node("TabBar", "Tab Bar", (0, 791, 402, 83), [
+        node("Image", "AdditionalDimmingOverlay", (0, 767, 402, 72)),
+        node("Button", "Today", (25, 795, 74, 54), [node("Image", "home", (45, 800, 34, 28))], value="1"),
+        node("Button", "Notes", (237, 795, 75, 54), [node("Image", "text.pad.header", (259, 800, 30, 26))]),
+    ]),
+])}
+found = device.elements()["elements"]
+short = [(e["kind"], e["label"], e["value"], e.get("selected", False)) for e in found]
+assert short == [
+    ("button", "Notifications", "", False),
+    ("element", "Vertical scroll bar, 2 pages", "0%", False),
+    ("button", "Run a build", "", False),
+    ("switch", "Sounds", "0", False),
+    ("switch", "Alone", "1", False),
+    ("element", "A card", "", False),
+    ("text", "Inside the card", "", False),
+    ("tab", "Today", "", True),
+    ("tab", "Notes", "", False),
+], short
+by_name = {e["label"]: e for e in found}
+# The row is touched where its switch is; a switch by itself in its middle.
+assert (by_name["Sounds"]["touch_x"], by_name["Sounds"]["touch_y"]) == (336.5, 507.5), by_name["Sounds"]
+assert "touch_x" not in by_name["Alone"], by_name["Alone"]
+
+# With the tabs known as tabs, what a tab bar covers is seen on this route
+# too: a button that reaches under the bar is touched above it, and one that
+# lies under it is marked.
+tree = {"value": node("Application", "Skyline", (0, 0, 402, 874), [
+    node("Button", "Half shown", (20, 760, 200, 60)),
+    node("Button", "Under the bar", (20, 800, 200, 40)),
+    node("TabBar", "Tab Bar", (0, 791, 402, 83), [
+        node("Button", "Today", (25, 795, 74, 54), value="1"),
+        node("Button", "Notes", (237, 795, 75, 54)),
+    ]),
+])}
+found = {e["label"]: e for e in device.elements()["elements"]}
+assert found["Half shown"]["touch_y"] < 787 and "covered" not in found["Half shown"], found["Half shown"]
+assert found["Under the bar"].get("covered") is True, found["Under the bar"]
+
+# What the testing framework writes among the app's errors on this route is
+# left out; what the app wrote stays, a line of its own in the middle of it
+# too.
+STAMP = "2026-12-06 14:39:32.993484+0000 Skyline[4748:20011] "
+errors = "".join(line + "\n" for line in [
+    'Width = 402;',
+    '};',
+    '"XC_kAXXCAttributeWindowDisplayId" = 0;',
+    '}',
+    STAMP + "[notes] there were 0 notes before this one",
+    STAMP + "[Default] Received attributes request for element: App element pid: 4748. Attributes: (",
+    '"XC_kAXXCAttributeElementType",',
+    '"XC_kAXXCAttributeTraits"',
+    ')',
+    STAMP + "[Default] XCTPerformOnMainRunLoop[not MT]: about to CFRunLoopPerform",
+    "written to the errors by the app itself",
+    STAMP + "[Default] Checking 'New note' for privileged AX value slot attributes",
+    STAMP + "[Default] Replying with attribute values: {",
+    '"XC_kAXXCAttributeElementBaseType" = UIApplication;',
+    '"XC_kAXXCAttributeFrame" = {',
+    'Height = 874;',
+    '};',
+    '}',
+    "Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash",
+])
+own = agent.App.own(errors, cut=True)
+assert own.splitlines() == [
+    STAMP + "[notes] there were 0 notes before this one",
+    "written to the errors by the app itself",
+    "Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash",
+], own
+# From the start of the file nothing is taken for the end of such a message.
+assert agent.App.own("} was printed\n" + STAMP + "[notes] hello\n").splitlines() == [
+    "} was printed", STAMP + "[notes] hello"]
+
+# A picture's size is read from the picture.
+png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big")
+assert agent.picture_size(png) == (1206, 2622)
+agent.wda = lambda method, path, body=None, timeout=20: tree
+
 # The Simulator's window as the helper described it in a real session: the
 # device's side buttons, the screen with what the app shows, the toolbar.
 def seen(depth, role, subrole, label, value, box, title="", **flags):

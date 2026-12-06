@@ -52,7 +52,7 @@ to arrive, `sim_wait` waits for an element by its label instead of guessing how 
 app misbehaves or is gone from the screen, `sim_logs` gives what it printed and, after a crash, why and \
 where it crashed. After \
 editing the app's source call `sim_reload`, which rebuilds the app inside the open session in a quarter of \
-a minute to two minutes, depending on the Mac and on how much changed. \
+a minute to three minutes, depending on the Mac and on how much changed. \
 A session takes 5 to 10 minutes to start, so do not open a new one for every change. \
 Positions are pixels in the newest screenshot, measured from its top-left corner; `sim_tap` also \
 takes the label of an element instead. A tool that has to \
@@ -309,7 +309,7 @@ pub fn list() -> Value {
         tool(
             "sim_reload",
             "Rebuild the app in the session",
-            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again. That takes from a quarter of a minute to two minutes, depending on the Mac and on how much changed, against the 5 to 10 minutes of a new session. Answers with the compiler's errors when the change does not build, and with a screenshot, taken once the new app shows its screen, when it does. The new app starts from its first screen, and what the old one held in memory is gone. A change that does not build stays committed and pushed; the app from before keeps running.",
+            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again. That takes from a quarter of a minute to three minutes, depending on the Mac and on how much changed, against the 5 to 10 minutes of a new session. Answers with the compiler's errors when the change does not build, and with a screenshot, taken once the new app shows its screen, when it does. The new app starts from its first screen, and what the old one held in memory is gone. A change that does not build stays committed and pushed; the app from before keeps running. When the Mac could not rebuild the app for a reason that is not in the code, the answer says so: call sim_reload again then, and leave the code as it is.",
             json!({ "wait_seconds": wait }),
             &[],
             false,

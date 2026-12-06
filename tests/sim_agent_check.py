@@ -517,4 +517,131 @@ try:
     raise SystemExit("expected an error")
 except RuntimeError as error:
     assert "no device" in str(error)
+
+# A rebuild whose build tool does not find the simulator. These are
+# xcodebuild's words (Xcode 26.6) on a runner where the simulator was booted
+# and its service was held still: after a minute of waiting it said that
+# there was no such device. Session #53 had the first of these lines.
+NO_DEVICE = (
+    "2026-12-06 20:13:46.559 xcodebuild[8721:30334] Writing error result bundle to /var/T/ResultBundle.xcresult\n"
+    "xcodebuild: error: Unable to find a device matching the provided destination specifier:\n"
+    "\t\t{ id:04487FFD-F77F-4376-ADA2-C8C444A909F0 }\n"
+    "\n"
+    "\tThe requested device could not be found because no available devices matched the request.\n"
+    "\n"
+    "\tAvailable destinations for the \"Skyline\" scheme:\n"
+    "\t\t{ platform:iOS Simulator, id:dvtdevice-DVTiOSDeviceSimulatorPlaceholder-iphonesimulator:placeholder,"
+    " name:Any iOS Simulator Device }\n"
+)
+NO_CODE = (
+    "/work/Sources/Skyline/NotesView.swift:41:9: error: cannot find 'x' in scope\n"
+    "** BUILD FAILED **\n"
+)
+assert agent.device_not_found(NO_DEVICE) == [
+    "xcodebuild: error: Unable to find a device matching the provided destination specifier",
+    "The requested device could not be found because no available devices matched the request.",
+]
+assert agent.device_not_found(
+    "xcodebuild: error: Unable to find a destination matching the provided destination specifier:\n"
+) == ["xcodebuild: error: Unable to find a destination matching the provided destination specifier"]
+assert agent.device_not_found(NO_CODE) == []
+# Another complaint of xcodebuild's own is the project's, not the Mac's.
+assert agent.device_not_found(
+    'xcodebuild: error: The project named "Skyline" does not contain a scheme named "Skylin".\n') == []
+
+
+class Ran:
+    """What a command came to."""
+
+    def __init__(self, code, out="", err=""):
+        self.returncode, self.stdout, self.stderr = code, out, err
+
+
+def compiling(*answers):
+    """Compiles with xcodebuild answering as `answers` say, one for each
+    time it is run. Gives the outcome (what was returned, or the failure),
+    the commands that were run, the stages they were run under, the pauses
+    that were made and what was written to the log."""
+    rebuild = agent.Rebuild()
+    left, ran, stages, pauses, logged = list(answers), [], [], [], []
+    real = agent.subprocess.run, agent.time.sleep, agent.log
+
+    def run(command, **how):
+        ran.append(command)
+        stages.append(rebuild.stage)
+        return left.pop(0)
+
+    agent.subprocess.run, agent.time.sleep, agent.log = run, pauses.append, logged.append
+    try:
+        outcome = rebuild.compile("Skyline.xcodeproj")
+    except agent.BuildFailed as failure:
+        outcome = failure
+    finally:
+        agent.subprocess.run, agent.time.sleep, agent.log = real
+    assert not left, left
+    return outcome, ran, stages, pauses, logged
+
+
+# A build that goes through is run once, and told to wait for the device
+# for longer than xcodebuild does by itself.
+outcome, ran, stages, pauses, logged = compiling(Ran(0, "done"))
+assert outcome == "done" and len(ran) == 1 and stages == ["Compiling"] and not pauses and not logged
+command = ran[0]
+assert command[:4] == ["nice", "-n", "15", "xcodebuild"], command
+assert command[command.index("-destination-timeout") + 1] == str(agent.DEVICE_WAIT) and agent.DEVICE_WAIT > 60
+assert command[command.index("-destination") + 1] == "id=" + agent.SIM_UDID and command[-1] == "build"
+
+# The device not found, and found at the second try: the rebuild goes on,
+# and the log has what xcodebuild wrote the first time.
+outcome, ran, stages, pauses, logged = compiling(Ran(70, "", NO_DEVICE), Ran(0, "done"))
+assert outcome == "done", outcome
+assert stages == ["Compiling", "Compiling, a second time"] and ran[0] == ran[1], stages
+assert pauses == [agent.DEVICE_PAUSE], pauses
+assert "did not find the simulator" in logged[0] and any("DVTiOSDeviceSimulatorPlaceholder" in line for line in logged)
+
+# Not found two times: a failure, and the Mac's.
+outcome, ran, stages, pauses, logged = compiling(Ran(70, "", NO_DEVICE), Ran(70, "", NO_DEVICE))
+assert isinstance(outcome, agent.BuildFailed) and outcome.mac is True and len(ran) == 2
+assert outcome.lines == [
+    "xcodebuild: error: Unable to find a device matching the provided destination specifier",
+    "The requested device could not be found because no available devices matched the request.",
+    "xcodebuild was run two times and did not find the simulator either time.",
+], outcome.lines
+
+# Code that does not compile is not tried again, and is the code's failure:
+# the first time, and also when the device was not found before it.
+outcome, ran, stages, pauses, logged = compiling(Ran(65, NO_CODE))
+assert isinstance(outcome, agent.BuildFailed) and outcome.mac is False and len(ran) == 1 and not pauses
+assert outcome.lines == ["/work/Sources/Skyline/NotesView.swift:41:9: error: cannot find 'x' in scope"], outcome.lines
+outcome, ran, stages, pauses, logged = compiling(Ran(70, "", NO_DEVICE), Ran(65, NO_CODE))
+assert isinstance(outcome, agent.BuildFailed) and outcome.mac is False and len(ran) == 2
+assert outcome.lines[0].endswith("cannot find 'x' in scope"), outcome.lines
+
+# What the session is told of a rebuild says whose failure it was, and no
+# longer says so once a later rebuild has gone through.
+rebuild = agent.Rebuild()
+real_log, agent.log = agent.log, lambda message: None
+assert rebuild.report()["mac"] is False
+
+
+def fails(why):
+    def build():
+        raise why
+    return build
+
+
+for build, state, mac in (
+    (fails(agent.BuildFailed(["no device"], NO_DEVICE, mac=True)), "failed", True),
+    (fails(agent.BuildFailed(["x not in scope"], NO_CODE)), "failed", False),
+    (fails(agent.BuildFailed(["no device"], NO_DEVICE, mac=True)), "failed", True),
+    (lambda: None, "ok", False),
+    (fails(OSError("no such tool")), "failed", False),
+):
+    rebuild.build = build
+    rebuild.asked += 1
+    rebuild.work()
+    told = rebuild.report()
+    assert (told["state"], told["mac"], told["finished"]) == (state, mac, rebuild.asked), told
+    assert bool(told["errors"]) == (state == "failed"), told
+agent.log = real_log
 print("ok")

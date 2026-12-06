@@ -351,7 +351,8 @@
     if (build.state === "building") {
       label("build", "rebuilding · " + (build.stage || "starting").toLowerCase(), "warn");
     } else if (build.state === "failed") {
-      label("build", "did not build", "bad");
+      // The Mac says when a failure was its own doing and not the code's.
+      label("build", build.mac ? "not rebuilt" : "did not build", "bad");
     } else {
       label("build", "updated in " + Math.round(build.seconds) + " s", "live");
     }

@@ -454,11 +454,15 @@ fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Upd
         let _ = tell.send(Update::Line(ui::ok_line(format!("{what}  {detail}"))));
         return Ok(true);
     }
-    let _ = tell.send(Update::Line(ui::fail_line(format!(
-        "Your change did not build  {detail}"
-    ))));
+    let _ = tell.send(Update::Line(ui::fail_line(format!("{}  {detail}", rebuilt.failure()))));
     for line in &rebuilt.errors {
         let _ = tell.send(Update::Line(format!("    {}", style(line).dim())));
+    }
+    if rebuilt.mac {
+        let _ = tell.send(Update::Line(format!(
+            "    {}",
+            style("That is not your change's doing. It is built with the next thing you save.").dim()
+        )));
     }
     Ok(false)
 }
@@ -471,6 +475,10 @@ pub(crate) struct Rebuilt {
     pub(crate) changed: usize,
     /// Why the new code did not build. Empty when it did.
     pub(crate) errors: Vec<String>,
+    /// Whether the reason lies with the Mac and not with the code: its
+    /// build tool did not find the simulator, say. The same code may build
+    /// when it is asked for again.
+    pub(crate) mac: bool,
     /// How long it took, from sending the changes to the app starting again.
     pub(crate) seconds: u64,
     /// How much of that went into committing the changes, pushing them and
@@ -493,6 +501,15 @@ impl Rebuilt {
             n => format!("{n} files changed"),
         };
         format!("{files} · {}@{}", self.branch, self.sha)
+    }
+
+    /// What to call a rebuild that did not put a new app on the simulator.
+    pub(crate) fn failure(&self) -> &'static str {
+        if self.mac {
+            "The Mac could not rebuild the app"
+        } else {
+            "Your change did not build"
+        }
     }
 }
 
@@ -564,10 +581,7 @@ pub(crate) fn send_changes(
         doing(&format!("Rebuilding  ·  {stage}"));
     };
 
-    let errors = report["errors"]
-        .as_array()
-        .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
+    let (errors, mac) = failure_in(&report);
     // A Mac that does not say what it did built whenever something changed.
     let did = report["did"].as_str();
     Ok(Some(Rebuilt {
@@ -575,11 +589,24 @@ pub(crate) fn send_changes(
         sha,
         changed,
         errors,
+        mac,
         seconds: began.elapsed().as_secs(),
         sending,
         built: did.map_or(changed > 0, |did| did == "built"),
         restarted: did == Some("started"),
     }))
+}
+
+/// Why a rebuild failed, from the Mac's report of it: the lines that say so,
+/// none when it did not fail, and whether the Mac holds itself and not the
+/// code to be the reason. A Mac from before it could tell never does.
+fn failure_in(report: &Value) -> (Vec<String>, bool) {
+    let errors: Vec<String> = report["errors"]
+        .as_array()
+        .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let mac = !errors.is_empty() && report["mac"].as_bool().unwrap_or(false);
+    (errors, mac)
 }
 
 /// Releases the runner and removes the session's secret. Errors are ignored:
@@ -1249,6 +1276,7 @@ mod tests {
             sha: "1a2b3c4".to_string(),
             changed: 1,
             errors: Vec::new(),
+            mac: false,
             seconds: 12,
             sending: 3,
             built: true,
@@ -1259,6 +1287,28 @@ mod tests {
         assert_eq!(rebuilt.what(), "nothing new to commit \u{b7} main@1a2b3c4");
         rebuilt.changed = 3;
         assert_eq!(rebuilt.what(), "3 files changed \u{b7} main@1a2b3c4");
+
+        // Whose doing a failure was.
+        assert_eq!(rebuilt.failure(), "Your change did not build");
+        rebuilt.mac = true;
+        assert_eq!(rebuilt.failure(), "The Mac could not rebuild the app");
+    }
+
+    #[test]
+    fn a_failed_rebuild_says_whose_doing_it_was() {
+        let report = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        // The compiler's complaint about the code, from a Mac that says
+        // whose doing it was and from one that does not yet.
+        let code = r#"{"state":"failed","errors":["Sources/A.swift:3:5: error: cannot find 'x' in scope"],"mac":false}"#;
+        assert_eq!(failure_in(&report(code)), (vec!["Sources/A.swift:3:5: error: cannot find 'x' in scope".to_string()], false));
+        let older = r#"{"state":"failed","errors":["Sources/A.swift:3:5: error: cannot find 'x' in scope"]}"#;
+        assert!(!failure_in(&report(older)).1);
+        // The Mac's build tool did not find the simulator.
+        let device = r#"{"state":"failed","errors":["xcodebuild: error: Unable to find a device matching the provided destination specifier:"],"mac":true}"#;
+        let (errors, mac) = failure_in(&report(device));
+        assert!(mac && errors.len() == 1);
+        // A rebuild that went well has nothing to hold anyone to.
+        assert_eq!(failure_in(&report(r#"{"state":"ok","errors":[],"mac":true}"#)), (Vec::new(), false));
     }
 
     #[test]

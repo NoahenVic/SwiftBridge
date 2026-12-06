@@ -96,6 +96,81 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+impl Rebuild {
+    /// How the rebuild went or is going, in words. Nothing when there has
+    /// not been one.
+    fn report(&self) -> Option<Report> {
+        let (text, failed) = match self {
+            Rebuild::Never => return None,
+            Rebuild::Running { since, doing } => (
+                format!(
+                    "The app is being rebuilt ({}, {} so far).",
+                    doing.replace("  ·  ", ": "),
+                    ui::duration(since.elapsed().as_secs())
+                ),
+                false,
+            ),
+            Rebuild::Done(rebuilt, Some(left)) if rebuilt.errors.is_empty() => (
+                format!(
+                    "{}, but the app stopped right after it was started ({}).\n{}",
+                    if rebuilt.built { "The change built" } else { "The app was started again" },
+                    rebuilt.what(),
+                    left.describe(STOPPED_LINES, None)
+                ),
+                true,
+            ),
+            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() && rebuilt.restarted => (
+                format!(
+                    "No files had changed. The app had stopped, and was started again ({}@{}).",
+                    rebuilt.branch, rebuilt.sha
+                ),
+                false,
+            ),
+            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() && !rebuilt.built => (
+                format!(
+                    "No files had changed. The simulator runs {}@{}.",
+                    rebuilt.branch, rebuilt.sha
+                ),
+                false,
+            ),
+            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() => (
+                format!(
+                    "The app was rebuilt and started again in {}: {} to send the change, {} for the Mac \
+                     to build and start it ({}).",
+                    ui::duration(rebuilt.seconds),
+                    ui::duration(rebuilt.sending),
+                    ui::duration(rebuilt.seconds.saturating_sub(rebuilt.sending)),
+                    rebuilt.what()
+                ),
+                false,
+            ),
+            // Not the code's doing, so not called a change that did not
+            // build: an agent that reads that goes looking for a mistake
+            // in what it wrote, and there is none to find.
+            Rebuild::Done(rebuilt, _) if rebuilt.mac => (
+                format!(
+                    "The Mac could not rebuild the app, and that is not the change's doing ({}). The change \
+                     is pushed, and the app from before is still running. Call sim_reload again to have it \
+                     built.\n{}",
+                    rebuilt.what(),
+                    indented(&rebuilt.errors)
+                ),
+                true,
+            ),
+            Rebuild::Done(rebuilt, _) => (
+                format!(
+                    "The change did not build ({}). The app from before is still running.\n{}",
+                    rebuilt.what(),
+                    indented(&rebuilt.errors)
+                ),
+                true,
+            ),
+            Rebuild::Failed(why) => (format!("The simulator could not be updated: {why}"), true),
+        };
+        Some(Report { text, failed })
+    }
+}
+
 impl Session {
     /// Starts `swiftbridge sim` with `args` for the project in `dir`.
     pub fn start(program: &Path, dir: &Path, args: &[String]) -> Result<Arc<Session>> {
@@ -293,61 +368,7 @@ impl Session {
 
     /// How the newest rebuild went or is going, when there has been one.
     pub fn rebuild_report(&self) -> Option<Report> {
-        let (text, failed) = match &*lock(&self.rebuild) {
-            Rebuild::Never => return None,
-            Rebuild::Running { since, doing } => (
-                format!(
-                    "The app is being rebuilt ({}, {} so far).",
-                    doing.replace("  ·  ", ": "),
-                    ui::duration(since.elapsed().as_secs())
-                ),
-                false,
-            ),
-            Rebuild::Done(rebuilt, Some(left)) if rebuilt.errors.is_empty() => (
-                format!(
-                    "{}, but the app stopped right after it was started ({}).\n{}",
-                    if rebuilt.built { "The change built" } else { "The app was started again" },
-                    rebuilt.what(),
-                    left.describe(STOPPED_LINES, None)
-                ),
-                true,
-            ),
-            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() && rebuilt.restarted => (
-                format!(
-                    "No files had changed. The app had stopped, and was started again ({}@{}).",
-                    rebuilt.branch, rebuilt.sha
-                ),
-                false,
-            ),
-            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() && !rebuilt.built => (
-                format!(
-                    "No files had changed. The simulator runs {}@{}.",
-                    rebuilt.branch, rebuilt.sha
-                ),
-                false,
-            ),
-            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() => (
-                format!(
-                    "The app was rebuilt and started again in {}: {} to send the change, {} for the Mac \
-                     to build and start it ({}).",
-                    ui::duration(rebuilt.seconds),
-                    ui::duration(rebuilt.sending),
-                    ui::duration(rebuilt.seconds.saturating_sub(rebuilt.sending)),
-                    rebuilt.what()
-                ),
-                false,
-            ),
-            Rebuild::Done(rebuilt, _) => (
-                format!(
-                    "The change did not build ({}). The app from before is still running.\n{}",
-                    rebuilt.what(),
-                    indented(&rebuilt.errors)
-                ),
-                true,
-            ),
-            Rebuild::Failed(why) => (format!("The simulator could not be updated: {why}"), true),
-        };
-        Some(Report { text, failed })
+        lock(&self.rebuild).report()
     }
 
     /// Opens the viewer in the user's browser.
@@ -1926,6 +1947,44 @@ mod tests {
         assert!(lines[0].ends_with('…'));
         assert_eq!(counted(1, false), "1 line");
         assert_eq!(counted(3, true), "the last 3 lines");
+    }
+
+    #[test]
+    fn a_rebuild_that_the_mac_failed_is_not_called_a_change_that_did_not_build() {
+        let rebuilt = |errors: &[&str], mac: bool| Rebuilt {
+            branch: "agent-trial".to_string(),
+            sha: "73dc4c1".to_string(),
+            changed: 1,
+            errors: errors.iter().map(|line| line.to_string()).collect(),
+            mac,
+            seconds: 80,
+            sending: 6,
+            built: false,
+            restarted: false,
+        };
+        // Session #53: the build tool did not find the simulator the app
+        // was running on, and the answer sent the agent to look at its code.
+        let device = "xcodebuild: error: Unable to find a device matching the provided destination specifier:";
+        let report = Rebuild::Done(rebuilt(&[device], true), None).report().unwrap();
+        assert!(report.failed);
+        assert!(
+            report.text.starts_with(
+                "The Mac could not rebuild the app, and that is not the change's doing \
+                 (1 file changed \u{b7} agent-trial@73dc4c1)."
+            ),
+            "{}",
+            report.text
+        );
+        assert!(report.text.contains("Call sim_reload again"), "{}", report.text);
+        assert!(report.text.ends_with(&format!("\n  {device}")), "{}", report.text);
+        assert!(!report.text.contains("did not build"), "{}", report.text);
+
+        // The compiler's complaint is still the change's.
+        let code = "Sources/Skyline/NotesView.swift:41:9: error: cannot find 'x' in scope";
+        let report = Rebuild::Done(rebuilt(&[code], false), None).report().unwrap();
+        assert!(report.failed && report.text.starts_with("The change did not build (1 file changed"), "{}", report.text);
+        assert!(!report.text.contains("sim_reload again"));
+        assert!(Rebuild::Never.report().is_none());
     }
 
     #[test]

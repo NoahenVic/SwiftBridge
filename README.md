@@ -239,6 +239,14 @@ A session is built to hold up on the smaller Mac. It opens only once the video
 can start, so the first thing you see moves. A rebuild runs at low priority,
 taking what drawing and recording the screen leave over.
 
+On a Mac that busy, the build tool does not always find the simulator it is to
+build for, though your app is running on it: the simulator's service was slow
+to answer, and xcodebuild then says that there is no such device. It is given
+two minutes to find it instead of the one it takes by itself, and the build is
+tried a second time. If that fails the same way, the CLI and the viewer say
+that the Mac could not rebuild the app, not that your change did not build,
+and the change is built with the next thing you save.
+
 A Mac that busy sometimes loses its connection for a moment, and is out of
 reach for a minute or two. The session is still there, so nothing gives up on
 it: the viewer shows "waiting for the Mac" and picks the video up again, a
@@ -367,8 +375,16 @@ How it behaves:
   In a session on a 5-core Mac, a change that did not compile came back with
   its errors after 14 seconds, and the corrected one was running after 14
   seconds too. On 3-core Macs a rebuild took from 18 seconds to just under
-  two minutes. The picture that comes with it is taken once the new app
-  shows its screen.
+  three minutes, the longest ones in the first minutes of a session. The
+  picture that comes with it is taken once the new app shows its screen.
+- A rebuild can fail for a reason that is not in the code: once, on a busy
+  3-core Mac, the build tool did not find the simulator the app was running
+  on. That is now tried a second time, and when it fails again the answer
+  says that the Mac could not rebuild the app and that the change is not the
+  reason, so the agent does not go looking for a mistake in what it wrote.
+  Calling `sim_reload` again builds the change. In a session where that
+  failure was forced, the two tries took 4½ minutes and the rebuild after
+  them one minute.
 - The agent works from pictures, from names, or from both. `sim_elements`
   lists what the app tells iOS accessibility: each button, field, tab and
   piece of text, with its label, what it holds and where it is, in the pixels

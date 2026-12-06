@@ -295,9 +295,14 @@ func axText(_ value: AnyObject?) -> String {
     return String(text.prefix(400))
 }
 
+/// A yes or no. The Mac's own elements give a truth value, the device's
+/// give the number 1 or 0, and both are taken.
 func axFlag(_ value: AnyObject?) -> Bool? {
-    guard let value = value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
-    return (value as? NSNumber)?.boolValue
+    guard let value = value else { return nil }
+    if CFGetTypeID(value) == CFBooleanGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID() {
+        return (value as? NSNumber)?.boolValue
+    }
+    return nil
 }
 
 func axPoint(_ value: AnyObject?) -> CGPoint? {
@@ -352,7 +357,7 @@ func screenElements() -> [String: Any]? {
     let names = [
         "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
         "AXHelp", "AXIdentifier", "AXPosition", "AXSize", "AXEnabled", "AXFocused",
-        "AXSelected", "AXChildren", "AXActivationPoint",
+        "AXSelected", "AXChildren", "AXActivationPoint", "AXPlaceholderValue",
     ]
     // A screen has a few dozen elements. The limits are for one that never
     // ends, such as a list that makes its rows as they are asked for.
@@ -473,6 +478,10 @@ func screenElements() -> [String: Any]? {
             entry["width"] = Double(frame.width)
             entry["height"] = Double(frame.height)
         }
+        // What an empty field shows in place of text. The device gives it
+        // as the field's value too, so it is told apart here.
+        let placeholder = axText(values[15])
+        if !placeholder.isEmpty { entry["placeholder"] = placeholder }
         if let enabled = axFlag(values[10]) { entry["enabled"] = enabled }
         if let focused = axFlag(values[11]) { entry["focused"] = focused }
         if let selected = axFlag(values[12]) { entry["selected"] = selected }

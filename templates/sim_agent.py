@@ -703,8 +703,17 @@ class Window:
             if kind == "tab":
                 # A tab says whether it is the open one as a 1 or a 0.
                 value, selected = "", selected or value == "1"
+            name = element["label"] or element["title"]
+            placeholder = element.get("placeholder") or ""
+            if placeholder:
+                # An empty field gives what it asks for as what it holds.
+                # It holds nothing then, and a field without a name of its
+                # own goes by what it asks for, filled or not.
+                if value == placeholder:
+                    value = ""
+                name = name or placeholder
             entry = listing(
-                kind, element["label"] or element["title"], value,
+                kind, name, value,
                 placed(element), (left, top, left + width, top + height),
                 touch=touched(element),
                 disabled=element.get("enabled") is False,
@@ -937,9 +946,16 @@ class WebDriver:
             box = node.get("rect") or {}
             if flagged(node.get("isVisible", True)) and all(
                     isinstance(box.get(side), (int, float)) for side in ("x", "y", "width", "height")):
+                name, value = node.get("label") or node.get("name"), node.get("value")
+                # An empty field: as on the other route.
+                placeholder = node.get("placeholderValue") or ""
+                if placeholder:
+                    if value == placeholder:
+                        value = ""
+                    name = name or placeholder
                 entry = listing(
                     kind_of(str(node.get("type") or "")),
-                    node.get("label") or node.get("name"), node.get("value"),
+                    name, value,
                     (box["x"], box["y"], box["width"], box["height"]),
                     (0, 0, self.width, self.height),
                     disabled=not flagged(node.get("isEnabled", True)),

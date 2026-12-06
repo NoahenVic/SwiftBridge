@@ -237,7 +237,7 @@ pub fn list() -> Value {
             json!({
                 "x": x("Where to tap"),
                 "y": y("Where to tap"),
-                "label": { "type": "string", "description": "The label of the element to tap, as sim_elements lists it, for example \"Sign in\". Capitals do not matter, and a field without a label goes by what it holds. Used instead of x and y." },
+                "label": { "type": "string", "description": "The label of the element to tap, as sim_elements lists it, for example \"Sign in\". Capitals do not matter, and a field without a label goes by its placeholder. Used instead of x and y." },
                 "screenshot": look,
             }),
             &[],

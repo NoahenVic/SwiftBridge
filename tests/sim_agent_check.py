@@ -1,0 +1,647 @@
+"""Checks the parts of templates/sim_agent.py that need no Mac: what is
+listed of a screen and how, and how long a device that has not started
+describing its screen is waited for.
+
+    SESSION_TOKEN=x python tests/sim_agent_check.py templates/sim_agent.py
+
+Prints "ok" when everything holds. `cargo test` runs it (tests/agent.rs).
+"""
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+
+# The agent is loaded from the templates folder, which is to stay as it is.
+sys.dont_write_bytecode = True
+
+spec = importlib.util.spec_from_file_location("sim_agent", sys.argv[1])
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+
+assert agent.kind_of("AXStaticText") == "text"
+assert agent.kind_of("XCUIElementTypeStaticText") == "text"
+assert agent.kind_of("AXSecureTextField") == "secure text field"
+assert agent.kind_of("Button") == "button"
+assert agent.kind_of("AXButton") == "button"
+assert agent.kind_of("XCUIElementTypeOther") == "element"
+assert agent.kind_of("AXGenericElement") == "element"
+
+screen = (0, 0, 1.0, 1.0)
+# A group is never listed, a button always, a nameless image never.
+assert agent.listing("group", "Tab Bar", "", (0, 0.9, 1, 0.1), screen) is None
+assert agent.listing("image", "", "", (0, 0, 0.5, 0.5), screen) is None
+button = agent.listing("button", " Sign\n in ", "", (0.25, 0.5, 0.5, 0.1), screen, disabled=True)
+assert button == {"kind": "button", "label": "Sign in", "value": "", "x": 0.25, "y": 0.5,
+                  "width": 0.5, "height": 0.1, "disabled": True}, button
+# A text's words are its name, wherever they came from.
+text = agent.listing("text", "", "Hello", (0, 0, 0.5, 0.1), screen)
+assert text["label"] == "Hello" and text["value"] == "", text
+# Off the screen, or cut down to a sliver by its edge.
+assert agent.listing("button", "Next", "", (1.2, 0.5, 0.2, 0.1), screen) is None
+assert agent.listing("button", "Next", "", (0.999, 0.5, 0.2, 0.1), screen) is None
+half = agent.listing("button", "Next", "", (-0.1, 0.5, 0.3, 0.1), screen)
+assert half["x"] == 0 and abs(half["width"] - 0.2) < 1e-9, half
+
+# WebDriverAgent's description of a screen.
+tree = {"value": {
+    "type": "Application", "label": "Skyline", "rect": {"x": 0, "y": 0, "width": 402, "height": 874},
+    "isVisible": "1", "isEnabled": "1",
+    "children": [
+        {"type": "Other", "rect": {"x": 0, "y": 0, "width": 402, "height": 874}, "isVisible": "1",
+         "children": [
+             {"type": "StaticText", "label": "Welcome", "value": None, "name": "Welcome",
+              "rect": {"x": 20, "y": 100, "width": 200, "height": 30}, "isVisible": "1", "isEnabled": "1"},
+             {"type": "TextField", "label": "", "value": "Robin", "name": None,
+              "rect": {"x": 20, "y": 200, "width": 362, "height": 44}, "isVisible": "1", "isEnabled": "1"},
+             {"type": "Button", "label": "Sign in", "rect": {"x": 20, "y": 300, "width": 362, "height": 50},
+              "isVisible": "1", "isEnabled": "0"},
+             {"type": "Button", "label": "Hidden", "rect": {"x": 20, "y": 400, "width": 362, "height": 50},
+              "isVisible": "0", "isEnabled": "1"},
+         ]},
+    ],
+}}
+agent.wda = lambda method, path, body=None, timeout=20: tree
+device = agent.WebDriver()
+device.session, device.width, device.height = "abc", 402, 874
+found = device.elements()
+assert found["more"] is False
+kinds = [(e["kind"], e["label"], e["value"], e.get("disabled", False)) for e in found["elements"]]
+assert kinds == [
+    ("text", "Welcome", "", False),
+    ("text field", "", "Robin", False),
+    ("button", "Sign in", "", True),
+], kinds
+
+
+def node(kind, label, box, children=(), **more):
+    return dict({"type": kind, "label": label, "isVisible": "1", "isEnabled": "1",
+                 "rect": dict(zip(("x", "y", "width", "height"), box)),
+                 "children": list(children)}, **more)
+
+
+# The same route, with a screen as WebDriverAgent described it in a real
+# session (#46): a button is drawn with a picture and words of its own, a
+# switch is a row with the switch itself inside it, something the app
+# describes holds one thing of the same name, and the tabs are buttons in a
+# tab bar, of which the open one has the value "1".
+tree = {"value": node("Application", "Skyline", (0, 0, 402, 874), [
+    node("Other", "Notifications", (173, 33, 18, 18), [
+        node("Button", "Notifications", (174.5, 33, 15, 18))]),
+    node("Other", "Vertical scroll bar, 2 pages", (369, 116, 30, 675), [
+        node("Other", "Vertical scroll bar, 2 pages", (369, 116, 30, 675), value="0%")], value="0%"),
+    node("Other", "Vertical scroll bar, 2 pages", (369, 116, 30, 675), value="0%"),
+    node("Button", "Run a build", (10, 245, 120, 25), [
+        node("Image", "Build", (40, 252, 11, 11)),
+        node("StaticText", "Run a build", (10, 245, 120, 25))]),
+    node("Switch", "Sounds", (37.5, 493, 329, 29), [
+        node("Image", "Volume High", (38, 500, 20, 16)),
+        node("StaticText", "Sounds", (38, 497, 88, 21)),
+        node("Switch", None, (305, 493, 63, 29), value="0")], value="0"),
+    node("Switch", "Alone", (305, 560, 63, 29), value="1"),
+    node("Other", "A card", (20, 600, 300, 60), [
+        node("StaticText", "Inside the card", (30, 610, 200, 20))]),
+    node("TabBar", "Tab Bar", (0, 791, 402, 83), [
+        node("Image", "AdditionalDimmingOverlay", (0, 767, 402, 72)),
+        node("Button", "Today", (25, 795, 74, 54), [node("Image", "home", (45, 800, 34, 28))], value="1"),
+        node("Button", "Notes", (237, 795, 75, 54), [node("Image", "text.pad.header", (259, 800, 30, 26))]),
+    ]),
+])}
+found = device.elements()["elements"]
+short = [(e["kind"], e["label"], e["value"], e.get("selected", False)) for e in found]
+assert short == [
+    ("button", "Notifications", "", False),
+    ("element", "Vertical scroll bar, 2 pages", "0%", False),
+    ("button", "Run a build", "", False),
+    ("switch", "Sounds", "0", False),
+    ("switch", "Alone", "1", False),
+    ("element", "A card", "", False),
+    ("text", "Inside the card", "", False),
+    ("tab", "Today", "", True),
+    ("tab", "Notes", "", False),
+], short
+by_name = {e["label"]: e for e in found}
+# The row is touched where its switch is; a switch by itself in its middle.
+assert (by_name["Sounds"]["touch_x"], by_name["Sounds"]["touch_y"]) == (336.5, 507.5), by_name["Sounds"]
+assert "touch_x" not in by_name["Alone"], by_name["Alone"]
+
+# With the tabs known as tabs, what a tab bar covers is seen on this route
+# too: a button that reaches under the bar is touched above it, and one that
+# lies under it is marked.
+tree = {"value": node("Application", "Skyline", (0, 0, 402, 874), [
+    node("Button", "Half shown", (20, 760, 200, 60)),
+    node("Button", "Under the bar", (20, 800, 200, 40)),
+    node("TabBar", "Tab Bar", (0, 791, 402, 83), [
+        node("Button", "Today", (25, 795, 74, 54), value="1"),
+        node("Button", "Notes", (237, 795, 75, 54)),
+    ]),
+])}
+found = {e["label"]: e for e in device.elements()["elements"]}
+assert found["Half shown"]["touch_y"] < 787 and "covered" not in found["Half shown"], found["Half shown"]
+assert found["Under the bar"].get("covered") is True, found["Under the bar"]
+
+# What the testing framework writes among the app's errors on this route is
+# left out; what the app wrote stays, a line of its own in the middle of it
+# too.
+STAMP = "2026-12-06 14:39:32.993484+0000 Skyline[4748:20011] "
+errors = "".join(line + "\n" for line in [
+    'Width = 402;',
+    '};',
+    '"XC_kAXXCAttributeWindowDisplayId" = 0;',
+    '}',
+    STAMP + "[notes] there were 0 notes before this one",
+    STAMP + "[Default] Received attributes request for element: App element pid: 4748. Attributes: (",
+    '"XC_kAXXCAttributeElementType",',
+    '"XC_kAXXCAttributeTraits"',
+    ')',
+    STAMP + "[Default] XCTPerformOnMainRunLoop[not MT]: about to CFRunLoopPerform",
+    "written to the errors by the app itself",
+    STAMP + "[Default] Checking 'New note' for privileged AX value slot attributes",
+    STAMP + "[Default] Replying with attribute values: {",
+    '"XC_kAXXCAttributeElementBaseType" = UIApplication;',
+    '"XC_kAXXCAttributeFrame" = {',
+    'Height = 874;',
+    '};',
+    '}',
+    "Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash",
+])
+own = agent.App.own(errors, cut=True)
+assert own.splitlines() == [
+    STAMP + "[notes] there were 0 notes before this one",
+    "written to the errors by the app itself",
+    "Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash",
+], own
+# From the start of the file nothing is taken for the end of such a message.
+assert agent.App.own("} was printed\n" + STAMP + "[notes] hello\n").splitlines() == [
+    "} was printed", STAMP + "[notes] hello"]
+
+# A picture's size is read from the picture.
+png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big")
+assert agent.picture_size(png) == (1206, 2622)
+agent.wda = lambda method, path, body=None, timeout=20: tree
+
+# The Simulator's window as the helper described it in a real session: the
+# device's side buttons, the screen with what the app shows, the toolbar.
+def seen(depth, role, subrole, label, value, box, title="", **flags):
+    entry = {"depth": depth, "role": role, "subrole": subrole, "kind": "", "title": title,
+             "label": label, "value": value, "help": "", "id": ""}
+    if box:
+        entry.update(zip(("x", "y", "width", "height"), box))
+    entry.update(flags)
+    return entry
+
+chrome = [
+    seen(0, "AXWindow", "AXStandardWindow", "", "", (572, 81, 456, 972), title="iPhone 17 Pro"),
+    seen(1, "AXButton", "", "", "", (572, 302, 18, 36), title="Action", enabled=True),
+    seen(1, "AXGroup", "iOSContentGroup", "", "", (599, 161, 402, 874), enabled=True),
+]
+app = [
+    seen(2, "AXStaticText", "", "swiftbridge", "", (759.17, 255, 81.67, 14.33)),
+    seen(2, "AXGenericElement", "", "The SwiftBridge mascot, calm", "", (637, 281.33, 326, 181)),
+    seen(2, "AXTextField", "", "", "Email", (687, 651, 260, 22)),
+    seen(2, "AXTextField", "AXSecureTextField", "", "Password", (687, 711, 260, 21)),
+    seen(2, "AXButton", "", "Sign in", "", (639, 761, 322, 50.33)),
+    seen(2, "AXGroup", "", "", "", (599, 900, 402, 100)),
+    seen(3, "AXButton", "", "Below the screen", "", (639, 1040, 322, 50), selected=True),
+    seen(3, "AXButton", "", "Half below", "", (639, 1015, 322, 50), selected=True),
+]
+after = [
+    seen(1, "AXToolbar", "", "", "", (572, 81, 456, 52)),
+    seen(2, "AXButton", "", "Home", "", (895, 81, 45, 52), enabled=True),
+]
+
+window = agent.Window()
+window.left, window.top, window.width, window.height = 572, 81, 456, 972
+# A clock that only moves when the agent waits.
+clock = [1000.0]
+agent.time.time = lambda: clock[0]
+agent.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+empty = {"elements": chrome + after, "cut": False}
+count = [0]
+
+def reading(answers):
+    """A window that gives these answers in turn, and the last one for ever."""
+    def read():
+        count[0] += 1
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+    return read
+
+# A device that has not described its screen yet is given time to start.
+window.read_window = reading([empty] * 7 + [{"elements": chrome + app + after, "cut": False}])
+assert not window.described
+found = window.elements()
+assert count[0] == 8 and window.described, count
+names = [(e["kind"], e["label"], e["value"]) for e in found["elements"]]
+assert names == [
+    ("text", "swiftbridge", ""),
+    ("element", "The SwiftBridge mascot, calm", ""),
+    ("text field", "", "Email"),
+    ("secure text field", "", "Password"),
+    ("button", "Sign in", ""),
+    ("button", "Half below", ""),
+], names
+button = found["elements"][4]
+# In the picture's pixels its middle is where the first session had it.
+middle = ((button["x"] + button["width"] / 2) * 456, (button["y"] + button["height"] / 2) * 972)
+assert abs(middle[0] - 229) < 1.5 and abs(middle[1] - 706) < 1.5, middle
+# What hangs over the screen's edge is listed for the part that is on it.
+half = found["elements"][5]
+assert half.get("selected") is True
+assert abs((half["y"] + half["height"]) * 971 - (161 + 874 - 81)) < 0.5, half
+
+# Once it has, an empty screen is only asked about for a few seconds more.
+count[0] = 0
+window.read_window = reading([empty])
+began = clock[0]
+assert window.elements() == {"elements": [], "more": False}
+assert count[0] == 5 and clock[0] - began == 6.0, (count, clock[0] - began)
+
+# One that has not started yet says so, within the time the CLI waits.
+fresh = agent.Window()
+fresh.left, fresh.top, fresh.width, fresh.height = 572, 81, 456, 972
+fresh.read_window = reading([empty])
+began = clock[0]
+try:
+    fresh.elements()
+    raise SystemExit("expected NotYet")
+except agent.NotYet:
+    pass
+assert clock[0] - began == 15.0 and not fresh.described, clock[0] - began
+# After a minute and a half of that an answer is given all the same. It says
+# for how long nothing was described, and not that the screen is empty.
+clock[0] += 80
+assert fresh.elements() == {"elements": [], "more": False, "silent": 110}, clock[0] - began
+assert fresh.silent and not fresh.described
+# From then on it is asked for a few seconds only, as a screen between two
+# others would be.
+began = clock[0]
+assert fresh.elements() == {"elements": [], "more": False, "silent": 116}
+assert clock[0] - began == 6.0, clock[0] - began
+# When it does start after all, the list is an ordinary one.
+fresh.read_window = reading([{"elements": chrome + app + after, "cut": False}])
+late = fresh.elements()
+assert fresh.described and "silent" not in late and len(late["elements"]) == 6, late
+# And an empty screen after that is an empty screen.
+fresh.read_window = reading([empty])
+assert fresh.elements() == {"elements": [], "more": False}
+
+# Asked right after a touch, it first gives the Simulator time to catch up.
+window.read_window = reading([{"elements": chrome + app + after, "cut": False}])
+window.touched_at = clock[0] - 0.5
+began = clock[0]
+window.elements()
+assert clock[0] - began == 1.5, clock[0] - began
+began = clock[0]
+window.elements()
+assert clock[0] == began
+
+# A switch names the place to touch it: the switch, not the row's middle.
+row = seen(2, "AXCheckBox", "AXSwitch", "Clouds", "1", (619, 900, 362, 28), touch_x=950.0, touch_y=914.0)
+far = seen(2, "AXButton", "", "Elsewhere", "", (619, 600, 100, 40), touch_x=0.0, touch_y=0.0)
+window.read_window = reading([{"elements": chrome + [row, far] + after, "cut": False}])
+found = window.elements()["elements"]
+assert found[0]["kind"] == "switch" and found[0]["value"] == "1", found[0]
+assert abs(found[0]["touch_x"] * 455 - (950 - 572)) < 0.1 and abs(found[0]["touch_y"] * 971 - (914 - 81)) < 0.1, found[0]
+# A place outside the element is not believed.
+assert "touch_x" not in found[1], found[1]
+
+# A tab bar, as the helper finds it by position: the open tab says so as a 1.
+bar = [
+    seen(2, "AXGroup", "", "Tab Bar", "", (599, 952, 402, 83)),
+    seen(3, "AXRadioButton", "AXTabButton", "Today", "1", (624, 956, 95, 54)),
+    seen(3, "AXRadioButton", "AXTabButton", "Commands", "0", (709, 956, 95, 54)),
+    seen(2, "AXGroup", "", "", "", (599, 223, 402, 166)),
+    seen(3, "AXHeading", "", "Commands", "", (615, 280, 181, 40)),
+    seen(3, "AXTextField", "AXSearchField", "", "build, sim, doctor", (615, 330, 370, 44)),
+]
+window.read_window = reading([{"elements": chrome + bar + after, "cut": True}])
+found = window.elements()
+assert found["more"] is True
+tabs = [(e["kind"], e["label"], e["value"], e.get("selected", False)) for e in found["elements"]]
+assert tabs == [
+    ("tab", "Today", "", True),
+    ("tab", "Commands", "", False),
+    ("heading", "Commands", "", False),
+    ("search field", "", "build, sim, doctor", False),
+], tabs
+
+# A list goes on behind the tab bar. A row whose middle is on the bar is
+# touched in the part of it that shows above the bar, when that is enough;
+# one that shows too little, or lies below the bar's top, is said to be
+# covered. Rows higher up, and the tabs, are left as they are. The numbers
+# are a session's: a touch on the middle of "update" opened a tab.
+rows = [
+    seen(3, "AXButton", "", "build", "", (632, 800, 334, 61)),
+    seen(3, "AXButton", "", "update", "", (632, 922.5, 334, 61)),
+    seen(3, "AXButton", "", "doctor", "", (632, 940, 334, 61)),
+    seen(3, "AXButton", "", "logs", "", (632, 1001, 334, 61)),
+]
+window.read_window = reading([{"elements": chrome + bar + rows + after, "cut": False}])
+found = {e["label"]: e for e in window.elements()["elements"] if e["kind"] in ("button", "tab")}
+assert "touch_y" not in found["build"] and "covered" not in found["build"], found["build"]
+update = found["update"]
+assert "covered" not in update, update
+# In the picture's pixels: above 871, where the bar began, with room to spare.
+assert 846 < update["touch_y"] * 971 < 862, update["touch_y"] * 971
+assert abs(update["touch_x"] * 455 - 227) < 1.5, update
+assert found["doctor"].get("covered") is True and "touch_y" not in found["doctor"], found["doctor"]
+assert found["logs"].get("covered") is True, found["logs"]
+assert "covered" not in found["Today"] and "touch_y" not in found["Today"], found["Today"]
+# On a slow Mac the list is cut short for time, and the tabs, which come
+# last, are what is left out. The bar of the last whole list is gone by then:
+# in a session a row was tapped through to the bar this way.
+window.read_window = reading([{"elements": chrome + rows + after, "cut": True}])
+found = {e["label"]: e for e in window.elements()["elements"]}
+assert 846 < found["update"]["touch_y"] * 971 < 862 and found["doctor"].get("covered") is True, found
+# A whole list without tabs is a screen without a bar, and is believed.
+window.read_window = reading([{"elements": chrome + rows + after, "cut": False}])
+found = {e["label"]: e for e in window.elements()["elements"]}
+assert "touch_y" not in found["update"] and "covered" not in found["doctor"], found
+window.read_window = reading([{"elements": chrome + rows + after, "cut": True}])
+found = {e["label"]: e for e in window.elements()["elements"]}
+assert "touch_y" not in found["update"] and "covered" not in found["doctor"], found
+# One tab is no bar, and neither are tabs at the top of the screen.
+lone = [{"kind": "tab", "label": "A", "x": 0, "y": 0.9, "width": 0.2, "height": 0.05},
+        {"kind": "button", "label": "B", "x": 0, "y": 0.9, "width": 0.2, "height": 0.05}]
+agent.under_the_tab_bar(lone, screen)
+assert "covered" not in lone[1], lone
+high = [{"kind": "tab", "label": "A", "x": 0, "y": 0.1, "width": 0.2, "height": 0.05},
+        {"kind": "tab", "label": "B", "x": 0.2, "y": 0.1, "width": 0.2, "height": 0.05},
+        {"kind": "button", "label": "C", "x": 0, "y": 0.5, "width": 0.2, "height": 0.05}]
+agent.under_the_tab_bar(high, screen)
+assert "covered" not in high[2] and "touch_y" not in high[2], high
+
+# A field says what it asks for apart from what it holds. Empty, it holds
+# nothing; filled, it still goes by what it asks for. A button that cannot be
+# used says so with a 0.
+fields = [
+    seen(2, "AXTextField", "", "", "Email", (687, 651, 260, 22), placeholder="Email"),
+    seen(2, "AXTextField", "", "", "robin@example.com", (687, 711, 260, 22), placeholder="Email"),
+    seen(2, "AXTextField", "", "Name", "Robin", (687, 771, 260, 22), placeholder="First name"),
+    seen(2, "AXButton", "", "Add", "", (639, 831, 322, 50), enabled=False),
+    seen(2, "AXButton", "", "Cancel", "", (639, 891, 322, 50), enabled=True),
+]
+window.read_window = reading([{"elements": chrome + fields + after, "cut": False}])
+found = window.elements()["elements"]
+told = [(e["kind"], e["label"], e["value"], e.get("disabled", False)) for e in found]
+assert told == [
+    ("text field", "Email", "", False),
+    ("text field", "Email", "robin@example.com", False),
+    ("text field", "Name", "Robin", False),
+    ("button", "Add", "", True),
+    ("button", "Cancel", "", False),
+], told
+
+# The app's process, from what starting it prints and from the device's jobs.
+assert agent.App.process("com.example.Skyline: 4321\n") == 4321
+assert agent.App.process("") is None and agent.App.process("no number here") is None
+jobs = """PID\tStatus\tLabel
+-\t0\tcom.apple.springboard.services
+911\t0\tUIKitApplication:com.example.Other[0a1b][rb-legacy]
+4400\t0\tUIKitApplication:com.example.Skyline[7f3c][rb-legacy]
+-\t9\tUIKitApplication:com.example.Gone[22aa][rb-legacy]
+"""
+assert agent.App.listed_as(jobs, "com.example.Skyline") == 4400
+assert agent.App.listed_as(jobs, "com.example.Gone") is None
+assert agent.App.listed_as(jobs, "com.example.Sky") is None
+
+# Whether the app runs. The process that was started is asked first, which
+# costs nothing; when it is gone the device is asked, and an app that runs
+# as another process, after a tap on its icon, is found and no longer said
+# to have its output kept.
+living, asked = {4321}, []
+agent.alive = lambda pid: pid in living
+app = agent.App()
+app.bundle, app.pid, app.watched = "com.example.Skyline", 4321, True
+app.ask_the_device = lambda: asked.append(1)
+assert app.running() is True and not asked
+living.clear()
+listing = [None]
+def ask():
+    asked.append(1)
+    app.listed, app.listed_at, app.listing = listing[0] is not None, clock[0], False
+    if listing[0]:
+        app.pid, app.watched = listing[0], False
+app.ask_the_device = ask
+assert app.running(wait=True) is False and len(asked) == 1
+# Asked again within a few seconds, the device is left alone.
+assert app.running(wait=True) is False and len(asked) == 1
+clock[0] += 6
+listing[0] = 4400
+living.add(4400)
+assert app.running(wait=True) is True and len(asked) == 2
+assert app.pid == 4400 and app.watched is False
+# An app whose process was never known goes by what the device lists.
+unknown = agent.App()
+unknown.bundle, unknown.pid = "com.example.Skyline", None
+unknown.ask_the_device = lambda: setattr(unknown, "listed", False)
+assert unknown.running(wait=True) is False
+unknown.listed = None
+unknown.ask_the_device = lambda: None
+unknown.listed_at = 0.0
+unknown.listing = False
+clock[0] += 6
+assert unknown.running(wait=True) is None
+
+# Why it stopped, from a crash report as macOS writes one: a line that says
+# whose it is, then the report.
+header = {"app_name": "Skyline", "timestamp": "2026-12-06 14:20:11.00 +0000", "bundleID": "com.example.Skyline",
+          "bug_type": "309"}
+report = {
+    "pid": 4321,
+    "exception": {"codes": "0x0000000000000001, 0x00000001a2b3c4d5", "type": "EXC_BREAKPOINT", "signal": "SIGTRAP"},
+    "termination": {"indicator": "Trace/BPT trap: 5", "namespace": "SIGNAL", "code": 5},
+    "asi": {"libswiftCore.dylib": ["Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash"]},
+    "faultingThread": 0,
+    "threads": [
+        {"triggered": True, "frames": [
+            {"imageOffset": 2103456, "symbol": "_assertionFailure(_:_:file:line:flags:)", "imageIndex": 1},
+            {"imageOffset": 18212, "symbol": "$s7Skyline9NotesViewV3addyyF", "imageIndex": 0,
+             "sourceFile": "NotesView.swift", "sourceLine": 41},
+            {"imageOffset": 77, "imageIndex": 9},
+        ]},
+        {"frames": [{"imageOffset": 1, "symbol": "mach_msg2_trap", "imageIndex": 2}]},
+    ],
+    "usedImages": [{"name": "Skyline"}, {"name": "libswiftCore.dylib"}, {"name": "libsystem_kernel.dylib"}],
+}
+agent.App.readable = staticmethod(lambda frames: frames)
+short = agent.App.in_short(header, report)
+assert short["kind"] == "EXC_BREAKPOINT SIGTRAP", short
+assert short["said"] == ["Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash"], short
+assert short["frames"] == [
+    "libswiftCore.dylib  _assertionFailure(_:_:file:line:flags:)",
+    "Skyline  $s7Skyline9NotesViewV3addyyF (NotesView.swift:41)",
+    "?  0x4d",
+], short
+assert short["at"].startswith("2026-12-06 14:20:11")
+# The simulator's report leaves out what a fatal error said. That is in what
+# the app wrote as errors: once as it was written, once as a log message.
+errors = """2026-12-06 13:20:30.331751+0000 Skyline[17538:58072] [notes] there were 0 notes before this one
+Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash
+2026-12-06 13:20:30.342763+0000 Skyline[17538:58072] Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash
+"""
+assert agent.App.last_words(errors) == "Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash"
+assert agent.App.last_words("nothing of the kind\n") is None
+# A crash that says nothing of itself is known by its signal.
+assert agent.App.in_short(header, {"termination": {"indicator": "Killed: 9"}})["said"] == ["Killed: 9"]
+
+real_time = os.path.getmtime
+with tempfile.TemporaryDirectory() as folder:
+    def write(name, head, body):
+        with open(os.path.join(folder, name), "w", encoding="utf-8") as file:
+            file.write(json.dumps(head) + "\n" + json.dumps(body, indent=2))
+    write("Other-1.ips", dict(header, bundleID="com.example.Other"), report)
+    write("Skyline-1.ips", header, report)
+    with open(os.path.join(folder, "Skyline-2.ips"), "w") as file:
+        file.write("not a report")
+    with open(os.path.join(folder, "notes.txt"), "w") as file:
+        file.write("{}")
+    app.since = 0.0
+    found = app.crash(folder)
+    assert found and found["said"][0].endswith("A note cannot be called crash"), found
+    # A report from before the app was last started is not about this start.
+    app.since = real_time(os.path.join(folder, "Skyline-1.ips")) + 60
+    assert app.crash(folder) is None
+    # The end of what the app wrote, and nothing for a file that is not there.
+    out = os.path.join(folder, "app.out")
+    with open(out, "w", encoding="utf-8", newline="") as file:
+        file.write("first\n" + "x" * (agent.APP_TAIL * 5) + "\nlast line\n")
+    assert agent.App.tail(out).endswith("\nlast line\n") and len(agent.App.tail(out)) == agent.APP_TAIL
+    assert agent.App.tail(os.path.join(folder, "none")) == ""
+assert app.crash(os.path.join(tempfile.gettempdir(), "no-such-folder-here")) is None
+
+# A window without a device is an error, not an empty screen.
+window.read_window = lambda: {"elements": after, "cut": False}
+try:
+    window.elements()
+    raise SystemExit("expected an error")
+except RuntimeError as error:
+    assert "no device" in str(error)
+
+# A rebuild whose build tool does not find the simulator. These are
+# xcodebuild's words (Xcode 26.6) on a runner where the simulator was booted
+# and its service was held still: after a minute of waiting it said that
+# there was no such device. Session #53 had the first of these lines.
+NO_DEVICE = (
+    "2026-12-06 20:13:46.559 xcodebuild[8721:30334] Writing error result bundle to /var/T/ResultBundle.xcresult\n"
+    "xcodebuild: error: Unable to find a device matching the provided destination specifier:\n"
+    "\t\t{ id:04487FFD-F77F-4376-ADA2-C8C444A909F0 }\n"
+    "\n"
+    "\tThe requested device could not be found because no available devices matched the request.\n"
+    "\n"
+    "\tAvailable destinations for the \"Skyline\" scheme:\n"
+    "\t\t{ platform:iOS Simulator, id:dvtdevice-DVTiOSDeviceSimulatorPlaceholder-iphonesimulator:placeholder,"
+    " name:Any iOS Simulator Device }\n"
+)
+NO_CODE = (
+    "/work/Sources/Skyline/NotesView.swift:41:9: error: cannot find 'x' in scope\n"
+    "** BUILD FAILED **\n"
+)
+assert agent.device_not_found(NO_DEVICE) == [
+    "xcodebuild: error: Unable to find a device matching the provided destination specifier",
+    "The requested device could not be found because no available devices matched the request.",
+]
+assert agent.device_not_found(
+    "xcodebuild: error: Unable to find a destination matching the provided destination specifier:\n"
+) == ["xcodebuild: error: Unable to find a destination matching the provided destination specifier"]
+assert agent.device_not_found(NO_CODE) == []
+# Another complaint of xcodebuild's own is the project's, not the Mac's.
+assert agent.device_not_found(
+    'xcodebuild: error: The project named "Skyline" does not contain a scheme named "Skylin".\n') == []
+
+
+class Ran:
+    """What a command came to."""
+
+    def __init__(self, code, out="", err=""):
+        self.returncode, self.stdout, self.stderr = code, out, err
+
+
+def compiling(*answers):
+    """Compiles with xcodebuild answering as `answers` say, one for each
+    time it is run. Gives the outcome (what was returned, or the failure),
+    the commands that were run, the stages they were run under, the pauses
+    that were made and what was written to the log."""
+    rebuild = agent.Rebuild()
+    left, ran, stages, pauses, logged = list(answers), [], [], [], []
+    real = agent.subprocess.run, agent.time.sleep, agent.log
+
+    def run(command, **how):
+        ran.append(command)
+        stages.append(rebuild.stage)
+        return left.pop(0)
+
+    agent.subprocess.run, agent.time.sleep, agent.log = run, pauses.append, logged.append
+    try:
+        outcome = rebuild.compile("Skyline.xcodeproj")
+    except agent.BuildFailed as failure:
+        outcome = failure
+    finally:
+        agent.subprocess.run, agent.time.sleep, agent.log = real
+    assert not left, left
+    return outcome, ran, stages, pauses, logged
+
+
+# A build that goes through is run once, and told to wait for the device
+# for longer than xcodebuild does by itself.
+outcome, ran, stages, pauses, logged = compiling(Ran(0, "done"))
+assert outcome == "done" and len(ran) == 1 and stages == ["Compiling"] and not pauses and not logged
+command = ran[0]
+assert command[:4] == ["nice", "-n", "15", "xcodebuild"], command
+assert command[command.index("-destination-timeout") + 1] == str(agent.DEVICE_WAIT) and agent.DEVICE_WAIT > 60
+assert command[command.index("-destination") + 1] == "id=" + agent.SIM_UDID and command[-1] == "build"
+
+# The device not found, and found at the second try: the rebuild goes on,
+# and the log has what xcodebuild wrote the first time.
+outcome, ran, stages, pauses, logged = compiling(Ran(70, "", NO_DEVICE), Ran(0, "done"))
+assert outcome == "done", outcome
+assert stages == ["Compiling", "Compiling, a second time"] and ran[0] == ran[1], stages
+assert pauses == [agent.DEVICE_PAUSE], pauses
+assert "did not find the simulator" in logged[0] and any("DVTiOSDeviceSimulatorPlaceholder" in line for line in logged)
+
+# Not found two times: a failure, and the Mac's.
+outcome, ran, stages, pauses, logged = compiling(Ran(70, "", NO_DEVICE), Ran(70, "", NO_DEVICE))
+assert isinstance(outcome, agent.BuildFailed) and outcome.mac is True and len(ran) == 2
+assert outcome.lines == [
+    "xcodebuild: error: Unable to find a device matching the provided destination specifier",
+    "The requested device could not be found because no available devices matched the request.",
+    "xcodebuild was run two times and did not find the simulator either time.",
+], outcome.lines
+
+# Code that does not compile is not tried again, and is the code's failure:
+# the first time, and also when the device was not found before it.
+outcome, ran, stages, pauses, logged = compiling(Ran(65, NO_CODE))
+assert isinstance(outcome, agent.BuildFailed) and outcome.mac is False and len(ran) == 1 and not pauses
+assert outcome.lines == ["/work/Sources/Skyline/NotesView.swift:41:9: error: cannot find 'x' in scope"], outcome.lines
+outcome, ran, stages, pauses, logged = compiling(Ran(70, "", NO_DEVICE), Ran(65, NO_CODE))
+assert isinstance(outcome, agent.BuildFailed) and outcome.mac is False and len(ran) == 2
+assert outcome.lines[0].endswith("cannot find 'x' in scope"), outcome.lines
+
+# What the session is told of a rebuild says whose failure it was, and no
+# longer says so once a later rebuild has gone through.
+rebuild = agent.Rebuild()
+real_log, agent.log = agent.log, lambda message: None
+assert rebuild.report()["mac"] is False
+
+
+def fails(why):
+    def build():
+        raise why
+    return build
+
+
+for build, state, mac in (
+    (fails(agent.BuildFailed(["no device"], NO_DEVICE, mac=True)), "failed", True),
+    (fails(agent.BuildFailed(["x not in scope"], NO_CODE)), "failed", False),
+    (fails(agent.BuildFailed(["no device"], NO_DEVICE, mac=True)), "failed", True),
+    (lambda: None, "ok", False),
+    (fails(OSError("no such tool")), "failed", False),
+):
+    rebuild.build = build
+    rebuild.asked += 1
+    rebuild.work()
+    told = rebuild.report()
+    assert (told["state"], told["mac"], told["finished"]) == (state, mac, rebuild.asked), told
+    assert bool(told["errors"]) == (state == "failed"), told
+agent.log = real_log
+print("ok")

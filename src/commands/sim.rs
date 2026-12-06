@@ -66,6 +66,14 @@ const SLOW_AFTER: Duration = Duration::from_secs(8);
 /// What the viewer page is answered when the Mac did not answer. The page
 /// takes it to mean "out of reach for now", and keeps asking.
 pub(crate) const AWAY: u16 = 504;
+/// What is answered with that status when it is certain that what was asked
+/// never reached the Mac.
+pub(crate) const NOT_SENT: &str = r#"{"error":"the simulator is not reachable","sent":false}"#;
+/// The header in which the Mac says, along with a picture, that the app is
+/// no longer running.
+pub(crate) const APP_HEADER: &str = "X-App";
+/// What that header holds then.
+pub(crate) const APP_STOPPED: &str = "stopped";
 /// How the line that says where the viewer is begins. `swiftbridge mcp` runs
 /// this command and reads the address from that line.
 const VIEWER_LABEL: &str = "Viewer  ";
@@ -98,8 +106,17 @@ pub fn run(args: SimArgs) -> Result<()> {
             "Run `gh auth login`, then try again.",
         ));
     }
-    if install_session_files(&dir)? {
-        ui::ok("Added the simulator session files to this project");
+    // Said with their number, because the line about syncing counts them
+    // among the files that changed.
+    match install_session_files(&dir)? {
+        0 => {}
+        written => ui::ok(format!(
+            "Added the simulator session files to this project  {}",
+            style(format!(
+                "{written} under .github, counted with your own changes below"
+            ))
+            .dim()
+        )),
     }
 
     let slug = build::ensure_repository(&dir, &cfg, args.yes)?;
@@ -429,17 +446,23 @@ fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Upd
 
     let detail = style(rebuilt.what()).dim();
     if rebuilt.errors.is_empty() {
-        let _ = tell.send(Update::Line(ui::ok_line(format!(
-            "App updated in {}  {detail}",
-            ui::duration(rebuilt.seconds),
-        ))));
+        let what = match (rebuilt.built, rebuilt.restarted) {
+            (true, _) => format!("App updated in {}", ui::duration(rebuilt.seconds)),
+            (false, true) => "The app had stopped and was started again".to_string(),
+            (false, false) => "Nothing had changed".to_string(),
+        };
+        let _ = tell.send(Update::Line(ui::ok_line(format!("{what}  {detail}"))));
         return Ok(true);
     }
-    let _ = tell.send(Update::Line(ui::fail_line(format!(
-        "Your change did not build  {detail}"
-    ))));
+    let _ = tell.send(Update::Line(ui::fail_line(format!("{}  {detail}", rebuilt.failure()))));
     for line in &rebuilt.errors {
         let _ = tell.send(Update::Line(format!("    {}", style(line).dim())));
+    }
+    if rebuilt.mac {
+        let _ = tell.send(Update::Line(format!(
+            "    {}",
+            style("That is not your change's doing. It is built with the next thing you save.").dim()
+        )));
     }
     Ok(false)
 }
@@ -452,18 +475,41 @@ pub(crate) struct Rebuilt {
     pub(crate) changed: usize,
     /// Why the new code did not build. Empty when it did.
     pub(crate) errors: Vec<String>,
+    /// Whether the reason lies with the Mac and not with the code: its
+    /// build tool did not find the simulator, say. The same code may build
+    /// when it is asked for again.
+    pub(crate) mac: bool,
     /// How long it took, from sending the changes to the app starting again.
     pub(crate) seconds: u64,
+    /// How much of that went into committing the changes, pushing them and
+    /// reaching the Mac. The rest was the Mac building and starting the app.
+    pub(crate) sending: u64,
+    /// Whether the Mac built the app. It does not when the code it was
+    /// asked to build is the code that is installed.
+    pub(crate) built: bool,
+    /// Whether the app had stopped and was started again as it was.
+    pub(crate) restarted: bool,
 }
 
 impl Rebuilt {
     /// What was built, as in "2 files changed · main@1a2b3c4".
     pub(crate) fn what(&self) -> String {
         let files = match self.changed {
+            // Built all the same, from commits that were made before.
+            0 => "nothing new to commit".to_string(),
             1 => "1 file changed".to_string(),
             n => format!("{n} files changed"),
         };
         format!("{files} · {}@{}", self.branch, self.sha)
+    }
+
+    /// What to call a rebuild that did not put a new app on the simulator.
+    pub(crate) fn failure(&self) -> &'static str {
+        if self.mac {
+            "The Mac could not rebuild the app"
+        } else {
+            "Your change did not build"
+        }
     }
 }
 
@@ -503,6 +549,7 @@ pub(crate) fn send_changes(
     if reply.status != 200 {
         bail!("the session cannot rebuild (status {})", reply.status);
     }
+    let sending = began.elapsed().as_secs();
     let number = serde_json::from_slice::<Value>(&reply.body)
         .ok()
         .and_then(|reply| reply["build"].as_u64())
@@ -534,17 +581,32 @@ pub(crate) fn send_changes(
         doing(&format!("Rebuilding  ·  {stage}"));
     };
 
-    let errors = report["errors"]
-        .as_array()
-        .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
+    let (errors, mac) = failure_in(&report);
+    // A Mac that does not say what it did built whenever something changed.
+    let did = report["did"].as_str();
     Ok(Some(Rebuilt {
         branch,
         sha,
         changed,
         errors,
+        mac,
         seconds: began.elapsed().as_secs(),
+        sending,
+        built: did.map_or(changed > 0, |did| did == "built"),
+        restarted: did == Some("started"),
     }))
+}
+
+/// Why a rebuild failed, from the Mac's report of it: the lines that say so,
+/// none when it did not fail, and whether the Mac holds itself and not the
+/// code to be the reason. A Mac from before it could tell never does.
+fn failure_in(report: &Value) -> (Vec<String>, bool) {
+    let errors: Vec<String> = report["errors"]
+        .as_array()
+        .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let mac = !errors.is_empty() && report["mac"].as_bool().unwrap_or(false);
+    (errors, mac)
 }
 
 /// Releases the runner and removes the session's secret. Errors are ignored:
@@ -562,9 +624,9 @@ pub(crate) fn forget_token(slug: &str) {
 }
 
 /// Writes the session's workflow and agent into the project when they are
-/// missing or differ from this version. Returns whether anything changed.
-fn install_session_files(dir: &Path) -> Result<bool> {
-    let mut changed = false;
+/// missing or differ from this version. Returns how many were written.
+fn install_session_files(dir: &Path) -> Result<usize> {
+    let mut changed = 0;
     for (path, contents) in SESSION_FILES {
         // Shell and Python on the runner need Unix line endings.
         let wanted = contents.replace("\r\n", "\n");
@@ -576,7 +638,7 @@ fn install_session_files(dir: &Path) -> Result<bool> {
             fs::create_dir_all(parent).with_context(|| format!("cannot create {path}"))?;
         }
         fs::write(&target, wanted).with_context(|| format!("cannot write {path}"))?;
-        changed = true;
+        changed += 1;
     }
     Ok(changed)
 }
@@ -649,7 +711,50 @@ pub(crate) struct Reply {
     pub(crate) status: u16,
     pub(crate) kind: String,
     pub(crate) frame: Option<String>,
+    /// What the Mac says of the app along with a picture: "stopped" when
+    /// it is no longer running.
+    pub(crate) app: Option<String>,
     pub(crate) body: Vec<u8>,
+}
+
+/// The Mac gave no answer.
+#[derive(Debug)]
+pub(crate) struct Lost {
+    why: String,
+    /// Whether what was asked can have reached the Mac all the same. It
+    /// cannot when no connection was made, or when the tunnel says that the
+    /// Mac's end of it is not there. After a wait that ran out it can: the
+    /// Mac may have done what was asked and been too slow to say so.
+    pub(crate) may_have_arrived: bool,
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the simulator is not reachable: {}", self.why)
+    }
+}
+
+impl std::error::Error for Lost {}
+
+/// Whether a failure to get an answer leaves open that the Mac was reached.
+fn may_have_arrived(kind: ureq::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ureq::ErrorKind::Dns
+            | ureq::ErrorKind::ConnectionFailed
+            | ureq::ErrorKind::InvalidUrl
+            | ureq::ErrorKind::UnknownScheme
+            | ureq::ErrorKind::InvalidProxyUrl
+            | ureq::ErrorKind::ProxyConnect
+            | ureq::ErrorKind::ProxyUnauthorized
+    )
+}
+
+/// Whether the tunnel's own error leaves that open. With these it says that
+/// it could not reach the Mac's end at all; a 502 or a wait that ran out
+/// says less.
+fn tunnel_may_have_delivered(status: u16) -> bool {
+    !matches!(status, 521..=523 | 530)
 }
 
 /// A way to ask the session's agent something: through the tunnel, as this
@@ -713,15 +818,24 @@ impl Remote {
             // Only the kind of failure is passed on. The error itself names
             // the tunnel's address, which is not for the terminal or a log.
             Err(ureq::Error::Transport(transport)) => {
-                bail!("the simulator is not reachable: {}", transport.kind())
+                return Err(Lost {
+                    why: transport.kind().to_string(),
+                    may_have_arrived: may_have_arrived(transport.kind()),
+                }
+                .into());
             }
         };
         let status = response.status();
         let kind = response.content_type().to_string();
         if from_tunnel(status, &kind) {
-            bail!("the simulator is not reachable: the tunnel has lost it (status {status})")
+            return Err(Lost {
+                why: format!("the tunnel has lost it (status {status})"),
+                may_have_arrived: tunnel_may_have_delivered(status),
+            }
+            .into());
         }
         let frame = response.header("X-Frame").map(str::to_string);
+        let app = response.header(APP_HEADER).map(str::to_string);
         let mut body = Vec::new();
         response
             .into_reader()
@@ -732,6 +846,7 @@ impl Remote {
             status,
             kind,
             frame,
+            app,
             body,
         })
     }
@@ -863,6 +978,10 @@ fn header(name: &str, value: &str) -> Header {
 }
 
 fn send(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Option<Header>) {
+    send_with(request, status, kind, body, extra.into_iter().collect());
+}
+
+fn send_with(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Vec<Header>) {
     let kind = if kind.is_empty() {
         "application/octet-stream"
     } else {
@@ -872,7 +991,7 @@ fn send(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Option<
         .with_status_code(status)
         .with_header(header("Content-Type", kind))
         .with_header(header("Cache-Control", "no-store"));
-    if let Some(extra) = extra {
+    for extra in extra {
         response = response.with_header(extra);
     }
     let _ = request.respond(response);
@@ -905,6 +1024,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
         (Method::Get, "input") => return relay_input(request, viewer),
         (Method::Get, "info") => viewer.remote.get("/info"),
         (Method::Get, "elements") => viewer.remote.get("/elements"),
+        (Method::Get, "logs") => viewer.remote.get("/logs"),
         (Method::Get, "frame") => {
             let after: u64 = query
                 .strip_prefix("after=")
@@ -917,7 +1037,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
             viewer.ended.store(true, Ordering::Relaxed);
             return send(request, 200, "application/json", b"{}".to_vec(), None);
         }
-        (Method::Post, "tap" | "swipe" | "type" | "home" | "tune" | "reload") => {
+        (Method::Post, "tap" | "swipe" | "type" | "clear" | "home" | "tune" | "reload") => {
             let mut body = Vec::new();
             let read = request
                 .as_reader()
@@ -935,14 +1055,22 @@ fn handle(mut request: Request, viewer: &Viewer) {
     viewer.heard(reply.is_ok());
     match reply {
         Ok(reply) => {
-            let frame = reply.frame.map(|number| header("X-Frame", &number));
-            send(request, reply.status, &reply.kind, reply.body, frame);
+            let extra = [("X-Frame", reply.frame), (APP_HEADER, reply.app)]
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|value| header(name, &value)))
+                .collect();
+            send_with(request, reply.status, &reply.kind, reply.body, extra);
         }
-        Err(_) => send(
+        // Whoever asked is told when it is certain that the Mac was not
+        // reached: then a tap that was asked for has not happened.
+        Err(err) => send(
             request,
             AWAY,
             "application/json",
-            br#"{"error":"the simulator is not reachable"}"#.to_vec(),
+            match err.downcast_ref::<Lost>() {
+                Some(lost) if !lost.may_have_arrived => NOT_SENT.as_bytes().to_vec(),
+                _ => br#"{"error":"the simulator is not reachable"}"#.to_vec(),
+            },
             None,
         ),
     }
@@ -1123,17 +1251,64 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_answer_says_whether_the_mac_can_have_been_reached() {
+        // No connection, or a tunnel without its other end: nothing arrived.
+        assert!(!may_have_arrived(ureq::ErrorKind::ConnectionFailed));
+        assert!(!may_have_arrived(ureq::ErrorKind::Dns));
+        assert!(!tunnel_may_have_delivered(530));
+        assert!(!tunnel_may_have_delivered(522));
+        // A wait that ran out, or an answer cut off: it may have.
+        assert!(may_have_arrived(ureq::ErrorKind::Io));
+        assert!(tunnel_may_have_delivered(524));
+        assert!(tunnel_may_have_delivered(502));
+        let lost = Lost {
+            why: "timed out".to_string(),
+            may_have_arrived: true,
+        };
+        assert_eq!(lost.to_string(), "the simulator is not reachable: timed out");
+        assert_eq!(serde_json::from_str::<Value>(NOT_SENT).unwrap()["sent"], false);
+    }
+
+    #[test]
     fn a_rebuild_says_what_it_was_built_from() {
         let mut rebuilt = Rebuilt {
             branch: "main".to_string(),
             sha: "1a2b3c4".to_string(),
             changed: 1,
             errors: Vec::new(),
+            mac: false,
             seconds: 12,
+            sending: 3,
+            built: true,
+            restarted: false,
         };
         assert_eq!(rebuilt.what(), "1 file changed \u{b7} main@1a2b3c4");
+        rebuilt.changed = 0;
+        assert_eq!(rebuilt.what(), "nothing new to commit \u{b7} main@1a2b3c4");
         rebuilt.changed = 3;
         assert_eq!(rebuilt.what(), "3 files changed \u{b7} main@1a2b3c4");
+
+        // Whose doing a failure was.
+        assert_eq!(rebuilt.failure(), "Your change did not build");
+        rebuilt.mac = true;
+        assert_eq!(rebuilt.failure(), "The Mac could not rebuild the app");
+    }
+
+    #[test]
+    fn a_failed_rebuild_says_whose_doing_it_was() {
+        let report = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        // The compiler's complaint about the code, from a Mac that says
+        // whose doing it was and from one that does not yet.
+        let code = r#"{"state":"failed","errors":["Sources/A.swift:3:5: error: cannot find 'x' in scope"],"mac":false}"#;
+        assert_eq!(failure_in(&report(code)), (vec!["Sources/A.swift:3:5: error: cannot find 'x' in scope".to_string()], false));
+        let older = r#"{"state":"failed","errors":["Sources/A.swift:3:5: error: cannot find 'x' in scope"]}"#;
+        assert!(!failure_in(&report(older)).1);
+        // The Mac's build tool did not find the simulator.
+        let device = r#"{"state":"failed","errors":["xcodebuild: error: Unable to find a device matching the provided destination specifier:"],"mac":true}"#;
+        let (errors, mac) = failure_in(&report(device));
+        assert!(mac && errors.len() == 1);
+        // A rebuild that went well has nothing to hold anyone to.
+        assert_eq!(failure_in(&report(r#"{"state":"ok","errors":[],"mac":true}"#)), (Vec::new(), false));
     }
 
     #[test]

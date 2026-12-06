@@ -239,6 +239,14 @@ A session is built to hold up on the smaller Mac. It opens only once the video
 can start, so the first thing you see moves. A rebuild runs at low priority,
 taking what drawing and recording the screen leave over.
 
+On a Mac that busy, the build tool does not always find the simulator it is to
+build for, though your app is running on it: the simulator's service was slow
+to answer, and xcodebuild then says that there is no such device. It is given
+two minutes to find it instead of the one it takes by itself, and the build is
+tried a second time. If that fails the same way, the CLI and the viewer say
+that the Mac could not rebuild the app, not that your change did not build,
+and the change is built with the next thing you save.
+
 A Mac that busy sometimes loses its connection for a moment, and is out of
 reach for a minute or two. The session is still there, so nothing gives up on
 it: the viewer shows "waiting for the Mac" and picks the video up again, a
@@ -318,10 +326,36 @@ each call.
 | `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
 | `sim_screenshot` | A picture of the simulator as it is now |
 | `sim_elements` | What is on the screen by name: each button, field and piece of text, with what it holds and where it is |
-| `sim_tap`, `sim_swipe`, `sim_type`, `sim_press` | Touches and keys, each answered with a picture taken just after. A tap goes to a position, or to an element by its label |
+| `sim_wait` | Waits until an element with a given label is on the screen, or until it is gone |
+| `sim_tap`, `sim_swipe`, `sim_type`, `sim_press` | Touches and keys, each answered with a picture taken just after. A tap goes to a position, or to an element by its label. `sim_type` with `replace` empties the field first |
+| `sim_logs` | What the app printed and logged, whether it still runs, and where in the code it crashed |
 | `sim_reload` | Rebuilds the app inside the open session after a change; answers with the compiler's errors, or with a picture of the new app |
 | `sim_open_viewer` | Opens the live simulator in your browser, so you can watch the agent work |
 | `sim_end` | Ends the session and releases the Mac |
+
+What a session looks like from the agent's side. These are calls and answers
+from a session on a 3-core Mac, shortened; the app is the demo with a
+`fatalError` planted in it for a note called "crash":
+
+```text
+> sim_start                      The session is starting (8s so far) ...
+> sim_status                     The simulator is live: iPhone 17 Pro · iOS 26.5 · 3-core Mac.
+> sim_tap   label "Continue as a guest"
+                                 Tapped button "Continue as a guest" at (229, 810).
+> sim_wait  label "Notes"        "Notes" is on the screen, after 7s:
+                                 tab "Notes" at (302, 903), 74 by 54
+> sim_tap   label "Notes"        Tapped tab "Notes" at (302, 903).
+> sim_tap   label "New note"     Tapped text field "New note" at (206, 298).
+> sim_type  text "crash\n"       Typed 6 characters.
+                                 The app is not running: it stopped or crashed ...
+> sim_logs                       What it printed (the last line):
+                                   Notes: adding a note called Crash
+                                 What it wrote as errors:
+                                   Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash
+```
+
+The agent then corrects `NotesView.swift` and calls `sim_reload`, which
+answers with a picture of the rebuilt app, or with the compiler's errors.
 
 How it behaves:
 
@@ -330,14 +364,27 @@ How it behaves:
   about 50 seconds with what has happened so far, and the agent asks again
   with `sim_status` or `build_status`. The answer names the step that is
   going on. On the 3-core Mac that GitHub hands out by default, a session
-  took 5 to 10 minutes to start in thirteen sessions.
+  took 5 to 10 minutes to start in fifteen sessions. The programs a session
+  needs are now kept from one session of a repository to the next, which
+  takes their installation out of a start. Of the six sessions measured
+  since, one was live after 4 minutes and the others after 6½ to 8½: what is
+  left is the simulator's boot, the app's install and the Simulator's window,
+  and those took one Mac two and a half minutes and another one seven.
 - In a session the app is rebuilt when the agent calls `sim_reload`, not
   whenever a file is saved, so a rebuild never starts halfway through an edit.
   In a session on a 5-core Mac, a change that did not compile came back with
   its errors after 14 seconds, and the corrected one was running after 14
   seconds too. On 3-core Macs a rebuild took from 18 seconds to just under
-  two minutes. The picture that comes with it is taken once the new app
-  shows its screen.
+  three minutes, the longest ones in the first minutes of a session. The
+  picture that comes with it is taken once the new app shows its screen.
+- A rebuild can fail for a reason that is not in the code: once, on a busy
+  3-core Mac, the build tool did not find the simulator the app was running
+  on. That is now tried a second time, and when it fails again the answer
+  says that the Mac could not rebuild the app and that the change is not the
+  reason, so the agent does not go looking for a mistake in what it wrote.
+  Calling `sim_reload` again builds the change. In a session where that
+  failure was forced, the two tries took 4½ minutes and the rebuild after
+  them one minute.
 - The agent works from pictures, from names, or from both. `sim_elements`
   lists what the app tells iOS accessibility: each button, field, tab and
   piece of text, with its label, what it holds and where it is, in the pixels
@@ -348,6 +395,31 @@ How it behaves:
   agent when it has, or after 40 seconds. On a 3-core Mac that start took
   from seven seconds to a couple of minutes. An agent that asks before it is
   over is told to ask again; after that a list takes one to four seconds.
+- The list says what a picture does not. A button that cannot be used is
+  marked `disabled`, and of two elements with one label `sim_tap` takes the
+  one that can be used. An empty field is listed by its placeholder, and a
+  filled one with what it holds.
+  A row that has scrolled behind the tab bar is marked `behind the tab bar`
+  and is not tapped either, because a tap there opens a tab; one that shows
+  partly is tapped on the part that shows.
+- A screen that is not there yet is waited for with `sim_wait`, which looks
+  for a label for up to 50 seconds, and not with a guess at how long the app
+  needs. A tap by label waits by itself for about 10 seconds when nothing
+  has that label yet, so the tap after a tap needs no wait in between.
+- `sim_logs` gives what the app wrote with `print`, and its `NSLog` and
+  `Logger` messages, as it writes them. A message the system repeats at
+  every key is given once, with how often. A picture of a simulator whose app
+  has stopped says so, and so does `sim_status`. For a crash `sim_logs`
+  gives the fatal error's
+  own line at once, and the place in the code from macOS's crash report when
+  that has been written: within a minute on an idle Mac, and after five
+  minutes for the first crash of one session that was measured.
+- A small Mac drops out for up to a minute at a time. What only looks (a
+  picture, a list, the logs) is asked again by itself for 12 seconds. A tap,
+  a swipe or text is sent once and never again by itself, and the answer
+  says which of two things is the case: it "was not sent and nothing has
+  changed", or it "may or may not have happened", with the advice to look
+  before sending it again.
 - After a build the agent gets a small copy of the screenshot, which the build
   workflow makes. A project created with an earlier version has no such step:
   there the agent gets the full screenshot when it is under 1.5 MB, and

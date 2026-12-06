@@ -212,7 +212,7 @@ pub fn list() -> Value {
         tool(
             "sim_elements",
             "List what is on the screen",
-            "Lists what the app shows, by name: each button, field, switch, tab and piece of text, with what it holds and where to tap it in the newest screenshot's pixels. Use it to find where to tap without guessing from a picture, and to check that a screen has arrived before acting on it. It reads what the app tells iOS accessibility, so something the app only draws is not listed; sim_screenshot shows that. A button that cannot be used at the moment is not always marked as disabled.",
+            "Lists what the app shows, by name: each button, field, switch, tab and piece of text, with what it holds and where to tap it in the newest screenshot's pixels. Use it to find where to tap without guessing from a picture, and to check that a screen has arrived before acting on it. It reads what the app tells iOS accessibility, so something the app only draws is not listed; sim_screenshot shows that. An element marked as behind the tab bar cannot be tapped where it is: swipe the list up first.",
             json!({}),
             &[],
             true,
@@ -740,6 +740,14 @@ impl Tools {
             Some(label) => {
                 let seen = screen.elements()?;
                 let element = seen.named(label)?;
+                if element.covered {
+                    bail!(
+                        "{} lies behind the tab bar, where a tap would open a tab instead. Swipe the \
+                         list up first, with sim_swipe from the middle of the screen to a third from \
+                         its top, and tap it then.",
+                        element.name()
+                    );
+                }
                 screen.tap(element.x, element.y)?;
                 format!("Tapped {} at ({}, {}).", element.name(), element.x, element.y)
             }

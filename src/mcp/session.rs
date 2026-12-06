@@ -422,6 +422,8 @@ pub struct Element {
     pub disabled: bool,
     pub selected: bool,
     pub focused: bool,
+    /// Whether it lies behind the tab bar, where a tap lands on the bar.
+    pub covered: bool,
 }
 
 impl Element {
@@ -455,6 +457,7 @@ impl Element {
             (self.selected, "selected"),
             (self.focused, "has the keyboard"),
             (self.disabled, "disabled"),
+            (self.covered, "behind the tab bar"),
         ] {
             if set {
                 line.push_str(&format!(", {word}"));
@@ -498,9 +501,10 @@ impl Elements {
 
     /// The one element that `label` names. Capitals do not matter. A name
     /// that is only part of a label will do when no label is that name
-    /// exactly. When it fits several elements, one that can be used is
-    /// taken before one that cannot, and one made to be touched before one
-    /// that is only read, such as a text or a heading. A name that still
+    /// exactly. When it fits several elements, one that can be reached is
+    /// taken before one behind the tab bar, one that can be used before one
+    /// that cannot, and one made to be touched before one that is only
+    /// read, such as a text or a heading. A name that still
     /// fits several is refused, since a tap on the wrong one cannot be
     /// taken back.
     pub fn named(&self, label: &str) -> Result<&Element> {
@@ -515,7 +519,8 @@ impl Elements {
                 self.describe()
             );
         }
-        let narrowings: [fn(&Element) -> bool; 2] = [
+        let narrowings: [fn(&Element) -> bool; 3] = [
+            |element| !element.covered,
             |element| !element.disabled,
             |element| !matches!(element.kind.as_str(), "text" | "image" | "heading" | "element"),
         ];
@@ -811,6 +816,7 @@ impl Screen {
                     disabled: element["disabled"] == true,
                     selected: element["selected"] == true,
                     focused: element["focused"] == true,
+                    covered: element["covered"] == true,
                 })
             })
             .collect();
@@ -973,7 +979,8 @@ mod tests {
                             {"kind":"switch","label":"Clouds","value":"1","x":0.1,"y":0.1,"width":0.8,"height":0.05,"touch_x":0.8,"touch_y":0.125},
                             {"kind":"text field","label":"","value":"Email","x":0.1,"y":0.5,"width":0.8,"height":0.05,"focused":true},
                             {"kind":"button","label":"Sign in","value":"","x":0.25,"y":0.5,"width":0.5,"height":0.1,"disabled":true},
-                            {"kind":"button","label":"broken","value":"","x":"left","y":0.5,"width":0.5,"height":0.1}
+                            {"kind":"button","label":"broken","value":"","x":"left","y":0.5,"width":0.5,"height":0.1},
+                            {"kind":"button","label":"update","value":"","x":0.1,"y":0.9,"width":0.8,"height":0.06,"covered":true}
                         ],"more":true}"#
                             .to_string(),
                     ))
@@ -1086,7 +1093,11 @@ mod tests {
         assert_eq!(seen.picture, (400, 800));
         assert!(seen.more);
         // The one whose position could not be read is left out.
-        assert_eq!(seen.elements.len(), 3);
+        assert_eq!(seen.elements.len(), 4);
+        assert_eq!(
+            seen.elements[3].describe(),
+            "button \"update\" at (200, 744), 320 by 48, behind the tab bar"
+        );
 
         let button = &seen.elements[2];
         assert_eq!((button.x, button.y, button.width, button.height), (200.0, 440.0, 200.0, 80.0));
@@ -1262,6 +1273,7 @@ mod tests {
             disabled: false,
             selected: false,
             focused: false,
+            covered: false,
         }
     }
 
@@ -1291,6 +1303,15 @@ mod tests {
             element("button", "Cancel", ""),
             element("heading", "Commands", ""),
             element("tab", "Commands", ""),
+            Element {
+                covered: true,
+                ..element("button", "update", "")
+            },
+            element("text", "update", ""),
+            Element {
+                covered: true,
+                ..element("button", "doctor", "")
+            },
         ]);
         // The whole name before a part of it, and the button before the text.
         assert_eq!(seen.named("sign in").unwrap(), &seen.elements[1]);
@@ -1303,6 +1324,12 @@ mod tests {
         assert_eq!(seen.named("Delete").unwrap(), &seen.elements[6]);
         // The tab, not the heading of the screen it opens.
         assert_eq!(seen.named("commands").unwrap(), &seen.elements[10]);
+        // The one that can be reached, even if it is only a text, before
+        // the one behind the tab bar. One that is only there is still found.
+        assert_eq!(seen.named("update").unwrap(), &seen.elements[12]);
+        let behind = seen.named("doctor").unwrap();
+        assert!(behind.covered);
+        assert!(behind.describe().ends_with(", behind the tab bar"), "{}", behind.describe());
 
         let several = seen.named("Cancel").unwrap_err().to_string();
         assert!(several.contains("fits 2 things"), "{several}");

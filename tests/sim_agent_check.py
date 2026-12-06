@@ -216,6 +216,52 @@ assert tabs == [
     ("search field", "", "build, sim, doctor", False),
 ], tabs
 
+# A list goes on behind the tab bar. A row whose middle is on the bar is
+# touched in the part of it that shows above the bar, when that is enough;
+# one that shows too little, or lies below the bar's top, is said to be
+# covered. Rows higher up, and the tabs, are left as they are. The numbers
+# are a session's: a touch on the middle of "update" opened a tab.
+rows = [
+    seen(3, "AXButton", "", "build", "", (632, 800, 334, 61)),
+    seen(3, "AXButton", "", "update", "", (632, 922.5, 334, 61)),
+    seen(3, "AXButton", "", "doctor", "", (632, 940, 334, 61)),
+    seen(3, "AXButton", "", "logs", "", (632, 1001, 334, 61)),
+]
+window.read_window = reading([{"elements": chrome + bar + rows + after, "cut": False}])
+found = {e["label"]: e for e in window.elements()["elements"] if e["kind"] in ("button", "tab")}
+assert "touch_y" not in found["build"] and "covered" not in found["build"], found["build"]
+update = found["update"]
+assert "covered" not in update, update
+# In the picture's pixels: above 871, where the bar began, with room to spare.
+assert 846 < update["touch_y"] * 971 < 862, update["touch_y"] * 971
+assert abs(update["touch_x"] * 455 - 227) < 1.5, update
+assert found["doctor"].get("covered") is True and "touch_y" not in found["doctor"], found["doctor"]
+assert found["logs"].get("covered") is True, found["logs"]
+assert "covered" not in found["Today"] and "touch_y" not in found["Today"], found["Today"]
+# On a slow Mac the list is cut short for time, and the tabs, which come
+# last, are what is left out. The bar of the last whole list is gone by then:
+# in a session a row was tapped through to the bar this way.
+window.read_window = reading([{"elements": chrome + rows + after, "cut": True}])
+found = {e["label"]: e for e in window.elements()["elements"]}
+assert 846 < found["update"]["touch_y"] * 971 < 862 and found["doctor"].get("covered") is True, found
+# A whole list without tabs is a screen without a bar, and is believed.
+window.read_window = reading([{"elements": chrome + rows + after, "cut": False}])
+found = {e["label"]: e for e in window.elements()["elements"]}
+assert "touch_y" not in found["update"] and "covered" not in found["doctor"], found
+window.read_window = reading([{"elements": chrome + rows + after, "cut": True}])
+found = {e["label"]: e for e in window.elements()["elements"]}
+assert "touch_y" not in found["update"] and "covered" not in found["doctor"], found
+# One tab is no bar, and neither are tabs at the top of the screen.
+lone = [{"kind": "tab", "label": "A", "x": 0, "y": 0.9, "width": 0.2, "height": 0.05},
+        {"kind": "button", "label": "B", "x": 0, "y": 0.9, "width": 0.2, "height": 0.05}]
+agent.under_the_tab_bar(lone, screen)
+assert "covered" not in lone[1], lone
+high = [{"kind": "tab", "label": "A", "x": 0, "y": 0.1, "width": 0.2, "height": 0.05},
+        {"kind": "tab", "label": "B", "x": 0.2, "y": 0.1, "width": 0.2, "height": 0.05},
+        {"kind": "button", "label": "C", "x": 0, "y": 0.5, "width": 0.2, "height": 0.05}]
+agent.under_the_tab_bar(high, screen)
+assert "covered" not in high[2] and "touch_y" not in high[2], high
+
 # A field says what it asks for apart from what it holds. Empty, it holds
 # nothing; filled, it still goes by what it asks for. A button that cannot be
 # used says so with a 0.

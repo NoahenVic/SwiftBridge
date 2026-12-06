@@ -107,6 +107,12 @@ ELEMENTS_START = 90
 # The Simulator's own view of the device runs a little behind the device.
 # Asked right after a touch, it still describes the screen from before.
 ELEMENTS_SETTLE = 2.0
+# A tab bar takes touches a little beyond its tabs: by this part of a tab's
+# height. In a session the bar began 4 points above tabs that were 54 high.
+TAB_BAR_MARGIN = 0.15
+# How much of an element has to show above a tab bar for a touch there to be
+# safe, as a part of a tab's height.
+TAB_BAR_SHOWING = 0.4
 # Kinds of element that are worth listing even without a name, because they
 # can be touched.
 TOUCHED = {
@@ -457,6 +463,47 @@ def listing(kind, name, value, box, bounds, touch=None, disabled=False, selected
     return entry
 
 
+def under_the_tab_bar(listed, bounds, known=None):
+    """Looks after what lies behind a tab bar at the bottom of the screen. A
+    list scrolls on behind the bar, and a touch on the middle of a row there
+    lands on the bar: a tab is opened and the row is not.
+
+    An element of which enough shows above the bar is touched there. One of
+    which too little shows is marked as covered. `bounds` is the screen's
+    (left, top, right, bottom), in the unit the elements are listed in.
+
+    Returns where the bar begins and how tall its tabs are, or nothing when
+    the list has no bar. `known` is such an answer from an earlier list, to
+    go by when this one has no tabs: a list that was cut short for time
+    leaves out what comes last, and the tabs do."""
+    tabs = [entry for entry in listed if entry["kind"] == "tab"]
+    if len(tabs) >= 2:
+        top, bottom = min(tab["y"] for tab in tabs), max(tab["y"] + tab["height"] for tab in tabs)
+        if (top + bottom) / 2 < (bounds[1] + bounds[3]) / 2:
+            return None  # a bar at the top covers nothing that scrolls behind it
+        tall = bottom - top
+        edge = top - tall * TAB_BAR_MARGIN
+    elif known and not tabs:
+        edge, tall = known
+    else:
+        return None
+    # The bar is as wide as the screen, whatever it draws of itself, and
+    # nothing below it can be touched either.
+    for entry in listed:
+        if entry["kind"] == "tab":
+            continue
+        x = entry.get("touch_x", entry["x"] + entry["width"] / 2)
+        y = entry.get("touch_y", entry["y"] + entry["height"] / 2)
+        if y < edge:
+            continue
+        showing = edge - entry["y"]
+        if showing >= tall * TAB_BAR_SHOWING:
+            entry["touch_x"], entry["touch_y"] = round(x, 4), round(entry["y"] + showing / 2, 4)
+        else:
+            entry["covered"] = True
+    return edge, tall
+
+
 class NotYet(Exception):
     """The device has not started describing its screen."""
 
@@ -512,6 +559,9 @@ class Window:
         # When it was first asked to, and when the simulator was last touched.
         self.asked_at = None
         self.touched_at = 0.0
+        # Where the tab bar began in the last whole list of the screen, and
+        # how tall its tabs were, when it had one.
+        self.bar = None
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -722,7 +772,13 @@ class Window:
             )
             if entry:
                 listed.append(entry)
-        found = {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
+        # A list that was cut short may have lost its tabs, which come
+        # last. The bar of the last whole list is gone by then.
+        cut = bool(seen.get("cut"))
+        bar = under_the_tab_bar(listed, (left, top, left + width, top + height), self.bar if cut else None)
+        if not cut:
+            self.bar = bar
+        found = {"elements": listed[:MAX_ELEMENTS], "more": cut or len(listed) > MAX_ELEMENTS}
         if silent_for is not None:
             # Nothing is listed, and whether that is the screen or the device
             # cannot be told from here.
@@ -968,6 +1024,7 @@ class WebDriver:
                 walk(child, depth + 1)
 
         walk(tree, 0)
+        under_the_tab_bar(listed, (0, 0, self.width, self.height))
         return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
 
     def live(self, message):

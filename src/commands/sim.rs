@@ -66,6 +66,11 @@ const SLOW_AFTER: Duration = Duration::from_secs(8);
 /// What the viewer page is answered when the Mac did not answer. The page
 /// takes it to mean "out of reach for now", and keeps asking.
 pub(crate) const AWAY: u16 = 504;
+/// The header in which the Mac says, along with a picture, that the app is
+/// no longer running.
+pub(crate) const APP_HEADER: &str = "X-App";
+/// What that header holds then.
+pub(crate) const APP_STOPPED: &str = "stopped";
 /// How the line that says where the viewer is begins. `swiftbridge mcp` runs
 /// this command and reads the address from that line.
 const VIEWER_LABEL: &str = "Viewer  ";
@@ -438,10 +443,12 @@ fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Upd
 
     let detail = style(rebuilt.what()).dim();
     if rebuilt.errors.is_empty() {
-        let _ = tell.send(Update::Line(ui::ok_line(format!(
-            "App updated in {}  {detail}",
-            ui::duration(rebuilt.seconds),
-        ))));
+        let what = match (rebuilt.built, rebuilt.restarted) {
+            (true, _) => format!("App updated in {}", ui::duration(rebuilt.seconds)),
+            (false, true) => "The app had stopped and was started again".to_string(),
+            (false, false) => "Nothing had changed".to_string(),
+        };
+        let _ = tell.send(Update::Line(ui::ok_line(format!("{what}  {detail}"))));
         return Ok(true);
     }
     let _ = tell.send(Update::Line(ui::fail_line(format!(
@@ -466,12 +473,19 @@ pub(crate) struct Rebuilt {
     /// How much of that went into committing the changes, pushing them and
     /// reaching the Mac. The rest was the Mac building and starting the app.
     pub(crate) sending: u64,
+    /// Whether the Mac built the app. It does not when the code it was
+    /// asked to build is the code that is installed.
+    pub(crate) built: bool,
+    /// Whether the app had stopped and was started again as it was.
+    pub(crate) restarted: bool,
 }
 
 impl Rebuilt {
     /// What was built, as in "2 files changed · main@1a2b3c4".
     pub(crate) fn what(&self) -> String {
         let files = match self.changed {
+            // Built all the same, from commits that were made before.
+            0 => "nothing new to commit".to_string(),
             1 => "1 file changed".to_string(),
             n => format!("{n} files changed"),
         };
@@ -551,6 +565,8 @@ pub(crate) fn send_changes(
         .as_array()
         .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
+    // A Mac that does not say what it did built whenever something changed.
+    let did = report["did"].as_str();
     Ok(Some(Rebuilt {
         branch,
         sha,
@@ -558,6 +574,8 @@ pub(crate) fn send_changes(
         errors,
         seconds: began.elapsed().as_secs(),
         sending,
+        built: did.map_or(changed > 0, |did| did == "built"),
+        restarted: did == Some("started"),
     }))
 }
 
@@ -663,6 +681,9 @@ pub(crate) struct Reply {
     pub(crate) status: u16,
     pub(crate) kind: String,
     pub(crate) frame: Option<String>,
+    /// What the Mac says of the app along with a picture: "stopped" when
+    /// it is no longer running.
+    pub(crate) app: Option<String>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -736,6 +757,7 @@ impl Remote {
             bail!("the simulator is not reachable: the tunnel has lost it (status {status})")
         }
         let frame = response.header("X-Frame").map(str::to_string);
+        let app = response.header(APP_HEADER).map(str::to_string);
         let mut body = Vec::new();
         response
             .into_reader()
@@ -746,6 +768,7 @@ impl Remote {
             status,
             kind,
             frame,
+            app,
             body,
         })
     }
@@ -877,6 +900,10 @@ fn header(name: &str, value: &str) -> Header {
 }
 
 fn send(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Option<Header>) {
+    send_with(request, status, kind, body, extra.into_iter().collect());
+}
+
+fn send_with(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Vec<Header>) {
     let kind = if kind.is_empty() {
         "application/octet-stream"
     } else {
@@ -886,7 +913,7 @@ fn send(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Option<
         .with_status_code(status)
         .with_header(header("Content-Type", kind))
         .with_header(header("Cache-Control", "no-store"));
-    if let Some(extra) = extra {
+    for extra in extra {
         response = response.with_header(extra);
     }
     let _ = request.respond(response);
@@ -919,6 +946,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
         (Method::Get, "input") => return relay_input(request, viewer),
         (Method::Get, "info") => viewer.remote.get("/info"),
         (Method::Get, "elements") => viewer.remote.get("/elements"),
+        (Method::Get, "logs") => viewer.remote.get("/logs"),
         (Method::Get, "frame") => {
             let after: u64 = query
                 .strip_prefix("after=")
@@ -949,8 +977,11 @@ fn handle(mut request: Request, viewer: &Viewer) {
     viewer.heard(reply.is_ok());
     match reply {
         Ok(reply) => {
-            let frame = reply.frame.map(|number| header("X-Frame", &number));
-            send(request, reply.status, &reply.kind, reply.body, frame);
+            let extra = [("X-Frame", reply.frame), (APP_HEADER, reply.app)]
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|value| header(name, &value)))
+                .collect();
+            send_with(request, reply.status, &reply.kind, reply.body, extra);
         }
         Err(_) => send(
             request,
@@ -1145,8 +1176,12 @@ mod tests {
             errors: Vec::new(),
             seconds: 12,
             sending: 3,
+            built: true,
+            restarted: false,
         };
         assert_eq!(rebuilt.what(), "1 file changed \u{b7} main@1a2b3c4");
+        rebuilt.changed = 0;
+        assert_eq!(rebuilt.what(), "nothing new to commit \u{b7} main@1a2b3c4");
         rebuilt.changed = 3;
         assert_eq!(rebuilt.what(), "3 files changed \u{b7} main@1a2b3c4");
     }

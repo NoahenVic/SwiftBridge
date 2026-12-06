@@ -26,6 +26,15 @@ const DEFAULT_WAIT_FOR: f64 = 15.0;
 const LONGEST_WAIT_FOR: f64 = 50.0;
 /// The most text typed by one call.
 const LONGEST_TEXT: usize = 2000;
+/// How many lines of what the app printed `sim_logs` gives, when it is not
+/// told, and at most.
+const DEFAULT_LOG_LINES: f64 = 40.0;
+const MOST_LOG_LINES: f64 = 200.0;
+/// What is said with a picture, or with the session's state, when the app
+/// in it is no longer running.
+const APP_STOPPED: &str = "The app is not running: it stopped or crashed, so the simulator shows \
+what is left without it. sim_logs says what it printed and why it stopped. sim_reload starts it \
+again, with your changes when there are any.";
 /// What a new app can start as: the names `swiftbridge create --template` takes.
 const TEMPLATES: [&str; 2] = ["swiftui", "demo"];
 
@@ -35,7 +44,9 @@ on GitHub's macOS runners. Use `build` to check that a project compiles; it retu
 app in the iOS Simulator. To try the app out, open one live session with `sim_start` and keep using it: \
 look with `sim_screenshot`, or with `sim_elements`, which lists what is on the screen by name and \
 where; act with `sim_tap`, `sim_swipe`, `sim_type` and `sim_press`; when a screen takes a moment \
-to arrive, `sim_wait` waits for an element by its label instead of guessing how long. After \
+to arrive, `sim_wait` waits for an element by its label instead of guessing how long. When the \
+app misbehaves or is gone from the screen, `sim_logs` gives what it printed and, after a crash, why and \
+where it crashed. After \
 editing the app's source call `sim_reload`, which rebuilds the app inside the open session in a quarter of \
 a minute to two minutes, depending on the Mac and on how much changed. \
 A session takes 5 to 10 minutes to start, so do not open a new one for every change. \
@@ -231,6 +242,17 @@ pub fn list() -> Value {
             true,
         ),
         tool(
+            "sim_logs",
+            "Read what the app printed",
+            "Gives what the app has printed since it was last started (print, NSLog and its log messages), whether it is still running, and after a crash why and where it crashed: the kind of crash, the message of a fatal error, and the calls it was in. Use it when the app misbehaves, shows the home screen instead of itself, or stops right after a rebuild.",
+            json!({
+                "lines": { "type": "number", "description": "How many of the last lines to give, of what it printed and of what it wrote as errors, from 1 to 200. 40 when left out." },
+                "containing": { "type": "string", "description": "Give only the lines that have these words in them, whatever their capitals. The system writes messages of its own among the app's errors, so use this to find the app's: a word from the message, or the category of its Logger." },
+            }),
+            &[],
+            true,
+        ),
+        tool(
             "sim_tap",
             "Tap",
             "Taps the simulator's screen: at a position taken from the newest screenshot, or on the element that `label` names. Give `x` and `y`, or `label`.",
@@ -413,6 +435,7 @@ impl Tools {
             "sim_screenshot" => self.sim_screenshot(),
             "sim_elements" => self.sim_elements(),
             "sim_wait" => self.sim_wait(args, call),
+            "sim_logs" => self.sim_logs(args),
             "sim_tap" => self.sim_tap(args),
             "sim_swipe" => self.sim_swipe(args),
             "sim_type" => self.sim_type(args),
@@ -656,14 +679,20 @@ impl Tools {
                 Answer::failed(format!("{text}{}", advice(&session.progress())))
             }
             Phase::Live if look => Self::looking(session, text),
+            // Describing the session has asked the Mac whether the app runs.
+            Phase::Live if session.screen().is_ok_and(|screen| screen.app_stopped()) => {
+                Answer::ok(format!("{text}\n{APP_STOPPED}"))
+            }
             _ => Answer::ok(text),
         }
     }
 
     /// An answer with a picture of the screen as it is now.
     fn looking(session: &Session, text: String) -> Answer {
-        match session.screen().and_then(|screen| screen.look()) {
-            Ok(picture) => Answer::ok(text).showing(picture),
+        match session.screen().and_then(|screen| screen.look().map(|picture| (picture, screen.app_stopped()))) {
+            // The Mac says along with the picture when the app is gone from it.
+            Ok((picture, true)) => Answer::ok(format!("{text}\n{APP_STOPPED}")).showing(picture),
+            Ok((picture, false)) => Answer::ok(text).showing(picture),
             Err(err) => Answer::ok(format!("{text}\nNo screenshot could be taken just now: {err}")),
         }
     }
@@ -731,6 +760,13 @@ impl Tools {
         } else {
             Answer::ok(what)
         })
+    }
+
+    fn sim_logs(&self, args: &Value) -> Result<Answer> {
+        let session = self.open_session()?;
+        let lines = args["lines"].as_f64().unwrap_or(DEFAULT_LOG_LINES).clamp(1.0, MOST_LOG_LINES) as usize;
+        let log = session.screen()?.logs()?;
+        Ok(Answer::ok(log.describe(lines, text(args, "containing"))))
     }
 
     fn sim_tap(&self, args: &Value) -> Result<Answer> {
@@ -928,6 +964,7 @@ mod tests {
             "sim_screenshot",
             "sim_elements",
             "sim_wait",
+            "sim_logs",
             "sim_tap",
             "sim_swipe",
             "sim_type",

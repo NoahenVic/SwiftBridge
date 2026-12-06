@@ -38,6 +38,17 @@ const WAKE_LIMIT: Duration = Duration::from_secs(40);
 const LAUNCH: Duration = Duration::from_millis(2500);
 /// The longest a rebuilt app is waited for to show something.
 const APP_SHOWS: Duration = Duration::from_secs(12);
+/// The longest macOS's report of a crash is waited for, once the app is
+/// known to have stopped.
+const CRASH_REPORT: Duration = Duration::from_secs(8);
+/// How many lines of what the app printed are passed on with the news that
+/// it stopped right after it was started.
+const STOPPED_LINES: usize = 20;
+/// The longest a line of what the app printed is passed on as, in characters.
+const LONGEST_LINE: usize = 400;
+/// What the Mac hands out of what the app printed: the end of it, of this
+/// many bytes at most.
+const MOST_KEPT: usize = 60_000;
 /// What the session is doing between opening and being handed out.
 const WAKING: &str = "Get ready to name what is on the screen";
 
@@ -63,7 +74,9 @@ pub struct Session {
 enum Rebuild {
     Never,
     Running { since: Instant, doing: String },
-    Done(Rebuilt),
+    /// Done, with what the app left behind when it stopped right after it
+    /// was started.
+    Done(Rebuilt, Option<AppLog>),
     Failed(String),
 }
 
@@ -189,11 +202,10 @@ impl Session {
             Phase::Live => {
                 let mut text = "The simulator is live".to_string();
                 if let Some(screen) = self.screen.get() {
-                    // Right after the session opens, the Mac has not been
-                    // asked about itself yet.
-                    if !lock(&screen.facts).known {
-                        let _ = screen.learn();
-                    }
+                    // The Mac is asked about itself: right after the session
+                    // opens it has not been yet, and whether the app still
+                    // runs is only known as of the last time.
+                    let _ = screen.learn();
                     let facts = lock(&screen.facts);
                     if !facts.device.is_empty() {
                         text.push_str(&format!(": {}", facts.device));
@@ -250,13 +262,18 @@ impl Session {
             };
             let result = sim::send_changes(&session.dir, &screen, &going, &doing);
             // The new app has been started, which is not yet an app that
-            // shows its screen: a picture taken now is of a white one.
-            if matches!(&result, Ok(Some(rebuilt)) if rebuilt.errors.is_empty() && rebuilt.changed > 0) {
+            // shows its screen: a picture taken now is of a white one. Nor
+            // is it an app that stays: one that crashes as it starts is
+            // gone by the time its screen would have shown.
+            let mut stopped = None;
+            if matches!(&result, Ok(Some(rebuilt)) if rebuilt.errors.is_empty() && (rebuilt.built || rebuilt.restarted))
+            {
                 doing("Waiting for the app to show its screen");
                 screen.wait_for_app(&going);
+                stopped = screen.stopped_after_start(&going);
             }
             *lock(&session.rebuild) = match result {
-                Ok(Some(rebuilt)) => Rebuild::Done(rebuilt),
+                Ok(Some(rebuilt)) => Rebuild::Done(rebuilt, stopped),
                 Ok(None) => Rebuild::Failed("the session ended before the rebuild was done".to_string()),
                 Err(err) => Rebuild::Failed(ui::plain(&err)),
             };
@@ -280,14 +297,30 @@ impl Session {
                 ),
                 false,
             ),
-            Rebuild::Done(rebuilt) if rebuilt.errors.is_empty() && rebuilt.changed == 0 => (
+            Rebuild::Done(rebuilt, Some(left)) if rebuilt.errors.is_empty() => (
+                format!(
+                    "{}, but the app stopped right after it was started ({}).\n{}",
+                    if rebuilt.built { "The change built" } else { "The app was started again" },
+                    rebuilt.what(),
+                    left.describe(STOPPED_LINES, None)
+                ),
+                true,
+            ),
+            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() && rebuilt.restarted => (
+                format!(
+                    "No files had changed. The app had stopped, and was started again ({}@{}).",
+                    rebuilt.branch, rebuilt.sha
+                ),
+                false,
+            ),
+            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() && !rebuilt.built => (
                 format!(
                     "No files had changed. The simulator runs {}@{}.",
                     rebuilt.branch, rebuilt.sha
                 ),
                 false,
             ),
-            Rebuild::Done(rebuilt) if rebuilt.errors.is_empty() => (
+            Rebuild::Done(rebuilt, _) if rebuilt.errors.is_empty() => (
                 format!(
                     "The app was rebuilt and started again in {}: {} to send the change, {} for the Mac \
                      to build and start it ({}).",
@@ -298,7 +331,7 @@ impl Session {
                 ),
                 false,
             ),
-            Rebuild::Done(rebuilt) => (
+            Rebuild::Done(rebuilt, _) => (
                 format!(
                     "The change did not build ({}). The app from before is still running.\n{}",
                     rebuilt.what(),
@@ -566,6 +599,132 @@ impl Elements {
     }
 }
 
+/// What the app has printed, and why it stopped when it has.
+pub struct AppLog {
+    /// Whether the app runs, when the Mac could tell.
+    pub running: Option<bool>,
+    /// Whether what it prints is kept. It is for an app that the session
+    /// started, and not for one started by a tap on its icon.
+    pub watched: bool,
+    /// The end of what it printed.
+    pub output: String,
+    /// The end of what it wrote as errors, its log messages among them.
+    pub errors: String,
+    pub crash: Option<Crash>,
+}
+
+/// macOS's report of the app stopping, in short.
+pub struct Crash {
+    /// The kind of stop, as in "EXC_BREAKPOINT SIGTRAP".
+    pub kind: String,
+    /// What the app said as it stopped, such as a fatal error's message.
+    pub said: Vec<String>,
+    /// Where it was, the newest call first.
+    pub frames: Vec<String>,
+    /// When, as the report writes it.
+    pub at: String,
+}
+
+impl AppLog {
+    /// Everything in words, with the last `lines` lines of what was
+    /// printed: of all of it, or of the lines that have `containing` in
+    /// them, whatever its capitals.
+    pub fn describe(&self, lines: usize, containing: Option<&str>) -> String {
+        let containing = containing.map(str::trim).filter(|words| !words.is_empty());
+        let with = containing.map(|words| format!(" with \"{words}\" in it")).unwrap_or_default();
+        let mut text = match self.running {
+            Some(true) => "The app is running.",
+            Some(false) => "The app is not running: it stopped or crashed.",
+            None => "Whether the app is running could not be told.",
+        }
+        .to_string();
+        if let Some(crash) = &self.crash {
+            let again = if self.running == Some(true) { ", and was started again since" } else { "" };
+            let kind = if crash.kind.is_empty() { "the report does not say how" } else { crash.kind.as_str() };
+            let at = if crash.at.is_empty() { String::new() } else { format!(" at {}", crash.at) };
+            text.push_str(&format!("\nIt crashed{at}{again}: {kind}."));
+            if !crash.said.is_empty() {
+                text.push_str(&format!("\n{}", indented(&crash.said)));
+            }
+            if !crash.frames.is_empty() {
+                text.push_str(&format!(
+                    "\nWhere it was, the newest call first:\n{}",
+                    indented(&crash.frames)
+                ));
+            }
+        } else if self.running == Some(false) {
+            // Seen in sessions: the first report came 5 minutes after the
+            // crash, with the Mac out of reach for half a minute of that,
+            // and the next one after 16 seconds.
+            text.push_str(
+                "\nIf it crashed, macOS has not written its report of that yet, which says where in \
+                 the code it was. The first one in a session can take 5 minutes, later ones less \
+                 than half a minute: ask again then. A fatal error's own message is in what the \
+                 app wrote as errors, below.",
+            );
+        }
+        let (printed, of) = last_lines(&self.output, lines, containing);
+        match printed.len() {
+            0 => text.push_str(&format!("\nIt has printed nothing{with}.")),
+            shown => text.push_str(&format!(
+                "\nWhat it printed{with} ({}):\n{}",
+                counted(shown, of),
+                indented(&printed)
+            )),
+        }
+        let (errors, of) = last_lines(&self.errors, lines, containing);
+        if !errors.is_empty() {
+            text.push_str(&format!(
+                "\nWhat it wrote as errors{with}, its log messages among them ({}):\n{}",
+                counted(errors.len(), of),
+                indented(&errors)
+            ));
+        } else if containing.is_some() {
+            text.push_str(&format!("\nIt has written nothing as an error{with}."));
+        }
+        if !self.watched && self.running == Some(true) {
+            text.push_str(
+                "\nThe app was started from the home screen, and what it has printed since then is \
+                 not kept: the lines above are from before.",
+            );
+        }
+        text
+    }
+}
+
+/// The last `most` lines of a text that are not empty and have `containing`
+/// in them, each cut to a length that can be read, and whether the text had
+/// more of them.
+fn last_lines(text: &str, most: usize, containing: Option<&str>) -> (Vec<String>, bool) {
+    let wanted = containing.map(str::to_lowercase);
+    let all: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .filter(|line| wanted.as_ref().is_none_or(|wanted| line.to_lowercase().contains(wanted)))
+        .collect();
+    let from = all.len().saturating_sub(most);
+    let lines = all[from..]
+        .iter()
+        .map(|line| match line.char_indices().nth(LONGEST_LINE) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_string(),
+        })
+        .collect();
+    // The Mac hands out the end of a long text only, so the first line may
+    // itself be the rest of a longer one.
+    (lines, from > 0 || text.len() >= MOST_KEPT)
+}
+
+fn counted(shown: usize, of_more: bool) -> String {
+    match (shown, of_more) {
+        (1, false) => "1 line".to_string(),
+        (shown, false) => format!("{shown} lines"),
+        (1, true) => "the last line".to_string(),
+        (shown, true) => format!("the last {shown} lines"),
+    }
+}
+
 /// How a wait for an element ended.
 pub struct Waited {
     /// Whether what was waited for came about.
@@ -587,6 +746,8 @@ pub struct Screen {
     /// The size of the picture that positions are given in: the last one
     /// handed out.
     shown: Arc<Mutex<Option<(u32, u32)>>>,
+    /// Whether the app was no longer running the last time the Mac said.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Ask for Screen {
@@ -614,7 +775,14 @@ impl Screen {
                 .build(),
             facts: Arc::default(),
             shown: Arc::default(),
+            stopped: Arc::default(),
         }
+    }
+
+    /// Whether the app was no longer running the last time the Mac said: with
+    /// the newest picture, or when it was asked about itself.
+    pub fn app_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
     }
 
     fn address(&self, path: &str) -> String {
@@ -632,6 +800,7 @@ impl Screen {
         let status = response.status();
         let kind = response.content_type().to_string();
         let frame = response.header("X-Frame").map(str::to_string);
+        let app = response.header(sim::APP_HEADER).map(str::to_string);
         let mut body = Vec::new();
         response
             .into_reader()
@@ -642,6 +811,7 @@ impl Screen {
             status,
             kind,
             frame,
+            app,
             body,
         })
     }
@@ -681,6 +851,9 @@ impl Screen {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
+        if let Some(running) = info["app_running"].as_bool() {
+            self.stopped.store(!running, Ordering::Relaxed);
+        }
         let mut facts = lock(&self.facts);
         facts.known = true;
         facts.fractions = info["mode"] == "window";
@@ -718,6 +891,9 @@ impl Screen {
                     bail!("The simulator sent a picture that could not be read.");
                 };
                 *lock(&self.shown) = Some(size);
+                // The Mac says along with a picture when the app in it has stopped.
+                self.stopped
+                    .store(reply.app.as_deref() == Some(sim::APP_STOPPED), Ordering::Relaxed);
                 return Ok(picture);
             }
             if Instant::now() >= until {
@@ -881,6 +1057,64 @@ impl Screen {
         }
     }
 
+    /// What the app has printed, whether it runs, and why it stopped.
+    pub fn logs(&self) -> Result<AppLog> {
+        let reply = self.get("logs")?;
+        if reply.status == 404 {
+            bail!("This session cannot say what the app printed.");
+        }
+        let body = serde_json::from_slice::<Value>(&reply.body).ok();
+        if reply.status == 502 {
+            let why = body.as_ref().and_then(|body| body["error"].as_str()).unwrap_or("the Mac could not read it");
+            bail!("What the app printed could not be read: {why}. Try again in a moment.");
+        }
+        Self::accepted(Ok(reply))?;
+        let body = body.ok_or_else(|| anyhow!("what the app printed could not be read"))?;
+        let words = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let lines = |value: &Value| -> Vec<String> {
+            value
+                .as_array()
+                .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let crash = &body["crash"];
+        let log = AppLog {
+            running: body["running"].as_bool(),
+            watched: body["watched"].as_bool().unwrap_or(true),
+            output: words(&body["output"]),
+            errors: words(&body["errors"]),
+            crash: crash.is_object().then(|| Crash {
+                kind: words(&crash["kind"]),
+                said: lines(&crash["said"]),
+                frames: lines(&crash["frames"]),
+                at: words(&crash["at"]),
+            }),
+        };
+        if let Some(running) = log.running {
+            self.stopped.store(!running, Ordering::Relaxed);
+        }
+        Ok(log)
+    }
+
+    /// What the app left behind, when it has stopped by the time its first
+    /// screen should be there: an app that crashes as it starts. macOS
+    /// writes its report of a crash some seconds after it, so that is
+    /// waited for a little.
+    pub fn stopped_after_start(&self, going: &dyn Fn() -> bool) -> Option<AppLog> {
+        let mut left = self.logs().ok().filter(|log| log.running == Some(false))?;
+        let began = Instant::now();
+        while left.crash.is_none() && going() && began.elapsed() < CRASH_REPORT {
+            thread::sleep(Duration::from_secs(1));
+            match self.logs() {
+                Ok(log) if log.running == Some(false) => left = log,
+                // It runs after all, or the Mac did not say.
+                Ok(_) => return None,
+                Err(_) => break,
+            }
+        }
+        Some(left)
+    }
+
     pub fn tap(&self, x: f64, y: f64) -> Result<()> {
         let (x, y) = self.place(x, y)?;
         self.send("tap", &json!({ "x": x, "y": y }))
@@ -949,20 +1183,49 @@ mod tests {
                     Response::from_string(text)
                         .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
                 };
+                // In the mode "crashed" the app has stopped, and every answer says so.
+                let crashed = mode == "crashed";
                 let _ = if path == "info" {
                     request.respond(json(format!(
-                        r#"{{"mode":"{mode}","width":{},"height":{},"device":"iPhone 17 Pro",
-                            "runtime":"iOS 26.5","cores":3,"seconds_left":600}}"#,
-                        points.0, points.1
+                        r#"{{"mode":"{}","width":{},"height":{},"device":"iPhone 17 Pro",
+                            "runtime":"iOS 26.5","cores":3,"seconds_left":600,"app_running":{}}}"#,
+                        if crashed { "window" } else { mode },
+                        points.0,
+                        points.1,
+                        !crashed
                     )))
                 } else if let Some(after) = path.strip_prefix("frame?after=") {
                     // There is always a picture newer than the one named.
                     let number = after.parse::<u64>().unwrap() + 1;
+                    let mut picture = Response::from_data(jpeg(size.0, size.1))
+                        .with_header(Header::from_bytes("Content-Type", "image/jpeg").unwrap())
+                        .with_header(Header::from_bytes("X-Frame", number.to_string()).unwrap());
+                    if crashed {
+                        picture = picture.with_header(Header::from_bytes("X-App", "stopped").unwrap());
+                    }
+                    request.respond(picture)
+                } else if path == "logs" && crashed {
+                    request.respond(json(
+                        r#"{"running":false,"watched":true,
+                            "output":"Notes: 2 so far\nAdding a note called crash\n",
+                            "errors":"Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash\n",
+                            "crash":{"kind":"EXC_BREAKPOINT SIGTRAP","at":"2026-12-06 14:20:11.00 +0000",
+                                "said":["Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash"],
+                                "frames":["libswiftCore.dylib  _assertionFailure(_:_:file:line:flags:)",
+                                    "Skyline  NotesView.add() (NotesView.swift:41)"]}}"#
+                            .to_string(),
+                    ))
+                } else if path == "logs" && mode == "blind" {
                     request.respond(
-                        Response::from_data(jpeg(size.0, size.1))
-                            .with_header(Header::from_bytes("Content-Type", "image/jpeg").unwrap())
-                            .with_header(Header::from_bytes("X-Frame", number.to_string()).unwrap()),
+                        json(r#"{"error":"what the app printed could not be read"}"#.to_string()).with_status_code(502),
                     )
+                } else if path == "logs" && mode == "points" {
+                    // A session whose files are from before there was such a thing.
+                    request.respond(Response::from_string("not found").with_status_code(404))
+                } else if path == "logs" {
+                    request.respond(json(
+                        r#"{"running":true,"watched":true,"output":"","errors":"","crash":null}"#.to_string(),
+                    ))
                 } else if path == "elements" && mode == "waking" {
                     request.respond(
                         json(r#"{"error":"the device is not describing its screen yet"}"#.to_string()).with_status_code(503),
@@ -1259,6 +1522,122 @@ mod tests {
         assert!(empty.nothing().starts_with("Nothing on the screen has a name."));
         let unfound = empty.named("Sign in").unwrap_err().to_string();
         assert!(unfound.contains("Nothing on the screen has a name."), "{unfound}");
+    }
+
+    #[test]
+    fn what_the_app_printed_and_why_it_stopped_is_told_in_words() {
+        let (address, _) = viewer("crashed", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        assert!(!screen.app_stopped());
+        let log = screen.logs().unwrap();
+        assert_eq!(log.running, Some(false));
+        // Asking for what it printed is also learning that it has stopped.
+        assert!(screen.app_stopped());
+        let told = log.describe(40, None);
+        assert_eq!(
+            told,
+            "The app is not running: it stopped or crashed.\n\
+             It crashed at 2026-12-06 14:20:11.00 +0000: EXC_BREAKPOINT SIGTRAP.\n  \
+             Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash\n\
+             Where it was, the newest call first:\n  \
+             libswiftCore.dylib  _assertionFailure(_:_:file:line:flags:)\n  \
+             Skyline  NotesView.add() (NotesView.swift:41)\n\
+             What it printed (2 lines):\n  Notes: 2 so far\n  Adding a note called crash\n\
+             What it wrote as errors, its log messages among them (1 line):\n  \
+             Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash"
+        );
+        // Only the end of it, when less is asked for than there is.
+        let short = log.describe(1, None);
+        assert!(short.contains("What it printed (the last line):\n  Adding a note called crash\n"), "{short}");
+        assert!(!short.contains("2 so far"), "{short}");
+        // Only the lines with some words in them, whatever their capitals.
+        let some = log.describe(40, Some(" SO FAR "));
+        assert!(some.contains("What it printed with \"SO FAR\" in it (1 line):\n  Notes: 2 so far\n"), "{some}");
+        assert!(some.ends_with("It has written nothing as an error with \"SO FAR\" in it."), "{some}");
+        let none = log.describe(40, Some("zebra"));
+        assert!(none.contains("It has printed nothing with \"zebra\" in it."), "{none}");
+
+        // An app that runs and has said nothing.
+        let (address, _) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        assert_eq!(screen.logs().unwrap().describe(40, None), "The app is running.\nIt has printed nothing.");
+        assert!(!screen.app_stopped());
+        // One that was started from the home screen after a crash.
+        let again = AppLog {
+            running: Some(true),
+            watched: false,
+            output: "before\n".to_string(),
+            errors: String::new(),
+            crash: Some(Crash {
+                kind: String::new(),
+                said: Vec::new(),
+                frames: Vec::new(),
+                at: String::new(),
+            }),
+        }
+        .describe(40, None);
+        assert!(again.contains("It crashed, and was started again since: the report does not say how."), "{again}");
+        // One that has stopped, and of which macOS has written nothing yet.
+        let fresh = AppLog {
+            running: Some(false),
+            watched: true,
+            output: String::new(),
+            errors: "Skyline/NotesView.swift:41: Fatal error: no\n".to_string(),
+            crash: None,
+        }
+        .describe(40, None);
+        assert!(fresh.contains("has not written its report of that yet"), "{fresh}");
+        assert!(fresh.ends_with("(1 line):\n  Skyline/NotesView.swift:41: Fatal error: no"), "{fresh}");
+        assert!(again.ends_with("is not kept: the lines above are from before."), "{again}");
+
+        // A Mac that cannot read it, and a session from before it could.
+        let (address, _) = viewer("blind", (400, 800), (400, 800));
+        let unread = Screen::new(&address).logs().err().unwrap().to_string();
+        assert!(unread.contains("could not be read") && unread.contains("Try again"), "{unread}");
+        let (address, _) = viewer("points", (201, 437), (402, 874));
+        let old = Screen::new(&address).logs().err().unwrap().to_string();
+        assert_eq!(old, "This session cannot say what the app printed.");
+    }
+
+    #[test]
+    fn a_picture_of_a_stopped_app_says_so() {
+        let (address, _) = viewer("crashed", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        assert!(screen.app_stopped());
+        // And so does the Mac's description of itself.
+        let screen = Screen::new(&address);
+        screen.learn().unwrap();
+        assert!(screen.app_stopped());
+        // An app that crashed as it started is found gone, with its report.
+        let left = screen.stopped_after_start(&|| true).unwrap();
+        assert_eq!(left.crash.unwrap().kind, "EXC_BREAKPOINT SIGTRAP");
+
+        let (address, _) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        screen.look().unwrap();
+        screen.learn().unwrap();
+        assert!(!screen.app_stopped());
+        assert!(screen.stopped_after_start(&|| true).is_none());
+    }
+
+    #[test]
+    fn long_output_is_cut_to_its_last_lines() {
+        let (lines, more) = last_lines("one\n\n  two  \nthree\n", 2, None);
+        assert_eq!(lines, ["  two", "three"]);
+        assert!(more);
+        let (lines, more) = last_lines("one\ntwo\n", 5, None);
+        assert_eq!((lines.len(), more), (2, false));
+        let (lines, more) = last_lines("One\ntwo\nthree\n", 5, Some("O"));
+        assert_eq!((lines, more), (vec!["One".to_string(), "two".to_string()], false));
+        // What the Mac handed out was itself only the end.
+        let (_, more) = last_lines(&"x".repeat(MOST_KEPT), 5, None);
+        assert!(more);
+        let (lines, _) = last_lines(&"é".repeat(LONGEST_LINE + 10), 5, None);
+        assert_eq!(lines[0].chars().count(), LONGEST_LINE + 1);
+        assert!(lines[0].ends_with('…'));
+        assert_eq!(counted(1, false), "1 line");
+        assert_eq!(counted(3, true), "the last 3 lines");
     }
 
     fn element(kind: &str, label: &str, value: &str) -> Element {

@@ -8,7 +8,9 @@ Prints "ok" when everything holds. `cargo test` runs it (tests/agent.rs).
 """
 import importlib.util
 import json
+import os
 import sys
+import tempfile
 
 # The agent is loaded from the templates folder, which is to stay as it is.
 sys.dont_write_bytecode = True
@@ -282,6 +284,124 @@ assert told == [
     ("button", "Add", "", True),
     ("button", "Cancel", "", False),
 ], told
+
+# The app's process, from what starting it prints and from the device's jobs.
+assert agent.App.process("com.example.Skyline: 4321\n") == 4321
+assert agent.App.process("") is None and agent.App.process("no number here") is None
+jobs = """PID\tStatus\tLabel
+-\t0\tcom.apple.springboard.services
+911\t0\tUIKitApplication:com.example.Other[0a1b][rb-legacy]
+4400\t0\tUIKitApplication:com.example.Skyline[7f3c][rb-legacy]
+-\t9\tUIKitApplication:com.example.Gone[22aa][rb-legacy]
+"""
+assert agent.App.listed_as(jobs, "com.example.Skyline") == 4400
+assert agent.App.listed_as(jobs, "com.example.Gone") is None
+assert agent.App.listed_as(jobs, "com.example.Sky") is None
+
+# Whether the app runs. The process that was started is asked first, which
+# costs nothing; when it is gone the device is asked, and an app that runs
+# as another process, after a tap on its icon, is found and no longer said
+# to have its output kept.
+living, asked = {4321}, []
+agent.alive = lambda pid: pid in living
+app = agent.App()
+app.bundle, app.pid, app.watched = "com.example.Skyline", 4321, True
+app.ask_the_device = lambda: asked.append(1)
+assert app.running() is True and not asked
+living.clear()
+listing = [None]
+def ask():
+    asked.append(1)
+    app.listed, app.listed_at, app.listing = listing[0] is not None, clock[0], False
+    if listing[0]:
+        app.pid, app.watched = listing[0], False
+app.ask_the_device = ask
+assert app.running(wait=True) is False and len(asked) == 1
+# Asked again within a few seconds, the device is left alone.
+assert app.running(wait=True) is False and len(asked) == 1
+clock[0] += 6
+listing[0] = 4400
+living.add(4400)
+assert app.running(wait=True) is True and len(asked) == 2
+assert app.pid == 4400 and app.watched is False
+# An app whose process was never known goes by what the device lists.
+unknown = agent.App()
+unknown.bundle, unknown.pid = "com.example.Skyline", None
+unknown.ask_the_device = lambda: setattr(unknown, "listed", False)
+assert unknown.running(wait=True) is False
+unknown.listed = None
+unknown.ask_the_device = lambda: None
+unknown.listed_at = 0.0
+unknown.listing = False
+clock[0] += 6
+assert unknown.running(wait=True) is None
+
+# Why it stopped, from a crash report as macOS writes one: a line that says
+# whose it is, then the report.
+header = {"app_name": "Skyline", "timestamp": "2026-12-06 14:20:11.00 +0000", "bundleID": "com.example.Skyline",
+          "bug_type": "309"}
+report = {
+    "pid": 4321,
+    "exception": {"codes": "0x0000000000000001, 0x00000001a2b3c4d5", "type": "EXC_BREAKPOINT", "signal": "SIGTRAP"},
+    "termination": {"indicator": "Trace/BPT trap: 5", "namespace": "SIGNAL", "code": 5},
+    "asi": {"libswiftCore.dylib": ["Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash"]},
+    "faultingThread": 0,
+    "threads": [
+        {"triggered": True, "frames": [
+            {"imageOffset": 2103456, "symbol": "_assertionFailure(_:_:file:line:flags:)", "imageIndex": 1},
+            {"imageOffset": 18212, "symbol": "$s7Skyline9NotesViewV3addyyF", "imageIndex": 0,
+             "sourceFile": "NotesView.swift", "sourceLine": 41},
+            {"imageOffset": 77, "imageIndex": 9},
+        ]},
+        {"frames": [{"imageOffset": 1, "symbol": "mach_msg2_trap", "imageIndex": 2}]},
+    ],
+    "usedImages": [{"name": "Skyline"}, {"name": "libswiftCore.dylib"}, {"name": "libsystem_kernel.dylib"}],
+}
+agent.App.readable = staticmethod(lambda frames: frames)
+short = agent.App.in_short(header, report)
+assert short["kind"] == "EXC_BREAKPOINT SIGTRAP", short
+assert short["said"] == ["Skyline/NotesView.swift:41: Fatal error: A note cannot be called crash"], short
+assert short["frames"] == [
+    "libswiftCore.dylib  _assertionFailure(_:_:file:line:flags:)",
+    "Skyline  $s7Skyline9NotesViewV3addyyF (NotesView.swift:41)",
+    "?  0x4d",
+], short
+assert short["at"].startswith("2026-12-06 14:20:11")
+# The simulator's report leaves out what a fatal error said. That is in what
+# the app wrote as errors: once as it was written, once as a log message.
+errors = """2026-12-06 13:20:30.331751+0000 Skyline[17538:58072] [notes] there were 0 notes before this one
+Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash
+2026-12-06 13:20:30.342763+0000 Skyline[17538:58072] Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash
+"""
+assert agent.App.last_words(errors) == "Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash"
+assert agent.App.last_words("nothing of the kind\n") is None
+# A crash that says nothing of itself is known by its signal.
+assert agent.App.in_short(header, {"termination": {"indicator": "Killed: 9"}})["said"] == ["Killed: 9"]
+
+real_time = os.path.getmtime
+with tempfile.TemporaryDirectory() as folder:
+    def write(name, head, body):
+        with open(os.path.join(folder, name), "w", encoding="utf-8") as file:
+            file.write(json.dumps(head) + "\n" + json.dumps(body, indent=2))
+    write("Other-1.ips", dict(header, bundleID="com.example.Other"), report)
+    write("Skyline-1.ips", header, report)
+    with open(os.path.join(folder, "Skyline-2.ips"), "w") as file:
+        file.write("not a report")
+    with open(os.path.join(folder, "notes.txt"), "w") as file:
+        file.write("{}")
+    app.since = 0.0
+    found = app.crash(folder)
+    assert found and found["said"][0].endswith("A note cannot be called crash"), found
+    # A report from before the app was last started is not about this start.
+    app.since = real_time(os.path.join(folder, "Skyline-1.ips")) + 60
+    assert app.crash(folder) is None
+    # The end of what the app wrote, and nothing for a file that is not there.
+    out = os.path.join(folder, "app.out")
+    with open(out, "w", encoding="utf-8", newline="") as file:
+        file.write("first\n" + "x" * (agent.APP_TAIL * 5) + "\nlast line\n")
+    assert agent.App.tail(out).endswith("\nlast line\n") and len(agent.App.tail(out)) == agent.APP_TAIL
+    assert agent.App.tail(os.path.join(folder, "none")) == ""
+assert app.crash(os.path.join(tempfile.gettempdir(), "no-such-folder-here")) is None
 
 # A window without a device is an error, not an empty screen.
 window.read_window = lambda: {"elements": after, "cut": False}

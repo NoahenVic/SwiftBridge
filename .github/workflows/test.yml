@@ -72,3 +72,7 @@ jobs:
 
       - name: Check the agent
         run: SESSION_TOKEN=x python3 tests/sim_agent_check.py templates/sim_agent.py
+
+      # The session's tries for a tunnel, against a stand-in that refuses.
+      - name: Check the tunnel's tries
+        run: python3 tests/tunnel_tries_check.py templates/sim.yml

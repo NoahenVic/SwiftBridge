@@ -385,9 +385,11 @@ How it behaves:
   partly is tapped on the part that shows.
 - A screen that is not there yet is waited for with `sim_wait`, which looks
   for a label for up to 50 seconds, and not with a guess at how long the app
-  needs.
+  needs. A tap by label waits by itself for about 10 seconds when nothing
+  has that label yet, so the tap after a tap needs no wait in between.
 - `sim_logs` gives what the app wrote with `print`, and its `NSLog` and
-  `Logger` messages, as it writes them. A picture of a simulator whose app
+  `Logger` messages, as it writes them. A message the system repeats at
+  every key is given once, with how often. A picture of a simulator whose app
   has stopped says so, and so does `sim_status`. For a crash `sim_logs`
   gives the fatal error's
   own line at once, and the place in the code from macOS's crash report when

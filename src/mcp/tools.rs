@@ -2,7 +2,7 @@
 
 use super::job::Job;
 use super::picture::Picture;
-use super::session::{current, worth_telling, Phase, Session};
+use super::session::{current, worth_telling, Phase, Session, Waited};
 use crate::commands::build;
 use crate::{config, proc, ui};
 use anyhow::{anyhow, bail, Result};
@@ -21,6 +21,9 @@ const LONGEST_WAIT: u64 = 300;
 const DEFAULT_MINUTES: u64 = 15;
 /// Time the app is given to react to a touch before its picture is taken.
 const SETTLE: Duration = Duration::from_millis(700);
+/// How long an element is waited for when the call does not say, and at most.
+const DEFAULT_WAIT_FOR: f64 = 15.0;
+const LONGEST_WAIT_FOR: f64 = 50.0;
 /// The most text typed by one call.
 const LONGEST_TEXT: usize = 2000;
 /// What a new app can start as: the names `swiftbridge create --template` takes.
@@ -31,7 +34,8 @@ pub const INSTRUCTIONS: &str = "SwiftBridge builds and runs iOS apps from a comp
 on GitHub's macOS runners. Use `build` to check that a project compiles; it returns a screenshot of the \
 app in the iOS Simulator. To try the app out, open one live session with `sim_start` and keep using it: \
 look with `sim_screenshot`, or with `sim_elements`, which lists what is on the screen by name and \
-where; act with `sim_tap`, `sim_swipe`, `sim_type` and `sim_press`, and after \
+where; act with `sim_tap`, `sim_swipe`, `sim_type` and `sim_press`; when a screen takes a moment \
+to arrive, `sim_wait` waits for an element by its label instead of guessing how long. After \
 editing the app's source call `sim_reload`, which rebuilds the app inside the open session in a quarter of \
 a minute to two minutes, depending on the Mac and on how much changed. \
 A session takes 5 to 10 minutes to start, so do not open a new one for every change. \
@@ -214,6 +218,19 @@ pub fn list() -> Value {
             true,
         ),
         tool(
+            "sim_wait",
+            "Wait for an element",
+            "Waits until an element with this label is on the screen, or with `gone` until none is, and answers as soon as that is so. Use it after an action whose result takes a moment, such as signing in or loading, instead of guessing how long to wait. When the time is up it answers with an error and with what is on the screen.",
+            json!({
+                "label": { "type": "string", "description": "The label to wait for, as sim_elements lists it. Capitals do not matter, and part of a label will do." },
+                "gone": { "type": "boolean", "description": "Wait until no element with this label is left, instead of until one is there." },
+                "seconds": { "type": "number", "description": "The longest to wait, from 1 to 50 seconds. 15 when left out." },
+                "screenshot": { "type": "boolean", "description": "Also answer with a screenshot. Off unless set to true." },
+            }),
+            &["label"],
+            true,
+        ),
+        tool(
             "sim_tap",
             "Tap",
             "Taps the simulator's screen: at a position taken from the newest screenshot, or on the element that `label` names. Give `x` and `y`, or `label`.",
@@ -242,9 +259,13 @@ pub fn list() -> Value {
         tool(
             "sim_type",
             "Type text",
-            "Types text into the field that has the keyboard, as a hardware keyboard would. Tap the field first. A line break in the text presses Return.",
-            json!({ "text": { "type": "string", "description": "The text to type, up to 2000 characters." }, "screenshot": look }),
-            &["text"],
+            "Types text into the field that has the keyboard, as a hardware keyboard would. Tap the field first. A line break in the text presses Return. With `replace`, what the field holds is removed first; with `replace` and no text, the field is only emptied.",
+            json!({
+                "text": { "type": "string", "description": "The text to type, up to 2000 characters." },
+                "replace": { "type": "boolean", "description": "Empty the field before typing, so that the text replaces what it holds." },
+                "screenshot": look,
+            }),
+            &[],
             false,
         ),
         tool(
@@ -391,6 +412,7 @@ impl Tools {
             "sim_status" => self.sim_status(args, call),
             "sim_screenshot" => self.sim_screenshot(),
             "sim_elements" => self.sim_elements(),
+            "sim_wait" => self.sim_wait(args, call),
             "sim_tap" => self.sim_tap(args),
             "sim_swipe" => self.sim_swipe(args),
             "sim_type" => self.sim_type(args),
@@ -678,6 +700,39 @@ impl Tools {
         )))
     }
 
+    fn sim_wait(&self, args: &Value, call: &Call) -> Result<Answer> {
+        let session = self.open_session()?;
+        let label =
+            text(args, "label").ok_or_else(|| anyhow!("`label` is needed: the label of the element to wait for."))?;
+        let gone = flag(args, "gone", false);
+        let seconds = args["seconds"].as_f64().unwrap_or(DEFAULT_WAIT_FOR).clamp(1.0, LONGEST_WAIT_FOR);
+        let going = || session.phase() == Phase::Live && !call.cancelled.load(Ordering::Relaxed);
+        let Waited { met, after, seen, trouble } =
+            session.screen()?.wait_for(label, gone, Duration::from_secs_f64(seconds), &going);
+        let after = ui::duration(after.as_secs());
+        if !met {
+            let now = match (&seen, trouble) {
+                (_, Some(trouble)) => format!("The screen could not be read at the end: {trouble}"),
+                (Some(seen), None) => format!("This is on the screen now:\n{}", seen.describe()),
+                (None, None) => "The screen could not be read.".to_string(),
+            };
+            let what = if gone { "is still on the screen" } else { "is not on the screen" };
+            return Ok(Answer::failed(format!("\"{label}\" {what} after {after}. {now}")));
+        }
+        let what = match seen.as_ref().map(|seen| seen.matching(label)) {
+            Some(found) if !gone => format!(
+                "\"{label}\" is on the screen, after {after}:\n{}",
+                found.iter().map(|element| element.describe()).collect::<Vec<_>>().join("\n")
+            ),
+            _ => format!("\"{label}\" is no longer on the screen, after {after}."),
+        };
+        Ok(if flag(args, "screenshot", false) {
+            Self::looking(&session, what)
+        } else {
+            Answer::ok(what)
+        })
+    }
+
     fn sim_tap(&self, args: &Value) -> Result<Answer> {
         let session = self.open_session()?;
         let screen = session.screen()?;
@@ -716,16 +771,27 @@ impl Tools {
     fn sim_type(&self, args: &Value) -> Result<Answer> {
         let session = self.open_session()?;
         // Not trimmed: a space or a line break may be all there is to type.
-        let typed = args["text"].as_str().filter(|text| !text.is_empty());
-        let typed = typed.ok_or_else(|| anyhow!("`text` is needed: what to type."))?;
+        let typed = args["text"].as_str().unwrap_or_default();
+        let replace = flag(args, "replace", false);
+        if typed.is_empty() && !replace {
+            bail!("`text` is needed: what to type. To only empty the field, set `replace` and leave the text out.");
+        }
         let length = typed.chars().count();
         if length > LONGEST_TEXT {
             bail!("That is {length} characters; one call types {LONGEST_TEXT} at most.");
         }
-        session.screen()?.type_text(typed)?;
+        let screen = session.screen()?;
+        if replace {
+            screen.clear()?;
+        }
+        if !typed.is_empty() {
+            screen.type_text(typed)?;
+        }
+        let emptied = if replace { "Emptied the field and typed" } else { "Typed" };
         let what = match length {
-            1 => "Typed 1 character.".to_string(),
-            n => format!("Typed {n} characters."),
+            0 => "Emptied the field.".to_string(),
+            1 => format!("{emptied} 1 character."),
+            n => format!("{emptied} {n} characters."),
         };
         Ok(Self::acted(&session, args, what))
     }
@@ -853,6 +919,7 @@ mod tests {
         for name in [
             "sim_screenshot",
             "sim_elements",
+            "sim_wait",
             "sim_tap",
             "sim_swipe",
             "sim_type",

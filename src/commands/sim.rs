@@ -917,7 +917,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
             viewer.ended.store(true, Ordering::Relaxed);
             return send(request, 200, "application/json", b"{}".to_vec(), None);
         }
-        (Method::Post, "tap" | "swipe" | "type" | "home" | "tune" | "reload") => {
+        (Method::Post, "tap" | "swipe" | "type" | "clear" | "home" | "tune" | "reload") => {
             let mut body = Vec::new();
             let read = request
                 .as_reader()

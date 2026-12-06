@@ -480,12 +480,7 @@ impl Elements {
     /// fits several is refused, since a tap on the wrong one cannot be
     /// taken back.
     pub fn named(&self, label: &str) -> Result<&Element> {
-        let wanted = label.trim().to_lowercase();
-        let all = || self.elements.iter();
-        let mut found: Vec<&Element> = all().filter(|element| element.called().to_lowercase() == wanted).collect();
-        if found.is_empty() && !wanted.is_empty() {
-            found = all().filter(|element| element.called().to_lowercase().contains(&wanted)).collect();
-        }
+        let mut found = self.matching(label);
         if self.elements.is_empty() {
             bail!("\"{}\" could not be looked for. {}", label.trim(), self.nothing());
         }
@@ -517,6 +512,18 @@ impl Elements {
         }
     }
 
+    /// The elements that `label` fits: those called exactly that, or else
+    /// those with that in their name. Capitals do not matter.
+    pub fn matching(&self, label: &str) -> Vec<&Element> {
+        let wanted = label.trim().to_lowercase();
+        let all = || self.elements.iter();
+        let mut found: Vec<&Element> = all().filter(|element| element.called().to_lowercase() == wanted).collect();
+        if found.is_empty() && !wanted.is_empty() {
+            found = all().filter(|element| element.called().to_lowercase().contains(&wanted)).collect();
+        }
+        found
+    }
+
     /// Every element on a line of its own.
     pub fn describe(&self) -> String {
         if self.elements.is_empty() {
@@ -528,6 +535,17 @@ impl Elements {
         }
         lines.join("\n")
     }
+}
+
+/// How a wait for an element ended.
+pub struct Waited {
+    /// Whether what was waited for came about.
+    pub met: bool,
+    pub after: Duration,
+    /// The screen as it was last read, when it could be read at all.
+    pub seen: Option<Elements>,
+    /// Why the screen could not be read, the last time it could not.
+    pub trouble: Option<String>,
 }
 
 /// The simulator's screen, seen and touched through the viewer's address.
@@ -780,6 +798,33 @@ impl Screen {
         })
     }
 
+    /// Waits until an element that `label` fits is on the screen, or with
+    /// `gone` until none is, for as long as `limit` and `going` allow. A
+    /// screen that cannot be read at the moment is asked about again: the
+    /// Mac may have dropped out, or not be describing its screen yet.
+    pub fn wait_for(&self, label: &str, gone: bool, limit: Duration, going: &dyn Fn() -> bool) -> Waited {
+        let began = Instant::now();
+        let mut seen = None;
+        let mut trouble: Option<String>;
+        loop {
+            match self.elements() {
+                Ok(now) => {
+                    let met = now.matching(label).is_empty() == gone;
+                    seen = Some(now);
+                    trouble = None;
+                    if met {
+                        return Waited { met, after: began.elapsed(), seen, trouble };
+                    }
+                }
+                Err(err) => trouble = Some(err.to_string()),
+            }
+            if began.elapsed() >= limit || !going() {
+                return Waited { met: false, after: began.elapsed(), seen, trouble };
+            }
+            thread::sleep(Duration::from_millis(600));
+        }
+    }
+
     /// Waits until the app that was just started has something on its
     /// screen, so that the picture taken next is not of an app that has yet
     /// to draw. The app's first elements are the sign of that. When the
@@ -829,6 +874,15 @@ impl Screen {
             self.send("type", &json!({ "text": part }))?;
         }
         Ok(())
+    }
+
+    /// Empties the field that has the keyboard.
+    pub fn clear(&self) -> Result<()> {
+        let reply = self.post("clear", b"{}")?;
+        if reply.status == 404 {
+            bail!("This session cannot empty a field. Press delete with sim_press instead.");
+        }
+        Self::accepted(Ok(reply)).map(|_| ())
     }
 
     pub fn home(&self) -> Result<()> {
@@ -1053,6 +1107,43 @@ mod tests {
         let waking = Screen::new(&address).elements().err().unwrap().to_string();
         assert!(waking.contains("still getting ready"), "{waking}");
         assert!(waking.contains("Ask again"), "{waking}");
+    }
+
+    #[test]
+    fn an_element_is_waited_for_until_it_is_there_or_the_time_is_up() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        // One that is there is found at once, by part of its name too.
+        let found = screen.wait_for("sign", false, Duration::from_secs(5), &|| true);
+        assert!(found.met && found.after < Duration::from_secs(2));
+        assert_eq!(found.seen.unwrap().matching("sign").len(), 1);
+        // One that is not there is waited for until the time is up, and the
+        // screen as it was last read comes with the answer.
+        let before = asked.lock().unwrap().len();
+        let missing = screen.wait_for("Sign out", false, Duration::from_millis(1500), &|| true);
+        assert!(!missing.met && missing.after >= Duration::from_millis(1500));
+        assert!(missing.seen.is_some() && missing.trouble.is_none());
+        assert!(asked.lock().unwrap().len() - before >= 2, "it was asked about more than once");
+        // Waiting for it to be gone is the other way round.
+        assert!(screen.wait_for("Sign out", true, Duration::from_secs(5), &|| true).met);
+        assert!(!screen.wait_for("Sign in", true, Duration::from_millis(700), &|| true).met);
+        // A session that has ended is not waited on.
+        let ended = screen.wait_for("Sign out", false, Duration::from_secs(30), &|| false);
+        assert!(!ended.met && ended.after < Duration::from_secs(2));
+
+        // A screen that cannot be read is asked about again, and the reason
+        // is kept for the answer.
+        let (address, _) = viewer("waking", (400, 800), (400, 800));
+        let waking = Screen::new(&address).wait_for("Sign in", false, Duration::from_millis(900), &|| true);
+        assert!(!waking.met && waking.seen.is_none());
+        assert!(waking.trouble.unwrap().contains("still getting ready"));
+    }
+
+    #[test]
+    fn a_field_is_emptied_where_the_session_can() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        Screen::new(&address).clear().unwrap();
+        assert_eq!(asked.lock().unwrap().last().unwrap(), "POST clear {}");
     }
 
     #[test]

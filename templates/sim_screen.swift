@@ -144,6 +144,14 @@ func holdShift(_ down: Bool) {
     usleep(8_000)
 }
 
+/// Presses or releases one key, with the keys that are held at that moment.
+func hold(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+    event.flags = flags
+    event.post(tap: .cghidEventTap)
+    usleep(8_000)
+}
+
 /// Types what it can and returns how many characters had no key.
 func typeText(_ text: String) -> Int {
     var skipped = 0
@@ -208,6 +216,34 @@ func perform(_ line: String) -> Bool {
         }
         bringForward()
         key(CGKeyCode(code), flags)
+    case "chord":
+        // A key pressed while others are held, as a person presses Cmd+A on
+        // the device's keyboard. The Simulator goes by which keys are held
+        // down, so the held ones are pressed as keys themselves. (`key` with
+        // a modifier only marks the press, which is what a shortcut of the
+        // Simulator itself needs.)
+        guard let code = number(1), code >= 0, code < 128, parts.count > 2 else { return false }
+        var held: [(CGKeyCode, CGEventFlags)] = []
+        for name in parts[2].split(separator: "+") {
+            switch name {
+            case "cmd": held.append((55, .maskCommand))
+            case "shift": held.append((56, .maskShift))
+            case "alt": held.append((58, .maskAlternate))
+            case "ctrl": held.append((59, .maskControl))
+            default: return false
+            }
+        }
+        bringForward()
+        var flags = CGEventFlags()
+        for (modifier, flag) in held {
+            flags.insert(flag)
+            hold(modifier, true, flags)
+        }
+        key(CGKeyCode(code), flags)
+        for (modifier, flag) in held.reversed() {
+            flags.remove(flag)
+            hold(modifier, false, flags)
+        }
     case "text":
         guard parts.count > 1, let data = Data(base64Encoded: parts[1]),
               let text = String(data: data, encoding: .utf8)

@@ -137,7 +137,7 @@ UNIT_START = re.compile(b"\x00\x00\x01(.)", re.S)
 FRAME_START = b"\x00\x00\x01\x09"
 
 # macOS key codes for the keys that are not text.
-KEY_RETURN, KEY_TAB, KEY_DELETE, KEY_H = 36, 48, 51, 4
+KEY_RETURN, KEY_TAB, KEY_DELETE, KEY_H, KEY_A = 36, 48, 51, 4, 0
 KEYS_BY_CHARACTER = {"\n": KEY_RETURN, "\r": KEY_RETURN, "\t": KEY_TAB, "\b": KEY_DELETE}
 MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
 
@@ -777,6 +777,13 @@ class Window:
         if written:
             self.send("text " + base64.b64encode(written.encode()).decode())
 
+    def clear(self):
+        """Empties the field that has the keyboard: everything in it is
+        selected, as Cmd+A does on a keyboard, and deleted."""
+        self.send(f"chord {KEY_A} cmd")
+        time.sleep(0.15)
+        self.send(f"key {KEY_DELETE}")
+
     def home(self):
         self.send(f"key {KEY_H} cmd+shift")
 
@@ -904,6 +911,15 @@ class WebDriver:
 
     def type(self, text):
         self.post("/wda/keys", {"value": list(text)})
+
+    def clear(self):
+        """Empties the field that has the keyboard."""
+        with self.lock:
+            field = wda("GET", f"/session/{self.session}/element/active")["value"]
+            name = field.get("ELEMENT") or field.get("element-6066-11e4-a52e-4f735466cecf")
+            if not name:
+                raise ValueError("no field has the keyboard")
+            wda("POST", f"/session/{self.session}/element/{name}/clear", {})
 
     def home(self):
         self.post("/wda/pressButton", {"name": "home"})
@@ -1451,6 +1467,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < len(text) <= MAX_TEXT:
                 raise ValueError("text must be 1 to 200 characters")
             DEVICE.type(text)
+        elif path == "/clear":
+            DEVICE.clear()
         elif path == "/home":
             DEVICE.home()
         elif path == "/tune":

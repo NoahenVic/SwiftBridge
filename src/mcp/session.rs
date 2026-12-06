@@ -506,6 +506,12 @@ impl Element {
     }
 }
 
+/// What to say of something that was not found in a list that is not the
+/// whole screen. A slow Mac cuts its list off after ten seconds, and what
+/// comes last on a screen, such as its tabs, is then missing.
+pub const CUT_SHORT: &str = "the list of the screen was cut short, so it may be there all the same. \
+                             Look with sim_screenshot, or ask again in a moment.";
+
 /// What is on the screen at one moment.
 pub struct Elements {
     pub elements: Vec<Element>,
@@ -550,6 +556,14 @@ impl Elements {
         let mut found = self.matching(label);
         if self.elements.is_empty() {
             bail!("\"{}\" could not be looked for. {}", label.trim(), self.nothing());
+        }
+        if found.is_empty() && self.more {
+            bail!(
+                "Nothing that could be listed is called \"{}\", but {} This was listed:\n{}",
+                label.trim(),
+                CUT_SHORT,
+                self.describe()
+            );
         }
         if found.is_empty() {
             bail!(
@@ -1051,6 +1065,19 @@ impl Screen {
         })
     }
 
+    /// The screen's list for finding `label` in. When nothing on it fits,
+    /// the screen is read again for as long as `patience`: one that is
+    /// still arriving, or that names nothing while it changes, has the
+    /// element a moment later. The list that comes back is the last one
+    /// read, with or without the element.
+    pub fn looked_for(&self, label: &str, patience: Duration, going: &dyn Fn() -> bool) -> Result<Elements> {
+        let seen = self.elements()?;
+        if !seen.matching(label).is_empty() {
+            return Ok(seen);
+        }
+        Ok(self.wait_for(label, false, patience, going).seen.unwrap_or(seen))
+    }
+
     /// Waits until an element that `label` fits is on the screen, or with
     /// `gone` until none is, for as long as `limit` and `going` allow. A
     /// screen that cannot be read at the moment is asked about again: the
@@ -1323,6 +1350,8 @@ mod tests {
                     request.respond(
                         json(r#"{"error":"the device is not describing its screen yet"}"#.to_string()).with_status_code(503),
                     )
+                } else if path == "elements" && mode == "arriving" && times("GET elements") < 3 {
+                    request.respond(json(r#"{"elements":[],"more":false}"#.to_string()))
                 } else if path == "elements" && mode == "silent" {
                     request.respond(json(r#"{"elements":[],"more":false,"silent":95}"#.to_string()))
                 } else if path == "elements" && mode == "blind" {
@@ -1528,6 +1557,56 @@ mod tests {
         let waking = Screen::new(&address).wait_for("Sign in", false, Duration::from_millis(900), &|| true);
         assert!(!waking.met && waking.seen.is_none());
         assert!(waking.trouble.unwrap().contains("still getting ready"));
+    }
+
+    #[test]
+    fn a_label_is_looked_for_again_while_the_screen_arrives() {
+        // The screen names nothing the first two times it is read, as one
+        // does that is changing. A tap by label used to fail on the first.
+        let (address, asked) = viewer("arriving", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        let seen = screen.looked_for("Sign in", Duration::from_secs(10), &|| true).unwrap();
+        assert_eq!(seen.named("sign in").unwrap().describe(), "button \"Sign in\" at (200, 326), 360 by 50");
+        let reads = |asked: &Arc<Mutex<Vec<String>>>| {
+            asked.lock().unwrap().iter().filter(|line| line.as_str() == "GET elements").count()
+        };
+        assert_eq!(reads(&asked), 3);
+
+        // One that is there is read once, and nothing is waited for.
+        let (address, asked) = viewer("points", (201, 437), (402, 874));
+        let began = Instant::now();
+        let seen = Screen::new(&address).looked_for("Sign in", Duration::from_secs(10), &|| true).unwrap();
+        assert!(seen.named("Sign in").is_ok() && began.elapsed() < Duration::from_secs(2));
+        assert_eq!(reads(&asked), 1);
+
+        // One that never comes: the patience runs out, and the list read
+        // last is what the answer is made from.
+        let began = Instant::now();
+        let seen = Screen::new(&address).looked_for("Sign out", Duration::from_millis(1200), &|| true).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(1200) && began.elapsed() < Duration::from_secs(5));
+        let none = seen.named("Sign out").unwrap_err().to_string();
+        assert!(none.starts_with("Nothing on the screen is called \"Sign out\""), "{none}");
+
+        // A session that has ended is not waited on, and a screen that
+        // cannot be read at all is an error, as before.
+        let began = Instant::now();
+        assert!(Screen::new(&address).looked_for("Sign out", Duration::from_secs(30), &|| false).is_ok());
+        assert!(began.elapsed() < Duration::from_secs(3));
+        let (address, _) = viewer("blind", (400, 800), (400, 800));
+        assert!(Screen::new(&address).looked_for("Sign in", Duration::from_secs(1), &|| true).is_err());
+    }
+
+    #[test]
+    fn a_list_that_was_cut_short_is_not_taken_for_the_whole_screen() {
+        // The stand-in's list says that there is more than it lists.
+        let (address, _) = viewer("window", (400, 800), (400, 800));
+        let seen = Screen::new(&address).elements().unwrap();
+        assert!(seen.more);
+        let none = seen.named("Notes").unwrap_err().to_string();
+        assert!(none.starts_with("Nothing that could be listed is called \"Notes\", but the list"), "{none}");
+        assert!(none.contains("it may be there all the same"), "{none}");
+        // What is in the list is found as ever.
+        assert!(seen.named("Clouds").is_ok());
     }
 
     #[test]

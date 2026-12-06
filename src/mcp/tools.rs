@@ -32,6 +32,10 @@ const DEFAULT_LOG_LINES: f64 = 40.0;
 const MOST_LOG_LINES: f64 = 200.0;
 /// What is said with a picture, or with the session's state, when the app
 /// in it is no longer running.
+/// For how long a tap by label looks for an element that is not there yet.
+/// The demo's sign-in takes 7 to 9 seconds to show its tabs on a 3-core Mac.
+const LABEL_PATIENCE: Duration = Duration::from_secs(10);
+
 const APP_STOPPED: &str = "The app is not running: it stopped or crashed, so the simulator shows \
 what is left without it. sim_logs says what it printed and why it stopped. sim_reload starts it \
 again, with your changes when there are any.";
@@ -195,7 +199,7 @@ pub fn list() -> Value {
             "Opens a live session: the app running in the iOS Simulator on a macOS runner, which the other sim_ tools can see and touch. Puts SwiftBridge's session files in the project first (a workflow and two helper files under .github, renewed when they are from another version), then commits the project's changes and pushes them to its GitHub repository. Starting usually takes 5 to 10 minutes; when it is not done within the wait, call sim_status, which names the step that is going on. Only one session is open at a time. Answers with a screenshot once the simulator is live.",
             json!({
                 "project": project,
-                "minutes": { "type": "number", "description": "The longest the session may stay open once the simulator is live, from 1 to 30 minutes. 15 when left out. The time it takes to start does not count." },
+                "minutes": { "type": "number", "description": "The longest the session may stay open once the simulator is live, from 1 to 30 minutes. 15 when left out. The time it takes to start does not count. A session cannot be made longer afterwards, so ask for 30 when you mean to change the app and reload it: a reload and getting back to the screen you were on takes about two minutes." },
                 "device": device,
                 "create_repository": repository,
                 "open_viewer": { "type": "boolean", "description": "Also open the live simulator in the user's browser, so they can watch and touch it too." },
@@ -231,7 +235,7 @@ pub fn list() -> Value {
         tool(
             "sim_wait",
             "Wait for an element",
-            "Waits until an element with this label is on the screen, or with `gone` until none is, and answers as soon as that is so. Use it after an action whose result takes a moment, such as signing in or loading, instead of guessing how long to wait. When the time is up it answers with an error and with what is on the screen.",
+            "Waits until an element with this label is on the screen, or with `gone` until none is, and answers as soon as that is so. Use it after an action whose result takes a moment, such as signing in or loading, instead of guessing how long to wait. When the time is up it answers with an error and with what is on the screen. On a slow Mac one look at the screen can take many seconds, so the answer may come later than `seconds`.",
             json!({
                 "label": { "type": "string", "description": "The label to wait for, as sim_elements lists it. Capitals do not matter, and part of a label will do." },
                 "gone": { "type": "boolean", "description": "Wait until no element with this label is left, instead of until one is there." },
@@ -255,7 +259,7 @@ pub fn list() -> Value {
         tool(
             "sim_tap",
             "Tap",
-            "Taps the simulator's screen: at a position taken from the newest screenshot, or on the element that `label` names. Give `x` and `y`, or `label`.",
+            "Taps the simulator's screen: at a position taken from the newest screenshot, or on the element that `label` names. Give `x` and `y`, or `label`. When no element has that label yet, the tap looks again for about 10 seconds before it gives up (longer on a slow Mac, where one look takes seconds), so a screen that is just arriving, or a field that was just typed into, needs no sim_wait first.",
             json!({
                 "x": x("Where to tap"),
                 "y": y("Where to tap"),
@@ -281,7 +285,7 @@ pub fn list() -> Value {
         tool(
             "sim_type",
             "Type text",
-            "Types text into the field that has the keyboard, as a hardware keyboard would. Tap the field first. A line break in the text presses Return. With `replace`, what the field holds is removed first; with `replace` and no text, the field is only emptied.",
+            "Types text into the field that has the keyboard, as a hardware keyboard would. Tap the field first. A line break in the text presses Return. With `replace`, what the field holds is removed first; with `replace` and no text, the field is only emptied. iOS treats it as typing: it may capitalise the first letter of a field or correct a word, as it does for a person, and on a busy Mac the letters can arrive some seconds after this tool has answered. sim_elements shows what the field holds.",
             json!({
                 "text": { "type": "string", "description": "The text to type, up to 2000 characters." },
                 "replace": { "type": "boolean", "description": "Empty the field before typing, so that the text replaces what it holds." },
@@ -295,7 +299,7 @@ pub fn list() -> Value {
             "Press a key",
             "Presses a key: return, tab or delete on the keyboard, or home, which leaves the app for the home screen.",
             json!({
-                "key": { "type": "string", "enum": ["return", "tab", "delete", "home"] },
+                "key": { "type": "string", "enum": ["return", "tab", "delete", "home"], "description": "The key to press: return, tab, delete, or home." },
                 "times": { "type": "number", "description": "How many times to press it, up to 50. Once when left out." },
                 "screenshot": look,
             }),
@@ -305,7 +309,7 @@ pub fn list() -> Value {
         tool(
             "sim_reload",
             "Rebuild the app in the session",
-            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again. That takes from a quarter of a minute to two minutes, depending on the Mac and on how much changed, against the 5 to 10 minutes of a new session. Answers with the compiler's errors when the change does not build, and with a screenshot, taken once the new app shows its screen, when it does.",
+            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again. That takes from a quarter of a minute to two minutes, depending on the Mac and on how much changed, against the 5 to 10 minutes of a new session. Answers with the compiler's errors when the change does not build, and with a screenshot, taken once the new app shows its screen, when it does. The new app starts from its first screen, and what the old one held in memory is gone. A change that does not build stays committed and pushed; the app from before keeps running.",
             json!({ "wait_seconds": wait }),
             &[],
             false,
@@ -743,12 +747,23 @@ impl Tools {
             session.screen()?.wait_for(label, gone, Duration::from_secs_f64(seconds), &going);
         let after = ui::duration(after.as_secs());
         if !met {
+            let trouble_free = trouble.is_none();
             let now = match (&seen, trouble) {
                 (_, Some(trouble)) => format!("The screen could not be read at the end: {trouble}"),
+                (Some(seen), None) if seen.more && !gone => format!(
+                    "But {} This was listed:\n{}",
+                    crate::mcp::session::CUT_SHORT,
+                    seen.describe()
+                ),
                 (Some(seen), None) => format!("This is on the screen now:\n{}", seen.describe()),
                 (None, None) => "The screen could not be read.".to_string(),
             };
-            let what = if gone { "is still on the screen" } else { "is not on the screen" };
+            let cut = seen.as_ref().is_some_and(|seen| seen.more) && trouble_free;
+            let what = match (gone, cut) {
+                (true, _) => "is still on the screen",
+                (false, true) => "was not found",
+                (false, false) => "is not on the screen",
+            };
             return Ok(Answer::failed(format!("\"{label}\" {what} after {after}. {now}")));
         }
         let what = match seen.as_ref().map(|seen| seen.matching(label)) {
@@ -778,7 +793,10 @@ impl Tools {
         let what = match text(args, "label") {
             Some(label) => {
                 // The list is read before anything is sent.
-                let seen = screen.elements().map_err(|err| anyhow!("{err} Nothing was tapped."))?;
+                let going = || session.phase() == Phase::Live;
+                let seen = screen
+                    .looked_for(label, LABEL_PATIENCE, &going)
+                    .map_err(|err| anyhow!("{err} Nothing was tapped."))?;
                 let element = seen.named(label)?;
                 if element.covered {
                     bail!(

@@ -358,10 +358,10 @@ How it behaves:
   going on. On the 3-core Mac that GitHub hands out by default, a session
   took 5 to 10 minutes to start in fifteen sessions. The programs a session
   needs are now kept from one session of a repository to the next, which
-  takes their installation out of a start. The three sessions measured since
-  were live after 4, 7½ and 8½ minutes: what is left is the simulator's boot,
-  the app's install and the Simulator's window, and those took one Mac two
-  and a half minutes and another one seven.
+  takes their installation out of a start. Of the six sessions measured
+  since, one was live after 4 minutes and the others after 6½ to 8½: what is
+  left is the simulator's boot, the app's install and the Simulator's window,
+  and those took one Mac two and a half minutes and another one seven.
 - In a session the app is rebuilt when the agent calls `sim_reload`, not
   whenever a file is saved, so a rebuild never starts halfway through an edit.
   In a session on a 5-core Mac, a change that did not compile came back with

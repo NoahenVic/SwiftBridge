@@ -318,10 +318,36 @@ each call.
 | `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
 | `sim_screenshot` | A picture of the simulator as it is now |
 | `sim_elements` | What is on the screen by name: each button, field and piece of text, with what it holds and where it is |
-| `sim_tap`, `sim_swipe`, `sim_type`, `sim_press` | Touches and keys, each answered with a picture taken just after. A tap goes to a position, or to an element by its label |
+| `sim_wait` | Waits until an element with a given label is on the screen, or until it is gone |
+| `sim_tap`, `sim_swipe`, `sim_type`, `sim_press` | Touches and keys, each answered with a picture taken just after. A tap goes to a position, or to an element by its label. `sim_type` with `replace` empties the field first |
+| `sim_logs` | What the app printed and logged, whether it still runs, and where in the code it crashed |
 | `sim_reload` | Rebuilds the app inside the open session after a change; answers with the compiler's errors, or with a picture of the new app |
 | `sim_open_viewer` | Opens the live simulator in your browser, so you can watch the agent work |
 | `sim_end` | Ends the session and releases the Mac |
+
+What a session looks like from the agent's side. These are calls and answers
+from a session on a 3-core Mac, shortened; the app is the demo with a
+`fatalError` planted in it for a note called "crash":
+
+```text
+> sim_start                      The session is starting (8s so far) ...
+> sim_status                     The simulator is live: iPhone 17 Pro · iOS 26.5 · 3-core Mac.
+> sim_tap   label "Continue as a guest"
+                                 Tapped button "Continue as a guest" at (229, 810).
+> sim_wait  label "Notes"        "Notes" is on the screen, after 7s:
+                                 tab "Notes" at (302, 903), 74 by 54
+> sim_tap   label "Notes"        Tapped tab "Notes" at (302, 903).
+> sim_tap   label "New note"     Tapped text field "New note" at (206, 298).
+> sim_type  text "crash\n"       Typed 6 characters.
+                                 The app is not running: it stopped or crashed ...
+> sim_logs                       What it printed (the last line):
+                                   Notes: adding a note called Crash
+                                 What it wrote as errors:
+                                   Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash
+```
+
+The agent then corrects `NotesView.swift` and calls `sim_reload`, which
+answers with a picture of the rebuilt app, or with the compiler's errors.
 
 How it behaves:
 
@@ -330,7 +356,9 @@ How it behaves:
   about 50 seconds with what has happened so far, and the agent asks again
   with `sim_status` or `build_status`. The answer names the step that is
   going on. On the 3-core Mac that GitHub hands out by default, a session
-  took 5 to 10 minutes to start in thirteen sessions.
+  took 5 to 10 minutes to start in fifteen sessions. The programs a session
+  needs are now kept from one session of a repository to the next; the one
+  session measured since then on the usual route was live after 4 minutes.
 - In a session the app is rebuilt when the agent calls `sim_reload`, not
   whenever a file is saved, so a rebuild never starts halfway through an edit.
   In a session on a 5-core Mac, a change that did not compile came back with
@@ -348,6 +376,29 @@ How it behaves:
   agent when it has, or after 40 seconds. On a 3-core Mac that start took
   from seven seconds to a couple of minutes. An agent that asks before it is
   over is told to ask again; after that a list takes one to four seconds.
+- The list says what a picture does not. A button that cannot be used is
+  marked `disabled`, and of two elements with one label `sim_tap` takes the
+  one that can be used. An empty field is listed by its placeholder, and a
+  filled one with what it holds.
+  A row that has scrolled behind the tab bar is marked `behind the tab bar`
+  and is not tapped either, because a tap there opens a tab; one that shows
+  partly is tapped on the part that shows.
+- A screen that is not there yet is waited for with `sim_wait`, which looks
+  for a label for up to 50 seconds, and not with a guess at how long the app
+  needs.
+- `sim_logs` gives what the app wrote with `print`, and its `NSLog` and
+  `Logger` messages, as it writes them. A picture of a simulator whose app
+  has stopped says so, and so does `sim_status`. For a crash `sim_logs`
+  gives the fatal error's
+  own line at once, and the place in the code from macOS's crash report when
+  that has been written: within a minute on an idle Mac, and after five
+  minutes for the first crash of one session that was measured.
+- A small Mac drops out for up to a minute at a time. What only looks (a
+  picture, a list, the logs) is asked again by itself for 12 seconds. A tap,
+  a swipe or text is sent once and never again by itself, and the answer
+  says which of two things is the case: it "was not sent and nothing has
+  changed", or it "may or may not have happened", with the advice to look
+  before sending it again.
 - After a build the agent gets a small copy of the screenshot, which the build
   workflow makes. A project created with an earlier version has no such step:
   there the agent gets the full screenshot when it is under 1.5 MB, and

@@ -692,7 +692,7 @@ impl AppLog {
                 indented(&printed)
             )),
         }
-        let (errors, of) = last_lines(&self.errors, lines, containing);
+        let (errors, of) = last_lines(&once(&self.errors), lines, containing);
         if !errors.is_empty() {
             text.push_str(&format!(
                 "\nWhat it wrote as errors{with}, its log messages among them ({}):\n{}",
@@ -734,6 +734,58 @@ fn last_lines(text: &str, most: usize, containing: Option<&str>) -> (Vec<String>
     // The Mac hands out the end of a long text only, so the first line may
     // itself be the rest of a longer one.
     (lines, from > 0 || text.len() >= MOST_KEPT)
+}
+
+/// A log line without what differs between two writings of one message:
+/// the time and the process at its start, and addresses in memory.
+fn message(line: &str) -> String {
+    // "2026-12-06 14:55:14.558756+0000 Skyline[4601:34467] the message"
+    let said = match line.split_once("] ") {
+        Some((start, said)) if start.starts_with(|first: char| first.is_ascii_digit()) && start.contains('[') => {
+            said
+        }
+        _ => line,
+    };
+    let mut plain = String::with_capacity(said.len());
+    let mut letters = said.chars().peekable();
+    let mut before = ' ';
+    while let Some(letter) = letters.next() {
+        // An address begins a word: "0x1149dc600", and not the "0x" in "10x20".
+        let begins = !before.is_alphanumeric();
+        before = letter;
+        plain.push(letter);
+        if begins && letter == '0' && letters.peek() == Some(&'x') {
+            plain.push('x');
+            letters.next();
+            while letters.peek().is_some_and(char::is_ascii_hexdigit) {
+                letters.next();
+            }
+        }
+    }
+    plain
+}
+
+/// The lines of a text with each message in it once, where it was written
+/// last, and how often it was written when that is more than once. The
+/// system writes the same two lines among an app's errors at every key that
+/// is pressed, and they bury what the app wrote itself.
+fn once(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+    let mut written: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    for (at, line) in lines.iter().enumerate() {
+        let known = written.entry(message(line)).or_insert((0, at));
+        *known = (known.0 + 1, at);
+    }
+    let mut kept = String::with_capacity(text.len());
+    for (at, line) in lines.iter().enumerate() {
+        match written[&message(line)] {
+            (1, _) => kept.push_str(line),
+            (times, last) if last == at => kept.push_str(&format!("{line}  ({times} times, this the last)")),
+            _ => continue,
+        }
+        kept.push('\n');
+    }
+    kept
 }
 
 fn counted(shown: usize, of_more: bool) -> String {
@@ -1863,6 +1915,45 @@ mod tests {
         assert!(lines[0].ends_with('…'));
         assert_eq!(counted(1, false), "1 line");
         assert_eq!(counted(3, true), "the last 3 lines");
+    }
+
+    #[test]
+    fn a_message_written_many_times_is_shown_once() {
+        // The app's errors as session #47 had them: the keyboard's two
+        // lines at every key, and the app's own line after them.
+        let haptic = |at: u32| {
+            format!(
+                "2026-12-06 14:55:14.{at}+0000 Skyline[4601:34467] [UIKBFeedbackGenerator] \
+                 <_UIKBFeedbackGenerator: 0x1149dc600>: Error creating CHHapticPattern\n\
+                 2026-12-06 14:55:14.{at}+0000 Skyline[4601:34467]        CHHapticPattern.mm:487   Failed to read\n"
+            )
+        };
+        let mut errors: String = (558756..558772).map(haptic).collect();
+        errors.push_str("2026-12-06 14:55:14.762178+0000 Skyline[4601:19438] [notes] there were 0 notes before this one\n");
+        errors.push_str("Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash\n");
+        errors.push_str(
+            "2026-12-06 14:55:15.000001+0000 Skyline[4601:19438] Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash\n",
+        );
+        let kept = once(&errors);
+        let lines: Vec<&str> = kept.lines().collect();
+        assert_eq!(lines.len(), 4, "{kept}");
+        assert!(lines[0].contains("558771") && lines[0].ends_with("(16 times, this the last)"), "{kept}");
+        assert!(lines[1].contains("CHHapticPattern.mm:487") && lines[1].ends_with("(16 times, this the last)"));
+        assert!(lines[2].ends_with("[notes] there were 0 notes before this one"));
+        assert!(lines[3].starts_with("2026-12-06 14:55:15.000001") && lines[3].ends_with("(2 times, this the last)"));
+
+        // Two messages that differ in what they say stay two, and so does
+        // an address that is part of another word.
+        assert_eq!(once("[a] 1 note\n[a] 2 notes\n").lines().count(), 2);
+        assert_eq!(message("at 0x1149dc600 and 0xFF, box 10x20"), "at 0x and 0x, box 10x20");
+        assert_eq!(message("2026-12-06 14:55:14.5+0000 App[1:2] hello"), "hello");
+        assert_eq!(message("[notes] hello"), "[notes] hello");
+
+        // The app's log, as the tool gives it.
+        let log = AppLog { running: Some(true), watched: true, output: String::new(), errors, crash: None };
+        let said = log.describe(40, None);
+        assert!(said.contains("(4 lines)"), "{said}");
+        assert!(said.contains("there were 0 notes before this one"), "{said}");
     }
 
     fn element(kind: &str, label: &str, value: &str) -> Element {

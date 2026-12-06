@@ -248,7 +248,7 @@ pub fn list() -> Value {
         tool(
             "sim_logs",
             "Read what the app printed",
-            "Gives what the app has printed since it was last started (print, NSLog and its log messages), whether it is still running, and after a crash why and where it crashed: the kind of crash, the message of a fatal error, and the calls it was in. Use it when the app misbehaves, shows the home screen instead of itself, or stops right after a rebuild.",
+            "Gives what the app has printed since it was last started (print, NSLog and its log messages), whether it is still running, and after a crash why and where it crashed: the kind of crash, the message of a fatal error, and the calls it was in. Use it when the app misbehaves, shows the home screen instead of itself, or stops right after a rebuild. Among the errors, a message that was written many times is given once, where it was written last, with how often.",
             json!({
                 "lines": { "type": "number", "description": "How many of the last lines to give, of what it printed and of what it wrote as errors, from 1 to 200. 40 when left out." },
                 "containing": { "type": "string", "description": "Give only the lines that have these words in them, whatever their capitals. The system writes messages of its own among the app's errors, so use this to find the app's: a word from the message, or the category of its Logger." },

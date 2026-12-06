@@ -328,21 +328,26 @@ How it behaves:
 - A session takes minutes to start and a build takes minutes to run, and some
   clients give up on a call after one minute. So a slow tool answers after
   about 50 seconds with what has happened so far, and the agent asks again
-  with `sim_status` or `build_status`.
+  with `sim_status` or `build_status`. The answer names the step that is
+  going on. On the 3-core Mac that GitHub hands out by default, a session
+  took 5 to 10 minutes to start in thirteen sessions.
 - In a session the app is rebuilt when the agent calls `sim_reload`, not
   whenever a file is saved, so a rebuild never starts halfway through an edit.
   In a session on a 5-core Mac, a change that did not compile came back with
   its errors after 14 seconds, and the corrected one was running after 14
-  seconds too.
+  seconds too. On 3-core Macs a rebuild took from 18 seconds to just under
+  two minutes. The picture that comes with it is taken once the new app
+  shows its screen.
 - The agent works from pictures, from names, or from both. `sim_elements`
   lists what the app tells iOS accessibility: each button, field, tab and
   piece of text, with its label, what it holds and where it is, in the pixels
   of the newest screenshot. `sim_tap` takes one of those labels instead of a
   position. Something the app only draws, without describing it, is in the
   picture and not in the list. The simulator starts describing its screen the
-  first time it is asked, once in a session. On a 3-core Mac that took from
-  ten seconds to a couple of minutes, in which the agent is told to ask again;
-  after that a list takes one to four seconds.
+  first time it is asked, once in a session, and a session is handed to the
+  agent when it has, or after 40 seconds. On a 3-core Mac that start took
+  from seven seconds to a couple of minutes. An agent that asks before it is
+  over is told to ask again; after that a list takes one to four seconds.
 - After a build the agent gets a small copy of the screenshot, which the build
   workflow makes. A project created with an earlier version has no such step:
   there the agent gets the full screenshot when it is under 1.5 MB, and

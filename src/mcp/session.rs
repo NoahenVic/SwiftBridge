@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +30,16 @@ const STOP_LIMIT: Duration = Duration::from_secs(45);
 const TEXT_AT_ONCE: usize = 200;
 /// The largest reply read from the viewer; a picture is far smaller.
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
+/// How long an open session is held back for the simulator to start
+/// describing its screen. Measured on 3-core Macs: 7 to 37 seconds, and once
+/// three minutes.
+const WAKE_LIMIT: Duration = Duration::from_secs(40);
+/// Time a rebuilt app is given to start before its screen is asked about.
+const LAUNCH: Duration = Duration::from_millis(2500);
+/// The longest a rebuilt app is waited for to show something.
+const APP_SHOWS: Duration = Duration::from_secs(12);
+/// What the session is doing between opening and being handed out.
+const WAKING: &str = "Get ready to name what is on the screen";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
@@ -43,6 +54,8 @@ pub struct Session {
     dir: PathBuf,
     job: Job,
     screen: OnceLock<Screen>,
+    /// Whether the open session has been made ready for use.
+    ready: AtomicBool,
     rebuild: Mutex<Rebuild>,
 }
 
@@ -71,6 +84,7 @@ impl Session {
             dir: dir.to_path_buf(),
             job: Job::start(program, dir, args)?,
             screen: OnceLock::new(),
+            ready: AtomicBool::new(false),
             rebuild: Mutex::new(Rebuild::Never),
         });
         let attending = Arc::clone(&session);
@@ -91,9 +105,20 @@ impl Session {
             return;
         };
         // The device describes its screen only after somebody has asked for
-        // it, and takes some seconds to start. Asking now, as the session
-        // opens, means the first sim_elements finds it ready.
-        let _ = screen.get("elements");
+        // it, and takes some seconds to start, in which a small Mac is too
+        // busy to take a picture. So it is asked now, and the session is
+        // handed out when it has started or has been given long enough: then
+        // the first picture and the first sim_elements both find it ready.
+        let began = Instant::now();
+        while self.job.running() && began.elapsed() < WAKE_LIMIT {
+            match screen.get("elements") {
+                // It has started, or this session cannot say at all.
+                Ok(reply) if matches!(reply.status, 200 | 404 | 502) => break,
+                // Not yet, or the Mac did not answer.
+                _ => thread::sleep(Duration::from_secs(1)),
+            }
+        }
+        self.ready.store(true, Ordering::Relaxed);
         let mut asked: Option<Instant> = None;
         while self.job.running() {
             if asked.is_none_or(|at| at.elapsed() >= KEEP_ALIVE) {
@@ -111,7 +136,7 @@ impl Session {
     pub fn phase(&self) -> Phase {
         if !self.job.running() {
             Phase::Ended
-        } else if self.screen.get().is_some() {
+        } else if self.screen.get().is_some() && self.ready.load(Ordering::Relaxed) {
             Phase::Live
         } else {
             Phase::Starting
@@ -129,7 +154,13 @@ impl Session {
 
     /// What `swiftbridge sim` has printed that is worth passing on.
     pub fn progress(&self) -> Vec<String> {
-        self.job.lines().into_iter().filter(|line| worth_telling(line)).collect()
+        let mut lines = current(self.job.lines().into_iter().filter(|line| worth_telling(line)).collect());
+        // The run's own steps are done, and the session is not handed out yet.
+        if self.job.running() && self.screen.get().is_some() && !self.ready.load(Ordering::Relaxed) {
+            lines.retain(|line| !names_a_step_in_progress(line));
+            lines.push(ui::doing(WAKING));
+        }
+        lines
     }
 
     /// Whether the session ended because something went wrong.
@@ -141,10 +172,12 @@ impl Session {
     pub fn describe(&self) -> String {
         match self.phase() {
             Phase::Starting => format!(
-                "The session is starting ({} so far). This usually takes 3 to 6 minutes: \
+                "The session is starting ({} so far). This usually takes 5 to 10 minutes: \
                  GitHub hands out a Mac, which builds the app and starts the simulator. \
+                 A line that starts with {} names what is going on now. \
                  Call sim_status to wait for it.\n{}",
                 ui::duration(self.job.age().as_secs()),
+                ui::DOING,
                 indented(&self.progress()),
             ),
             Phase::Live => {
@@ -203,6 +236,12 @@ impl Session {
                 }
             };
             let result = sim::send_changes(&session.dir, &screen, &going, &doing);
+            // The new app has been started, which is not yet an app that
+            // shows its screen: a picture taken now is of a white one.
+            if matches!(&result, Ok(Some(rebuilt)) if rebuilt.errors.is_empty() && rebuilt.changed > 0) {
+                doing("Waiting for the app to show its screen");
+                screen.wait_for_app(&going);
+            }
             *lock(&session.rebuild) = match result {
                 Ok(Some(rebuilt)) => Rebuild::Done(rebuilt),
                 Ok(None) => Rebuild::Failed("the session ended before the rebuild was done".to_string()),
@@ -293,6 +332,23 @@ impl Session {
             sim::forget_token(&slug);
         }
     }
+}
+
+/// Whether the line names a step that was going on when it was printed.
+fn names_a_step_in_progress(line: &str) -> bool {
+    line.trim_start().starts_with(ui::DOING)
+}
+
+/// What was printed, without the steps that were going on once and are over:
+/// a line that names a step in progress holds only while it is the last one.
+pub fn current(mut lines: Vec<String>) -> Vec<String> {
+    let last = lines.len().saturating_sub(1);
+    let mut at = 0;
+    lines.retain(|line| {
+        at += 1;
+        at - 1 == last || !names_a_step_in_progress(line)
+    });
+    lines
 }
 
 /// Lines that are for a person at a terminal, or that give the viewer's
@@ -724,6 +780,32 @@ impl Screen {
         })
     }
 
+    /// Waits until the app that was just started has something on its
+    /// screen, so that the picture taken next is not of an app that has yet
+    /// to draw. The app's first elements are the sign of that. When the
+    /// simulator cannot say what is on its screen, the wait at the start has
+    /// to do.
+    pub fn wait_for_app(&self, going: &dyn Fn() -> bool) {
+        thread::sleep(LAUNCH);
+        let began = Instant::now();
+        while going() && began.elapsed() < APP_SHOWS {
+            let Ok(reply) = self.get("elements") else {
+                return;
+            };
+            if reply.status != 200 {
+                return;
+            }
+            let listed = serde_json::from_slice::<Value>(&reply.body)
+                .ok()
+                .and_then(|body| body["elements"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            if listed > 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     pub fn tap(&self, x: f64, y: f64) -> Result<()> {
         let (x, y) = self.place(x, y)?;
         self.send("tap", &json!({ "x": x, "y": y }))
@@ -971,6 +1053,50 @@ mod tests {
         let waking = Screen::new(&address).elements().err().unwrap().to_string();
         assert!(waking.contains("still getting ready"), "{waking}");
         assert!(waking.contains("Ask again"), "{waking}");
+    }
+
+    #[test]
+    fn a_step_in_progress_is_named_only_while_it_is_the_last_line() {
+        let lines = |text: &[&str]| text.iter().map(|line| line.to_string()).collect::<Vec<_>>();
+        let printed = lines(&[
+            "  ✓ Source synced",
+            "  … Compile",
+            "  ✓ Compile                        58s",
+            "  … Boot simulator",
+        ]);
+        assert_eq!(
+            current(printed.clone()),
+            lines(&["  ✓ Source synced", "  ✓ Compile                        58s", "  … Boot simulator"])
+        );
+        // Once anything follows it, the step is over.
+        let mut done = printed;
+        done.push("  ✓ Boot simulator                 2m 10s".to_string());
+        assert!(current(done).iter().all(|line| !line.contains('…')));
+        assert!(current(Vec::new()).is_empty());
+        // The line is the one the commands print.
+        assert!(names_a_step_in_progress(&ui::doing("Compile")));
+    }
+
+    #[test]
+    fn a_rebuilt_app_is_waited_for_until_it_shows_something() {
+        // One that lists its elements is not waited for beyond its start.
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let began = Instant::now();
+        Screen::new(&address).wait_for_app(&|| true);
+        assert!(began.elapsed() >= LAUNCH && began.elapsed() < LAUNCH + Duration::from_secs(5));
+        assert_eq!(asked.lock().unwrap().as_slice(), ["GET elements"]);
+
+        // A simulator that cannot say is asked once, and not waited for.
+        let (address, asked) = viewer("waking", (400, 800), (400, 800));
+        let began = Instant::now();
+        Screen::new(&address).wait_for_app(&|| true);
+        assert!(began.elapsed() < LAUNCH + Duration::from_secs(5));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+
+        // A session that has ended is not asked at all.
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        Screen::new(&address).wait_for_app(&|| false);
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     #[test]

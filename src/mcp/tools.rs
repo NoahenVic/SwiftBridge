@@ -2,7 +2,7 @@
 
 use super::job::Job;
 use super::picture::Picture;
-use super::session::{worth_telling, Phase, Session};
+use super::session::{current, worth_telling, Phase, Session};
 use crate::commands::build;
 use crate::{config, proc, ui};
 use anyhow::{anyhow, bail, Result};
@@ -21,8 +21,6 @@ const LONGEST_WAIT: u64 = 300;
 const DEFAULT_MINUTES: u64 = 15;
 /// Time the app is given to react to a touch before its picture is taken.
 const SETTLE: Duration = Duration::from_millis(700);
-/// Time a rebuilt app is given to start before its picture is taken.
-const LAUNCH: Duration = Duration::from_millis(2500);
 /// The most text typed by one call.
 const LONGEST_TEXT: usize = 2000;
 /// What a new app can start as: the names `swiftbridge create --template` takes.
@@ -34,8 +32,9 @@ on GitHub's macOS runners. Use `build` to check that a project compiles; it retu
 app in the iOS Simulator. To try the app out, open one live session with `sim_start` and keep using it: \
 look with `sim_screenshot`, or with `sim_elements`, which lists what is on the screen by name and \
 where; act with `sim_tap`, `sim_swipe`, `sim_type` and `sim_press`, and after \
-editing the app's source call `sim_reload`, which rebuilds the app inside the open session in well \
-under a minute. A session takes 3 to 6 minutes to start, so do not open a new one for every change. \
+editing the app's source call `sim_reload`, which rebuilds the app inside the open session in a quarter of \
+a minute to two minutes, depending on the Mac and on how much changed. \
+A session takes 5 to 10 minutes to start, so do not open a new one for every change. \
 Positions are pixels in the newest screenshot, measured from its top-left corner; `sim_tap` also \
 takes the label of an element instead. A tool that has to \
 wait returns after about 50 seconds with what has happened so far; call `sim_status` or `build_status` \
@@ -106,7 +105,7 @@ pub struct Tools {
 pub fn list() -> Value {
     let project = json!({
         "type": "string",
-        "description": "The app's folder: the one that holds swiftbridge.toml. Leave out to use the folder the server was started in."
+        "description": "The app's folder: the one that holds swiftbridge.toml. Leave out when the server was started in that folder, as it is when the client was. When in doubt, give the full path."
     });
     let wait = json!({
         "type": "number",
@@ -178,10 +177,10 @@ pub fn list() -> Value {
         tool(
             "sim_start",
             "Open a live simulator",
-            "Opens a live session: the app running in the iOS Simulator on a macOS runner, which the other sim_ tools can see and touch. Commits the project's changes and pushes them to its GitHub repository first. Starting takes 3 to 6 minutes; when it is not done within the wait, call sim_status. Only one session is open at a time. Answers with a screenshot once the simulator is live.",
+            "Opens a live session: the app running in the iOS Simulator on a macOS runner, which the other sim_ tools can see and touch. Puts SwiftBridge's session files in the project first (a workflow and two helper files under .github, renewed when they are from another version), then commits the project's changes and pushes them to its GitHub repository. Starting usually takes 5 to 10 minutes; when it is not done within the wait, call sim_status, which names the step that is going on. Only one session is open at a time. Answers with a screenshot once the simulator is live.",
             json!({
                 "project": project,
-                "minutes": { "type": "number", "description": "The longest the session may stay open, from 1 to 30 minutes. 15 when left out." },
+                "minutes": { "type": "number", "description": "The longest the session may stay open once the simulator is live, from 1 to 30 minutes. 15 when left out. The time it takes to start does not count." },
                 "device": device,
                 "create_repository": repository,
                 "open_viewer": { "type": "boolean", "description": "Also open the live simulator in the user's browser, so they can watch and touch it too." },
@@ -209,7 +208,7 @@ pub fn list() -> Value {
         tool(
             "sim_elements",
             "List what is on the screen",
-            "Lists what the app shows, by name: each button, field, switch, tab and piece of text, with what it holds and where to tap it in the newest screenshot's pixels. Use it to find where to tap without guessing from a picture, and to check that a screen has arrived before acting on it. It reads what the app tells iOS accessibility, so something the app only draws is not listed; sim_screenshot shows that.",
+            "Lists what the app shows, by name: each button, field, switch, tab and piece of text, with what it holds and where to tap it in the newest screenshot's pixels. Use it to find where to tap without guessing from a picture, and to check that a screen has arrived before acting on it. It reads what the app tells iOS accessibility, so something the app only draws is not listed; sim_screenshot shows that. A button that cannot be used at the moment is not always marked as disabled.",
             json!({}),
             &[],
             true,
@@ -263,7 +262,7 @@ pub fn list() -> Value {
         tool(
             "sim_reload",
             "Rebuild the app in the session",
-            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again, which takes seconds rather than a new session. Answers with the compiler's errors when the change does not build, and with a screenshot when it does.",
+            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again. That takes from a quarter of a minute to two minutes, depending on the Mac and on how much changed, against the 5 to 10 minutes of a new session. Answers with the compiler's errors when the change does not build, and with a screenshot, taken once the new app shows its screen, when it does.",
             json!({ "wait_seconds": wait }),
             &[],
             false,
@@ -550,7 +549,7 @@ impl Tools {
 
     /// Where a build stands, or how it ended.
     fn built(building: &Building) -> Answer {
-        let lines = building.job.lines();
+        let lines = current(building.job.lines());
         let text = printed(&lines);
         match building.job.ended() {
             None => Answer::ok(format!(
@@ -768,7 +767,8 @@ impl Tools {
         if report.failed {
             return Ok(Answer::failed(report.text));
         }
-        thread::sleep(LAUNCH);
+        // The rebuild has waited for the new app to show its screen.
+        thread::sleep(SETTLE);
         Ok(Self::looking(&session, report.text))
     }
 

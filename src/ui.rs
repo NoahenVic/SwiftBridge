@@ -337,6 +337,14 @@ pub fn code(text: &str) -> String {
     style(text).cyan().to_string()
 }
 
+/// Starts the line that names a step in progress.
+pub const DOING: &str = "…";
+
+/// The step that is going on now, for output that has no status line.
+pub fn doing(name: &str) -> String {
+    format!("  {} {name}", style(DOING).dim())
+}
+
 /// One finished build step, aligned with its duration.
 pub fn step(good: bool, name: &str, secs: Option<u64>) -> String {
     let mark = if good {

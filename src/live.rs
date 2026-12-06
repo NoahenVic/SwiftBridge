@@ -109,6 +109,11 @@ impl Live {
         }
     }
 
+    /// Whether there is a status line that shows what is going on.
+    pub fn animated(&self) -> bool {
+        self.running.is_some()
+    }
+
     pub fn set_message(&self, message: &str) {
         self.with(|shared| {
             if shared.message != message {

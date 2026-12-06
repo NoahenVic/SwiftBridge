@@ -451,6 +451,7 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
     let jobs_path = format!("repos/{slug}/actions/runs/{}/jobs", run.id);
     let run_path = format!("repos/{slug}/actions/runs/{}", run.id);
     let mut shown: HashSet<u64> = HashSet::new();
+    let mut named: HashSet<u64> = HashSet::new();
     let mut misses = 0;
 
     loop {
@@ -488,6 +489,13 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
                                 // A Mac has picked the run up, so the wait is over.
                                 live.set_mood(Mood::Calm);
                                 live.set_message(label);
+                                // Output that cannot be animated has no
+                                // status line, so the step is named once,
+                                // on a line of its own. Without it a long
+                                // step looks like nothing is happening.
+                                if !live.animated() && named.insert(number) {
+                                    live.println(ui::doing(label));
+                                }
                             }
                             _ => {}
                         }

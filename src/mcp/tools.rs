@@ -53,7 +53,7 @@ app misbehaves or is gone from the screen, `sim_logs` gives what it printed and,
 where it crashed. After \
 editing the app's source call `sim_reload`, which rebuilds the app inside the open session in a quarter of \
 a minute to three minutes, depending on the Mac and on how much changed. \
-A session takes 5 to 10 minutes to start, so do not open a new one for every change. \
+A session takes 5 to 12 minutes to start, so do not open a new one for every change. \
 Positions are pixels in the newest screenshot, measured from its top-left corner; `sim_tap` also \
 takes the label of an element instead. A tool that has to \
 wait returns after about 50 seconds with what has happened so far; call `sim_status` or `build_status` \
@@ -196,7 +196,7 @@ pub fn list() -> Value {
         tool(
             "sim_start",
             "Open a live simulator",
-            "Opens a live session: the app running in the iOS Simulator on a macOS runner, which the other sim_ tools can see and touch. Puts SwiftBridge's session files in the project first (a workflow and two helper files under .github, renewed when they are from another version), then commits the project's changes and pushes them to its GitHub repository. Starting usually takes 5 to 10 minutes; when it is not done within the wait, call sim_status, which names the step that is going on. Only one session is open at a time. Answers with a screenshot once the simulator is live.",
+            "Opens a live session: the app running in the iOS Simulator on a macOS runner, which the other sim_ tools can see and touch. Puts SwiftBridge's session files in the project first (a workflow and two helper files under .github, renewed when they are from another version), then commits the project's changes and pushes them to its GitHub repository. Starting usually takes 5 to 12 minutes: the session opens only once the simulator lists and pictures its screen quickly, which a small Mac takes up to four minutes to get to, and that wait is not taken from the session's minutes. When it is not done within the wait, call sim_status, which names the step that is going on. Only one session is open at a time. Answers with a screenshot once the simulator is live.",
             json!({
                 "project": project,
                 "minutes": { "type": "number", "description": "The longest the session may stay open once the simulator is live, from 1 to 30 minutes. 15 when left out. The time it takes to start does not count. A session cannot be made longer afterwards, so ask for 30 when you mean to change the app and reload it: a reload and getting back to the screen you were on takes about two minutes." },
@@ -309,7 +309,7 @@ pub fn list() -> Value {
         tool(
             "sim_reload",
             "Rebuild the app in the session",
-            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again. That takes from a quarter of a minute to three minutes, depending on the Mac and on how much changed, against the 5 to 10 minutes of a new session. Answers with the compiler's errors when the change does not build, and with a screenshot, taken once the new app shows its screen, when it does. The new app starts from its first screen, and what the old one held in memory is gone. A change that does not build stays committed and pushed; the app from before keeps running. When the Mac could not rebuild the app for a reason that is not in the code, the answer says so: call sim_reload again then, and leave the code as it is.",
+            "Call this after editing the app's source. Commits the project's changes, pushes them to its GitHub repository, rebuilds the app inside the open session and starts it again. That takes from a quarter of a minute to three minutes, depending on the Mac and on how much changed, against the 5 to 12 minutes of a new session. Answers with the compiler's errors when the change does not build, and with a screenshot, taken once the new app shows its screen, when it does. The new app starts from its first screen, and what the old one held in memory is gone. A change that does not build stays committed and pushed; the app from before keeps running. When the Mac could not rebuild the app for a reason that is not in the code, the answer says so: call sim_reload again then, and leave the code as it is.",
             json!({ "wait_seconds": wait }),
             &[],
             false,

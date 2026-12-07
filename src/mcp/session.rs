@@ -272,7 +272,7 @@ impl Session {
     pub fn describe(&self) -> String {
         match self.phase() {
             Phase::Starting => format!(
-                "The session is starting ({} so far). This usually takes 5 to 10 minutes: \
+                "The session is starting ({} so far). This usually takes 5 to 12 minutes: \
                  GitHub hands out a Mac, which builds the app and starts the simulator. \
                  A line that starts with {} names what is going on now. \
                  Call sim_status to wait for it.\n{}",

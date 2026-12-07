@@ -644,4 +644,138 @@ for build, state, mac in (
     assert (told["state"], told["mac"], told["finished"]) == (state, mac, rebuild.asked), told
     assert bool(told["errors"]) == (state == "failed"), told
 agent.log = real_log
+
+
+# Before a session opens for someone who reads the screen's list, the device
+# is asked for the list and for pictures until both come quickly. In session
+# #56, on a Mac with three cores, the first list took 72 seconds and the
+# pictures after it 26, 12 and 15, with about one second each two minutes on.
+def settling(answers):
+    """Settles a window whose lists and pictures take what `answers` say, in
+    the order they are asked for: ("list", seconds), ("empty", seconds) for
+    a list from a device that has not described its screen yet, or
+    ("picture", seconds), with None for one that does not come. When they
+    run out, the last one or, after a picture, the last two are given again
+    and again. Gives what was logged, how long it took and how many answers
+    were used."""
+    window = agent.Window()
+    clock, used, logged, wrong = [5000.0], [0], [], []
+    again = 2 if answers[-1][0] == "picture" else 1
+
+    def answer(kinds, lost):
+        at = used[0] if used[0] < len(answers) else len(answers) - again + (used[0] - len(answers)) % again
+        used[0] += 1
+        asked, took = answers[at]
+        if asked not in kinds:
+            # Written down as well, since settling takes a failure for a
+            # Mac that did not answer.
+            wrong.append((kinds, answers[at], used[0]))
+            raise AssertionError(wrong[-1])
+        if took is None:
+            clock[0] += lost
+            raise RuntimeError("it did not come")
+        clock[0] += took
+        if asked == "list":
+            window.described = True
+
+    def elements(patience=None):
+        # Settling looks once, and does not wait as an answer to somebody does.
+        if patience != 0:
+            wrong.append(("patience", patience))
+        answer(("list", "empty"), 25)
+
+    window.elements = elements
+    window.picture = lambda target: answer(("picture",), 15)
+    real = agent.time.time, agent.time.sleep, agent.log
+    agent.time.time = lambda: clock[0]
+    agent.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    agent.log = logged.append
+    try:
+        window.settle()
+    finally:
+        agent.time.time, agent.time.sleep, agent.log = real
+    assert not wrong, wrong
+    return logged, clock[0] - 5000.0, used[0]
+
+
+# A Mac that answers quickly from the start: three rounds, and no waiting.
+assert agent.SETTLE_ROUNDS == 3
+logged, took, used = settling([
+    ("list", 1.2), ("picture", 0.8), ("list", 1.0), ("picture", 0.9), ("list", 1.1), ("picture", 0.7)])
+assert logged == ["settled after 6 s and 3 tries: the list took 1.1 s and a picture 0.7 s"], logged
+assert used == 6 and abs(took - 5.7) < 1e-6, (used, took)
+
+# A busy one: the helper does not come to an end, then the device has
+# nothing to say yet, and no picture is taken in that time. Then both come
+# slowly, then quickly twice, then a slow list again, which means starting
+# to count anew.
+logged, took, used = settling([
+    ("list", None), ("empty", 2.0),
+    ("list", 9.0), ("picture", 12.0),
+    ("list", 1.5), ("picture", 6.0),
+    ("list", 1.2), ("picture", 0.9),
+    ("list", 1.0), ("picture", 0.8),
+    ("list", 5.0), ("picture", 1.0),
+    ("list", 1.1), ("picture", 0.8),
+    ("list", 1.0), ("picture", 0.7),
+    ("list", 0.9), ("picture", 0.7),
+])
+assert logged == ["settled after 91 s and 10 tries: the list took 0.9 s and a picture 0.7 s"], logged
+assert used == 18
+
+# One that stays busy is not waited for without end, and the log says so.
+logged, took, used = settling([("list", 10.0), ("picture", 10.0)])
+assert len(logged) == 1 and logged[0].startswith("not settled after "), logged
+assert logged[0].endswith("the list took 10.0 s and a picture 10.0 s; the session opens all the same"), logged
+assert agent.SETTLE_LIMIT <= took < agent.SETTLE_LIMIT + 25, took
+logged, took, used = settling([("list", 1.0), ("picture", None)])
+assert logged[0].endswith("the list took 1.0 s and a picture too long; the session opens all the same"), logged
+
+# A device that never describes its screen, or a screen that names nothing:
+# looked at lightly, never pictured, and given up on after the same time.
+logged, took, used = settling([("empty", 1.0)])
+assert len(logged) == 1 and logged[0].startswith("not settled after "), logged
+assert logged[0].endswith("the device has not described its screen; the session opens all the same"), logged
+assert agent.SETTLE_LIMIT <= took < agent.SETTLE_LIMIT + 6, took
+assert used == round(took / (1.0 + agent.SETTLE_PAUSE)), (used, took)
+
+# The route without a window is not waited for, and says a line that the
+# workflow's wait ends on all the same.
+logged = []
+real_log, agent.log = agent.log, logged.append
+agent.WebDriver().settle()
+agent.log = real_log
+assert len(logged) == 1 and "settled" in logged[0], logged
+
+# The session's end is read from the file the workflow writes when it opens
+# the session: nothing before that, and nothing from a file half written.
+with tempfile.TemporaryDirectory() as folder:
+    agent.SESSION_ENDS_FILE = os.path.join(folder, "session.ends")
+    assert agent.session_ends() == 0.0
+    with open(agent.SESSION_ENDS_FILE, "w") as file:
+        file.write("")
+    assert agent.session_ends() == 0.0
+    os.remove(agent.SESSION_ENDS_FILE)
+
+    # Nobody can come before the session is open, however long that takes:
+    # the session is ended for want of visitors only that long after it opened.
+    clock, ended = [9000.0], []
+
+    def passing(seconds):
+        clock[0] += seconds
+        if clock[0] >= 9400.0 and not os.path.exists(agent.SESSION_ENDS_FILE):
+            with open(agent.SESSION_ENDS_FILE, "w") as file:
+                file.write("1796574413\n")
+
+    real = agent.time.time, agent.time.sleep, agent.log, agent.end_session
+    agent.time.time, agent.time.sleep = (lambda: clock[0]), passing
+    agent.log, agent.end_session = (lambda message: None), (lambda: ended.append(clock[0]))
+    agent.last_seen = 9000.0
+    try:
+        agent.watch_idle()
+    finally:
+        agent.time.time, agent.time.sleep, agent.log, agent.end_session = real
+    assert agent.session_ends() == 1796574413.0
+    assert len(ended) == 1 and 9400.0 + agent.IDLE_SECONDS < ended[0] <= 9400.0 + agent.IDLE_SECONDS + 6, ended
+    agent.SESSION_ENDS_FILE = ""
 print("ok")

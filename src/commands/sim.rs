@@ -138,6 +138,7 @@ pub fn run(args: SimArgs) -> Result<()> {
         format!("device={device}"),
         format!("runner={}", cfg.build.runner),
         format!("minutes={minutes}"),
+        format!("settle={}", args.settle),
     ];
     let mut attempt = 1;
     loop {

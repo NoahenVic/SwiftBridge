@@ -643,9 +643,12 @@ impl Tools {
         let minutes = args["minutes"].as_f64().unwrap_or(DEFAULT_MINUTES as f64).clamp(1.0, 30.0) as u64;
         // The app is rebuilt when sim_reload asks, not whenever a file is
         // saved, so that a rebuild never starts halfway through an edit.
+        // An agent reads the screen's list, which a device takes a while to
+        // start giving: the session is to open once it does so quickly.
         let mut command = vec![
             "sim".to_string(),
             "--no-watch".to_string(),
+            "--settle".to_string(),
             "--minutes".to_string(),
             minutes.to_string(),
         ];

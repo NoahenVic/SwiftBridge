@@ -85,6 +85,12 @@ pub struct SimArgs {
     #[arg(long)]
     pub no_watch: bool,
 
+    /// Open the session only once the simulator lists and pictures its
+    /// screen quickly, which a small Mac takes a minute or two to get to.
+    /// For a program that reads the screen; the MCP server asks for it
+    #[arg(long)]
+    pub settle: bool,
+
     /// Skip prompts; a missing GitHub repository is created as private
     #[arg(long, short = 'y')]
     pub yes: bool,

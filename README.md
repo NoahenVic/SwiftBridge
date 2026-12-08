@@ -159,6 +159,7 @@ swiftbridge build
 | `swiftbridge device "iPhone 17"` | Sets it by name; `--auto` goes back to the Mac's newest iPhone Pro |
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
+| `swiftbridge sim --settle` | Opens the session only once the simulator lists and pictures its screen quickly; for a program that reads the screen |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project |
 | `swiftbridge update` | Installs the newest version; see [Updating](#updating) |
 | `swiftbridge mcp` | Lets an AI agent build and drive the simulator; see [For AI agents](#for-ai-agents-mcp) |
@@ -238,6 +239,14 @@ the home screen or opening Control Center, drop to a few pictures a second.
 A session is built to hold up on the smaller Mac. It opens only once the video
 can start, so the first thing you see moves. A rebuild runs at low priority,
 taking what drawing and recording the screen leave over.
+
+A program that reads the screen needs more than a video that moves: it asks
+the simulator what is on its screen, and a simulator that has just booted on
+the smaller Mac answers that slowly or not at all for a minute or two. With
+`--settle` the session opens only once a list of the screen and a picture of
+it both come quickly, three times in a row, or after four minutes. The
+session's time limit starts after that wait. The MCP server passes it for
+every session it opens; watching the video yourself, you do not need it.
 
 On a Mac that busy, the build tool does not always find the simulator it is to
 build for, though your app is running on it: the simulator's service was slow
@@ -369,7 +378,30 @@ How it behaves:
   takes their installation out of a start. Of the six sessions measured
   since, one was live after 4 minutes and the others after 6½ to 8½: what is
   left is the simulator's boot, the app's install and the Simulator's window,
-  and those took one Mac two and a half minutes and another one seven.
+  and those took one Mac two and a half minutes and another one seven. The
+  wait in the next point comes on top: the three sessions with it opened 4,
+  7½ and 11½ minutes after their Mac had started.
+- A session is handed to the agent only once the simulator answers quickly.
+  On a 3-core Mac a simulator that has just booted keeps every core busy,
+  and the first time it is asked what is on its screen stops everything
+  else: in eleven sessions before this, four had no picture when they went
+  live, and the first calls took up to 27 seconds or failed, while the
+  session's minutes ran. So the Mac asks itself before the session opens
+  (`swiftbridge sim --settle`, which the server passes): a light look every
+  few seconds until the simulator describes its screen, then a list and a
+  picture until both come quickly three times in a row, or until four
+  minutes have passed. The session's minutes start after that. In three
+  sessions with it the wait took 20 seconds, one minute and three minutes,
+  the first lists and pictures then came in ½ to 3½ seconds, and the session
+  said it would close in 7m 43s to 7m 48s of its 8 minutes, where one before
+  said 6m 59s.
+- That wait does not make a small Mac quick for the rest of the session. The
+  simulator's own background work comes back in bursts. In one of the three
+  sessions the first tap took 20 seconds to answer, and pictures 8 to 11
+  seconds for the minute or two after; no call failed. In another the app
+  took most of a minute to show its next screen, a minute after the session
+  opened, and two taps by label failed because of it. `sim_wait` is the
+  answer to a screen that is slow to arrive; nothing shortens the burst.
 - In a session the app is rebuilt when the agent calls `sim_reload`, not
   whenever a file is saved, so a rebuild never starts halfway through an edit.
   In a session on a 5-core Mac, a change that did not compile came back with
@@ -391,10 +423,11 @@ How it behaves:
   of the newest screenshot. `sim_tap` takes one of those labels instead of a
   position. Something the app only draws, without describing it, is in the
   picture and not in the list. The simulator starts describing its screen the
-  first time it is asked, once in a session, and a session is handed to the
-  agent when it has, or after 40 seconds. On a 3-core Mac that start took
-  from seven seconds to a couple of minutes. An agent that asks before it is
-  over is told to ask again; after that a list takes one to four seconds.
+  first time it is asked, once in a session. On a 3-core Mac that start took
+  from seven seconds to two and a half minutes, and it is what the wait
+  before a session opens is for. Should it not be over by then, an agent
+  that asks is told to ask again. After it a list takes one to four seconds,
+  and longer while the Mac is busy with something else.
 - The list says what a picture does not. A button that cannot be used is
   marked `disabled`, and of two elements with one label `sim_tap` takes the
   one that can be used. An empty field is listed by its placeholder, and a

@@ -138,6 +138,7 @@ pub fn run() -> Result<()> {
                 device: None,
                 no_open: false,
                 no_watch: false,
+                settle: false,
                 yes: false,
             })
             .map(|_| Mood::Calm),

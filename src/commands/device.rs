@@ -150,6 +150,9 @@ pub fn choose(current: &str) -> Result<Option<String>> {
 pub fn set(dir: &Path, device: &str) -> Result<()> {
     if !device.is_empty() {
         config::validate_device(device)?;
+        if let Some(note) = unknown_to_mac(device, &memory::load().simulators) {
+            ui::warn(note);
+        }
     }
     let path = dir.join(config::FILE);
     let before = fs::read_to_string(&path).with_context(|| format!("cannot read {}", config::FILE))?;
@@ -232,6 +235,17 @@ pub fn mismatch(wanted: &str, used: Option<&str>) -> Option<String> {
     Some(format!("This Mac has no \"{wanted}\", so it ran {used}"))
 }
 
+/// A line to show when the name is not one the Mac listed, or `None` when
+/// there is nothing to say: the Mac has not listed any yet, or it has this one.
+pub fn unknown_to_mac(device: &str, known: &[String]) -> Option<String> {
+    if device.is_empty() || known.is_empty() || known.iter().any(|name| name == device) {
+        return None;
+    }
+    Some(format!(
+        "\"{device}\" is not one of the simulators this Mac listed. If the Mac does not have it, a build runs the newest iPhone Pro instead."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +296,18 @@ mod tests {
         assert_eq!(mismatch("iPhone 17 Pro", Some("iPhone 17 Pro")), None);
         assert_eq!(mismatch("iPhone 17 Pro", None), None);
         assert!(mismatch("iPhone 12", Some("iPhone 17 Pro")).unwrap().contains("iPhone 12"));
+    }
+
+    #[test]
+    fn a_name_the_mac_never_listed_is_flagged_when_it_has_listed_any() {
+        let known = ["iPhone 17 Pro".to_string(), "iPad Pro 13-inch (M5)".to_string()];
+        assert_eq!(unknown_to_mac("", &known), None);
+        assert_eq!(unknown_to_mac("iPhone 17 Pro", &known), None);
+        assert_eq!(unknown_to_mac("iPad Pro 13-inch (M5)", &known), None);
+        assert!(unknown_to_mac("iPhone duo", &known)
+            .unwrap()
+            .contains("iPhone duo"));
+        // Nothing listed yet: there is nothing to check against.
+        assert_eq!(unknown_to_mac("iPhone duo", &[]), None);
     }
 }

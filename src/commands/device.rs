@@ -242,7 +242,7 @@ pub fn unknown_to_mac(device: &str, known: &[String]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "\"{device}\" is not one of the simulators this Mac listed. If the Mac does not have it, a build runs the newest iPhone Pro instead."
+        "\"{device}\" was not in the last reported simulator list. If it is unavailable, the build may pick a different simulator."
     ))
 }
 

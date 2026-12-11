@@ -874,6 +874,54 @@ pub fn waiting(memory: &memory::Memory) -> Option<Version> {
     (usable && latest > Version::current()).then_some(latest)
 }
 
+/// How this copy stands against what has been published.
+#[derive(Debug, PartialEq)]
+pub enum Standing {
+    /// Built from source, so it is brought up to date by building it again.
+    FromSource,
+    /// Looking for a newer version is switched off.
+    NotAsked,
+    /// GitHub did not answer.
+    Unknown,
+    Newest,
+    Behind(Version),
+}
+
+/// Asks GitHub now whether a newer version is out, for `swiftbridge doctor`.
+/// The answer is noted for the menu as well, the way the check in the
+/// background notes it. `SWIFTBRIDGE_NO_UPDATE_CHECK` switches this off too.
+pub fn standing() -> Standing {
+    if Platform::this().is_none() || home().is_ok_and(|dir| built_from_source(&dir)) {
+        return Standing::FromSource;
+    }
+    if std::env::var_os("SWIFTBRIDGE_NO_UPDATE_CHECK").is_some() {
+        return Standing::NotAsked;
+    }
+    let standing = standing_at(&Source::github(), &Version::current(), Duration::from_secs(8));
+    memory::update(|memory| match &standing {
+        Standing::Behind(newer) => {
+            memory.update_checked = now();
+            memory.update_latest = Some(newer.to_string());
+        }
+        Standing::Newest => {
+            memory.update_checked = now();
+            memory.update_latest = None;
+        }
+        // No answer is no reason to put off the next check in the background.
+        _ => {}
+    });
+    standing
+}
+
+fn standing_at(source: &Source, current: &Version, wait: Duration) -> Standing {
+    // Someone on a beta is told of betas; everyone else only of final ones.
+    match newest(source, current.is_beta(), wait) {
+        Ok(Some(release)) if release.version > *current => Standing::Behind(release.version),
+        Ok(_) => Standing::Newest,
+        Err(_) => Standing::Unknown,
+    }
+}
+
 /// Asks GitHub for the newest version in the background, at most once a day,
 /// and notes the answer for the menu to show. It never holds anything up and
 /// never complains. `SWIFTBRIDGE_NO_UPDATE_CHECK` switches it off.
@@ -1069,6 +1117,30 @@ pub(crate) mod tests {
     }
 
     pub(crate) const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_copy_is_told_whether_a_newer_version_is_out() {
+        let github = stand(|base| published(base, &["v0.2.0", "v0.3.0", "v0.4.0-beta.1"]));
+        let ask = |current: &str| standing_at(&github.source, &version(current), WAIT);
+        assert_eq!(ask("0.2.0"), Standing::Behind(version("0.3.0")));
+        assert_eq!(ask("0.3.0"), Standing::Newest);
+        // A beta is only news to someone who is on one.
+        assert_eq!(ask("0.3.1-beta.1"), Standing::Behind(version("0.4.0-beta.1")));
+        // Ahead of everything published, as a copy being worked on is.
+        assert_eq!(ask("9.0.0"), Standing::Newest);
+
+        // Nothing published yet is not something to report.
+        let empty = stand(|_| HashMap::new());
+        assert_eq!(standing_at(&empty.source, &version("0.2.0"), WAIT), Standing::Newest);
+
+        // Nobody answers at an address that was just let go of.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let nowhere = Source {
+            api: format!("http://{gone}/api"),
+            downloads: format!("http://{gone}/dl/"),
+        };
+        assert_eq!(standing_at(&nowhere, &version("0.2.0"), WAIT), Standing::Unknown);
+    }
 
     #[test]
     fn the_newest_final_version_is_found_and_betas_only_when_asked() {

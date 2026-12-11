@@ -96,8 +96,10 @@ ask with `--beta`, or when the version you have is a beta itself.
 
 The menu looks for a newer version at most once a day, in the background, and
 shows an **Update** line when there is one. That is a single request to
-GitHub that carries the program's name and version and nothing about you. Set
-`SWIFTBRIDGE_NO_UPDATE_CHECK=1` to switch it off.
+GitHub that carries the program's name and version and nothing about you.
+`swiftbridge doctor`, which is **Check setup** in the menu, asks the same each
+time it runs and offers to install what it finds. Set
+`SWIFTBRIDGE_NO_UPDATE_CHECK=1` to switch both off.
 
 ## Requirements
 
@@ -127,16 +129,23 @@ swiftbridge
 The menu is short, and each line opens what belongs to it:
 
 - **Build** has the Debug and the Release build, one
-  [for your iPhone](#on-your-own-iphone), and the last screenshot. Once a
-  build has brought back an `.ipa`, **Install on iPhone** is there too.
+  [for your iPhone](#on-your-own-iphone), and the last screenshot.
 - **Simulator** opens the live simulator, or chooses the device the app runs
   on, from the list the Mac reported at your last build or session.
+- **Install on iPhone** puts the app on the iPhone on your cable. It takes
+  the `.ipa` your last build for the iPhone brought back; when there is none
+  yet, it makes that build first. It is [an optional part](#on-your-own-iphone)
+  that asks before it downloads anything.
 - **Manage apps** lists the apps you have worked on and any in the folders
   below the current one, so you can carry on with one from any folder. It is
   also where a new app is made: it asks where the app should go, with the
   folder your last app went into on top, and lets you walk through your
   folders or make a new one. Then it asks whether the app starts empty or as
   [the demo app](#the-demo-app).
+
+- **Check setup** is `swiftbridge doctor`: it verifies git, your GitHub
+  sign-in and the folder you are in, and asks GitHub whether a newer
+  SwiftBridge is out. When one is, it offers to install it there and then.
 
 Esc goes back one step, and out of the program from the main menu.
 
@@ -178,7 +187,7 @@ swiftbridge build
 | `swiftbridge install` | Signs the newest `.ipa` with your Apple ID and puts it on the iPhone on the USB cable; an optional part that asks first, see [On your own iPhone](#on-your-own-iphone) |
 | `swiftbridge install App.ipa` | The same, for an `.ipa` you name |
 | `swiftbridge install --remove` | Takes the sideload helper away again |
-| `swiftbridge doctor` | Checks your tools, GitHub sign-in and project, and Apple's device service if you have the sideload helper |
+| `swiftbridge doctor` | Checks your tools, GitHub sign-in and project, whether a newer version is out, and Apple's device service if you have the sideload helper |
 | `swiftbridge update` | Installs the newest version; see [Updating](#updating) |
 | `swiftbridge mcp` | Lets an AI agent build and drive the simulator; see [For AI agents](#for-ai-agents-mcp) |
 

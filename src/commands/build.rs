@@ -15,13 +15,18 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WORKFLOW: &str = "swiftbridge.yml";
 const ARTIFACT: &str = "swiftbridge-output";
+/// The build workflow as a new project gets it.
+const CURRENT_WORKFLOW: &str = include_str!("../../templates/workflow.yml");
+/// Where that workflow can be read, for copying a step out of it by hand.
+const WORKFLOW_ONLINE: &str =
+    "https://github.com/NoahenVic/SwiftBridge/blob/main/templates/workflow.yml";
 
 pub(crate) struct Run {
     pub(crate) id: String,
@@ -50,7 +55,12 @@ pub fn run(args: BuildArgs) -> Result<()> {
     }
     crate::memory::remember_app(&dir);
 
-    ui::title("build", &format!("{} · {configuration}", cfg.app.name));
+    let what = if args.ipa {
+        format!("{} · {configuration} · with .ipa", cfg.app.name)
+    } else {
+        format!("{} · {configuration}", cfg.app.name)
+    };
+    ui::title("build", &what);
     println!();
 
     if !dir.join(".github/workflows").join(WORKFLOW).exists() {
@@ -65,17 +75,28 @@ pub fn run(args: BuildArgs) -> Result<()> {
             "Run `gh auth login`, then try again.",
         ));
     }
+    // Before the source is synced, so that a workflow replaced here is
+    // pushed with everything else.
+    if args.ipa {
+        ensure_packaging(&dir)?;
+    }
 
     let slug = ensure_repository(&dir, &cfg, args.yes)?;
     let branch = sync_source(&dir)?;
 
     let started = Instant::now();
-    let fields = [
+    let mut fields = vec![
         format!("scheme={}", cfg.scheme()),
         format!("configuration={configuration}"),
         format!("device={device}"),
         format!("runner={}", cfg.build.runner),
     ];
+    // Named only when asked for: GitHub refuses a run that is given an input
+    // its workflow does not have, and an older project's workflow has no
+    // `ipa`.
+    if args.ipa {
+        fields.push("ipa=true".to_string());
+    }
     let mut attempt = 1;
     let (run, live, conclusion) = loop {
         let run = dispatch(&slug, &branch, WORKFLOW, &fields, "build", "Build")?;
@@ -118,6 +139,67 @@ pub fn run(args: BuildArgs) -> Result<()> {
             Err(ui::hinted("The build was cancelled", run.url))
         }
         _ => fail(&cfg, &slug, &run, configuration, total, live),
+    }
+}
+
+/// Whether a build workflow can be asked for an .ipa: whether it has the
+/// `ipa` input. One written before that input existed does not.
+fn packages_ipa(workflow: &str) -> bool {
+    workflow.lines().any(|line| line.trim() == "ipa:")
+}
+
+/// Makes sure the project's build workflow can package an .ipa. A project
+/// made by an earlier version has a workflow that cannot, and it is replaced
+/// only when the user says so, because they may have changed it.
+fn ensure_packaging(dir: &Path) -> Result<()> {
+    let path = dir.join(".github/workflows").join(WORKFLOW);
+    let text = fs::read_to_string(&path).context("cannot read the build workflow")?;
+    if packages_ipa(&text) {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(ui::hinted(
+            "This project's build workflow cannot make an .ipa yet",
+            format!(
+                "It was written by an earlier SwiftBridge. Run `swiftbridge build --ipa` in a terminal to have it replaced,\nor copy the `ipa` input and the \"Package for iPhone\" step into .github/workflows/{WORKFLOW} from\n{WORKFLOW_ONLINE}"
+            ),
+        ));
+    }
+
+    ui::info("This project's build workflow was written by an earlier SwiftBridge and cannot make an .ipa yet.");
+    let choice = Select::with_theme(&ui::theme())
+        .with_prompt(format!("Replace .github/workflows/{WORKFLOW} with the current one?"))
+        .items(&[
+            "Replace it  (changes you made to that file go; git keeps the old one)",
+            "Cancel",
+        ])
+        .default(0)
+        .interact()
+        .context("could not read your choice")?;
+    if choice != 0 {
+        bail!("cancelled before changing the build workflow");
+    }
+    // Shell on the runner needs Unix line endings.
+    fs::write(&path, CURRENT_WORKFLOW.replace("\r\n", "\n"))
+        .context("cannot write the build workflow")?;
+    ui::ok("Replaced the build workflow with the current one");
+    Ok(())
+}
+
+/// The .ipa among a build's results, when the build made one.
+fn find_ipa(out_dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(out_dir)
+        .ok()?
+        .filter_map(|item| Some(item.ok()?.path()))
+        .find(|path| path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("ipa")))
+}
+
+/// A file's size as a person reads it: "840 KB", "3.4 MB".
+fn file_size(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else {
+        format!("{} KB", bytes.div_ceil(1000))
     }
 }
 
@@ -593,6 +675,15 @@ fn succeed(
         let shown = screenshot.strip_prefix(dir).unwrap_or(&screenshot);
         rows.push(("Screenshot", shown.display().to_string()));
     }
+    let ipa = find_ipa(&out_dir);
+    if let Some(ipa) = &ipa {
+        let shown = ipa.strip_prefix(dir).unwrap_or(ipa).display().to_string();
+        let size = fs::metadata(ipa).map(|file| file_size(file.len()));
+        rows.push(match size {
+            Ok(size) => ("iPhone app", format!("{shown}  ({size})")),
+            Err(_) => ("iPhone app", shown),
+        });
+    }
 
     println!();
     ui::panel(&format!("Build #{}", run.number), &rows, Tone::Good);
@@ -601,6 +692,17 @@ fn succeed(
         println!();
         ui::warn(note);
         ui::hint("Pick one this Mac has with `swiftbridge device`.");
+    }
+    if args.ipa {
+        println!();
+        if ipa.is_some() {
+            ui::info("The .ipa is not signed, so an iPhone does not take it as it is.");
+            ui::hint("A sideloading tool such as Sideloadly signs it with your Apple ID and installs it.");
+            ui::hint("With a free Apple ID the app works for 7 days, and is then installed again.");
+        } else {
+            ui::warn("The build brought back no .ipa.");
+            ui::hint("The \"Package for iPhone\" step of the run, linked above, says why.");
+        }
     }
     println!();
 
@@ -859,6 +961,42 @@ mod tests {
         assert_eq!(run_in("https://github.com/octo/MyApp/actions/runs/"), None);
         assert_eq!(run_in("https://github.com/octo/actions/runs/12"), None);
         assert_eq!(run_in("https://github.com/octo/MyApp/extra/actions/runs/12"), None);
+    }
+
+    #[test]
+    fn knows_a_workflow_that_packages_an_ipa_from_one_that_does_not() {
+        assert!(packages_ipa(CURRENT_WORKFLOW));
+        // The step is there as well, or the input would ask for nothing.
+        assert!(CURRENT_WORKFLOW.contains("- name: Package for iPhone"));
+        assert!(CURRENT_WORKFLOW.contains("if: ${{ inputs.ipa }}"));
+
+        let earlier = "on:\n  workflow_dispatch:\n    inputs:\n      runner:\n        default: macos-latest\n";
+        assert!(!packages_ipa(earlier));
+        // A word in a comment or a file's name is not the input.
+        assert!(!packages_ipa("# makes no ipa: yet\n      - run: zip out/App.ipa Payload\n"));
+    }
+
+    #[test]
+    fn finds_the_ipa_among_a_builds_results() {
+        let folder = std::env::temp_dir().join(format!("swiftbridge-ipa-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("screenshot.png"), b"png").unwrap();
+        fs::write(folder.join("Demo.app.zip"), b"zip").unwrap();
+        assert_eq!(find_ipa(&folder), None);
+
+        fs::write(folder.join("Demo.ipa"), b"ipa").unwrap();
+        assert_eq!(find_ipa(&folder), Some(folder.join("Demo.ipa")));
+        let _ = fs::remove_dir_all(&folder);
+
+        assert_eq!(find_ipa(&folder), None);
+    }
+
+    #[test]
+    fn says_a_files_size_briefly() {
+        assert_eq!(file_size(1), "1 KB");
+        assert_eq!(file_size(840_000), "840 KB");
+        assert_eq!(file_size(3_449_000), "3.4 MB");
     }
 
     #[test]

@@ -35,7 +35,7 @@ const NAME_WIDTH: usize = 22;
 enum Action {
     /// Opens the list of builds.
     Builds,
-    Build { release: bool },
+    Build { release: bool, ipa: bool },
     Screenshot(PathBuf),
     /// Opens the list for the simulator.
     Simulators,
@@ -126,9 +126,10 @@ pub fn run() -> Result<()> {
         }
 
         let outcome = match action {
-            Action::Build { release } => build::run(BuildArgs {
+            Action::Build { release, ipa } => build::run(BuildArgs {
                 release,
                 device: None,
+                ipa,
                 no_open: false,
                 yes: false,
             })
@@ -256,12 +257,17 @@ fn build_menu(dir: &Path, app: &Project) -> Menu {
         item(
             "Debug",
             "The everyday build: run it in a simulator and get a screenshot",
-            Action::Build { release: false },
+            Action::Build { release: false, ipa: false },
         ),
         item(
             "Release",
             "The same, with the Release configuration",
-            Action::Build { release: true },
+            Action::Build { release: true, ipa: false },
+        ),
+        item(
+            "For your iPhone",
+            "The Release build as an unsigned .ipa as well, to sideload",
+            Action::Build { release: true, ipa: true },
         ),
     ];
     if let Some((number, path)) = last_screenshot(dir) {
@@ -689,7 +695,7 @@ mod tests {
             assert!(menu.inner);
             assert!(matches!(menu.items.last().map(|item| &item.action), Some(Action::Back)));
         }
-        assert_eq!(names(&menus[0]), ["Debug", "Release", "Back"]);
+        assert_eq!(names(&menus[0]), ["Debug", "Release", "For your iPhone", "Back"]);
         assert_eq!(names(&menus[1]), ["Open live simulator", "Choose device", "Back"]);
         assert_eq!(names(&menus[2]), ["Notes", "In another folder…", "New app…", "Back"]);
         assert_eq!(names(&apps_menu(here, &[])), ["New app…", "In another folder…", "Back"]);

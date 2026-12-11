@@ -22,7 +22,7 @@ isideload = "0.6.0"
 # and TLS library (ring) as isideload asks for, so it is compiled once.
 idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 # Reads the password from the console without showing it.
 rpassword = "7"
 # The error type isideload's questions (two-factor code, certificates) answer with.

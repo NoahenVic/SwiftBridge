@@ -3,9 +3,10 @@
 //! put it on the phone, using the `isideload` crate?
 //!
 //!   sideload-probe devices           lists the iPhones this PC can see
+//!   sideload-probe helper            checks that the helper server answers
 //!   sideload-probe install App.ipa   signs the .ipa and installs it
 //!
-//! `devices` needs no Apple ID. `install` asks for one at the terminal: the
+//! `devices` and `helper` need no Apple ID. `install` asks for one at the terminal: the
 //! password is read from the console with nothing shown, is handed to
 //! isideload's sign-in, and is never taken from an argument, a file or the
 //! environment, never written anywhere and never printed.
@@ -15,9 +16,11 @@ use idevice::provider::IdeviceProvider;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use idevice::IdeviceService;
 use isideload::anisette::remote_v3::{RemoteV3AnisetteProvider, DEFAULT_ANISETTE_V3_URL};
+use isideload::anisette::AnisetteDataGenerator;
 use isideload::auth::apple_account::{
     AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
 };
+use isideload::auth::grandslam::GrandSlam;
 use isideload::dev::certificates::DevelopmentCertificate;
 use isideload::dev::developer_session::DeveloperSession;
 use isideload::dev::teams::DeveloperTeam;
@@ -28,6 +31,9 @@ use isideload::util::keyring_storage::KeyringStorage;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::RwLock;
 use tracing_subscriber::filter::LevelFilter;
 
 /// The name this probe gives itself: to the iPhone, on the signing
@@ -39,6 +45,10 @@ A probe for a possible `swiftbridge install`. It is not part of SwiftBridge.
 
   sideload-probe devices
       Lists the iPhones and iPads this PC can see. Needs no Apple ID.
+
+  sideload-probe helper [--anisette <URL>] [--verbose]
+      Checks that the helper (anisette) server answers, the step a sign-in
+      starts with. Needs no Apple ID and sends nothing about you.
 
   sideload-probe install <app.ipa> [--udid <UDID>] [--anisette <URL>] [--verbose]
       Signs the .ipa with your Apple ID and installs it on the iPhone on the
@@ -53,6 +63,10 @@ A probe for a possible `swiftbridge install`. It is not part of SwiftBridge.
 enum Command {
     Help,
     Devices,
+    Helper {
+        anisette: Option<String>,
+        verbose: bool,
+    },
     Install(InstallArgs),
 }
 
@@ -74,6 +88,18 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             None => Ok(Command::Devices),
             Some(extra) => Err(format!("`devices` takes nothing else, but got `{extra}`")),
         },
+        Some("helper") => {
+            let mut anisette = None;
+            let mut verbose = false;
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--verbose" => verbose = true,
+                    "--anisette" => anisette = Some(value_of("--anisette", rest.next())?),
+                    other => return Err(format!("`helper` does not take `{other}`")),
+                }
+            }
+            Ok(Command::Helper { anisette, verbose })
+        }
         Some("install") => {
             let mut ipa = None;
             let mut udid = None;
@@ -123,6 +149,7 @@ async fn main() -> ExitCode {
             Ok(())
         }
         Ok(Command::Devices) => devices().await,
+        Ok(Command::Helper { anisette, verbose }) => helper(anisette, verbose).await,
         Ok(Command::Install(args)) => install(args).await,
         Err(problem) => Err(format!("{problem}\n\n{USAGE}")),
     };
@@ -316,6 +343,17 @@ async fn install(args: InstallArgs) -> Result<(), String> {
         return Ok(());
     }
 
+    start_isideload(args.verbose)?;
+
+    // The slow and unsteady step goes first, while nothing has been typed:
+    // nobody should enter a password only to hear that a server is slow.
+    // Nothing about the user is in it, neither the Apple ID nor the password.
+    println!();
+    println!("Asking the helper server for the \"this is a Mac\" data (this can take a while)…");
+    let generator = prepare_helper(anisette).await?;
+    println!("  It answered.");
+    println!();
+
     let apple_id = ask("Apple ID (email): ")?;
     if apple_id.is_empty() {
         return Err("no Apple ID given".into());
@@ -327,41 +365,33 @@ async fn install(args: InstallArgs) -> Result<(), String> {
         return Err("no password given".into());
     }
 
-    // isideload's own lines: warnings always, its progress with --verbose. It
-    // shortens the Apple ID in them and never puts the password in one.
-    tracing_subscriber::fmt()
-        .with_max_level(if args.verbose {
-            LevelFilter::INFO
-        } else {
-            LevelFilter::WARN
-        })
-        .with_writer(std::io::stderr)
-        .init();
-    // The iPhone and the anisette server are both spoken to with rustls, which
-    // has to be told once which cryptography library to use. rustls now
-    // prefers aws-lc-rs to ring, but that one needs cmake and nasm to build
-    // on Windows, and ring needs nothing beyond the C compiler Rust already
-    // uses.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    isideload::init().map_err(|e| format!("isideload could not start: {e}"))?;
-
     println!();
     println!("Signing in to Apple…");
-    let anisette_provider = RemoteV3AnisetteProvider::default_provider()
-        .map_err(|e| format!("could not set up the anisette helper: {e}"))?
-        .set_url(anisette)
-        .set_storage(Box::new(KeyringStorage::new(NAME.to_string())));
-    let signed_in = AppleAccount::builder(&apple_id)
-        .anisette_provider(anisette_provider)
-        .login(&password, two_factor)
-        .await;
+    // 10 is isideload's own number of tries when Apple answers "too many
+    // requests"; nothing is sent to Apple here yet.
+    let mut account = AppleAccount::new(&apple_id, generator, false, None, Some(10))
+        .await
+        .map_err(|e| format!("{APPLE_NOT_REACHED}\n\n{e}"))?;
+    // The data is good for a minute and typing takes longer. isideload asks
+    // for it again by itself during the sign-in, without a second try, so it
+    // is made fresh here, where a slow server can be asked again.
+    let apple = account.grandslam_client.clone();
+    fetch_anisette(&mut account.anisette_generator, &apple)
+        .await
+        .map_err(|details| helper_server_failure(anisette, PASSWORD_NOT_CHECKED, &details))?;
+    // The sign-in itself is tried once and never again by this program: a
+    // refused password or a two-factor step must not be repeated unasked.
+    let signed_in = account.login(&password, two_factor).await;
     drop(password);
-    let mut account = signed_in.map_err(|e| format!("Apple did not accept the sign-in.\n{e}"))?;
+    signed_in.map_err(|e| sign_in_failure(anisette, &e.to_string()))?;
 
+    // Typing a two-factor code takes a while as well.
+    fetch_anisette(&mut account.anisette_generator, &apple)
+        .await
+        .map_err(|details| helper_server_failure(anisette, SIGNED_IN, &details))?;
     let session = DeveloperSession::from_account(&mut account)
         .await
-        .map_err(|e| format!("signed in, but Apple gave no developer session.\n{e}"))?;
+        .map_err(|e| format!("signed in, but Apple gave no developer session.\n\n{e}"))?;
 
     let mut sideloader =
         SideloaderBuilder::<_, ExtensionsBehaviorCallbackBox>::new(session, apple_id.clone())
@@ -384,7 +414,7 @@ async fn install(args: InstallArgs) -> Result<(), String> {
         )
         .await;
     remove_unpacked_copy(&args.ipa);
-    installed.map_err(|e| format!("the app was not installed.\n{e}"))?;
+    installed.map_err(|e| install_failure(anisette, &e.to_string()))?;
 
     println!();
     println!("Installed. On the iPhone, the first time:");
@@ -392,6 +422,246 @@ async fn install(args: InstallArgs) -> Result<(), String> {
     println!("  · Settings › Privacy & Security › Developer Mode: turn it on (iOS 16 and later)");
     println!("The app stops opening after 7 days; installing it again renews it.");
     Ok(())
+}
+
+/// Turns on isideload's own lines and the cryptography it needs.
+fn start_isideload(verbose: bool) -> Result<(), String> {
+    // Warnings always, its progress with --verbose. It shortens the Apple ID
+    // in these lines and never puts the password in one.
+    tracing_subscriber::fmt()
+        .with_max_level(if verbose {
+            LevelFilter::INFO
+        } else {
+            LevelFilter::WARN
+        })
+        .with_writer(std::io::stderr)
+        .init();
+    // The iPhone and the anisette server are both spoken to with rustls, which
+    // has to be told once which cryptography library to use. rustls now
+    // prefers aws-lc-rs to ring, but that one needs cmake and nasm to build
+    // on Windows, and ring needs nothing beyond the C compiler Rust already
+    // uses.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    isideload::init().map_err(|e| format!("isideload could not start: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// The helper server
+// ---------------------------------------------------------------------------
+
+/// How often the helper server is asked before giving up.
+const HELPER_TRIES: u32 = 3;
+/// How long one try may take. isideload gives the connection 30 seconds and
+/// sets no limit on what follows, so without this a silent server could keep
+/// the program waiting for good.
+const HELPER_TRY_LIMIT: Duration = Duration::from_secs(60);
+/// A short breath between two tries.
+const HELPER_PAUSE: Duration = Duration::from_secs(2);
+
+const APPLE_NOT_REACHED: &str = "could not reach Apple's sign-in service (gsa.apple.com). \
+     Is this PC online? Nothing about your Apple ID was sent.";
+
+// What had and had not happened when the helper server let go.
+const NOTHING_TYPED_YET: &str =
+    "Apple was not asked to sign in, and you were not asked for your Apple ID or password.";
+const PASSWORD_NOT_CHECKED: &str =
+    "Apple was not asked to sign in, so the password was not checked.";
+const STOPPED_AT_HELPER: &str =
+    "The sign-in stopped at this server, not at Apple's check of the password.";
+const SIGNED_IN: &str =
+    "The sign-in itself worked: nothing is wrong with the Apple ID or the password.";
+
+/// `sideload-probe helper`: only the helper server's step, to see whether it
+/// answers, without an iPhone, an .ipa or an Apple ID.
+async fn helper(anisette: Option<String>, verbose: bool) -> Result<(), String> {
+    let anisette = anisette.as_deref().unwrap_or(DEFAULT_ANISETTE_V3_URL);
+    start_isideload(verbose)?;
+    println!("Asking {anisette} for the \"this is a Mac\" data (this can take a while)…");
+    let started = std::time::Instant::now();
+    prepare_helper(anisette).await?;
+    println!(
+        "  It answered, after {} seconds.",
+        started.elapsed().as_secs()
+    );
+    println!("A sign-in can start from here. Nothing about you was sent.");
+    Ok(())
+}
+
+/// Sets the helper server up and gets its data once, before anybody has
+/// typed anything. What comes back is handed to the sign-in, which then has
+/// the data ready.
+///
+/// The first time on a PC this is slow: the server and Apple together make
+/// a made-up Mac, over a connection the server can take long to accept. The
+/// result is kept in the Windows Credential Manager, so later runs only ask
+/// for the short-lived part.
+async fn prepare_helper(anisette: &str) -> Result<AnisetteDataGenerator, String> {
+    let provider = RemoteV3AnisetteProvider::default_provider()
+        .map_err(|e| format!("could not set up the anisette helper: {e}"))?
+        .set_url(anisette)
+        .set_storage(Box::new(KeyringStorage::new(NAME.to_string())));
+    let mut generator = AnisetteDataGenerator::new(Arc::new(RwLock::new(provider)));
+    let client_info = generator
+        .get_client_info()
+        .await
+        .map_err(|e| format!("could not set up the anisette helper: {e}"))?;
+    // Apple's address book for signing in. Asking for it names no account.
+    let apple = GrandSlam::new(client_info, false, None)
+        .await
+        .map_err(|e| format!("{APPLE_NOT_REACHED}\n\n{e}"))?;
+    fetch_anisette(&mut generator, &Arc::new(apple))
+        .await
+        .map_err(|details| helper_server_failure(anisette, NOTHING_TYPED_YET, &details))?;
+    Ok(generator)
+}
+
+/// Gets the "this is a Mac" data from the helper server, asking up to three
+/// times. This is the one step that is tried again: it carries neither the
+/// Apple ID nor the password, and Apple's sign-in is not part of it.
+///
+/// isideload keeps the data for a minute, so a call soon after another costs
+/// nothing, and its own requests for the data find it ready.
+async fn fetch_anisette(
+    generator: &mut AnisetteDataGenerator,
+    apple: &Arc<GrandSlam>,
+) -> Result<(), String> {
+    with_tries(
+        HELPER_TRIES,
+        HELPER_PAUSE,
+        async || {
+            let fetch = generator.get_anisette_data(apple.clone());
+            match tokio::time::timeout(HELPER_TRY_LIMIT, fetch).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(report)) => Err(report.to_string()),
+                Err(_) => Err(format!(
+                    "no answer within {} seconds",
+                    HELPER_TRY_LIMIT.as_secs()
+                )),
+            }
+        },
+        |next, problem: &String| {
+            let what = if timed_out(problem) {
+                "No answer in time"
+            } else {
+                "No usable answer"
+            };
+            println!("  {what}. Trying again ({next} of {HELPER_TRIES})…");
+        },
+    )
+    .await
+}
+
+/// Runs `step` until it works, at most `tries` times, with `pause` between
+/// two tries. `before_retry` hears the number of the try about to start and
+/// what went wrong with the one before. The last failure is what comes back.
+async fn with_tries<T, E>(
+    tries: u32,
+    pause: Duration,
+    mut step: impl AsyncFnMut() -> Result<T, E>,
+    mut before_retry: impl FnMut(u32, &E),
+) -> Result<T, E> {
+    let mut number = 1;
+    loop {
+        match step().await {
+            Ok(value) => return Ok(value),
+            Err(problem) if number >= tries => return Err(problem),
+            Err(problem) => {
+                number += 1;
+                before_retry(number, &problem);
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+}
+
+/// Who a failure came from, as far as isideload's error says.
+#[derive(Debug, PartialEq)]
+enum Culprit {
+    /// Apple answered, and the answer was no.
+    Apple,
+    /// The anisette step failed: the helper server, or the provisioning it
+    /// does together with Apple. No sign-in was judged.
+    HelperServer,
+    /// The error does not say.
+    Unclear,
+}
+
+/// Reads isideload's error, the whole chain as text, for who it came from.
+/// The wording looked for is that of isideload 0.6.0, the version Cargo.lock
+/// pins.
+fn culprit(error: &str) -> Culprit {
+    // "Auth error <number>: <text>" is how isideload passes on an error that
+    // Apple's sign-in service sent back. The other two only appear once
+    // Apple has answered. An answer from Apple wins over anything else in
+    // the chain: saying "the password was not checked" when it was would be
+    // the worse mistake.
+    if ["Auth error", "GrandSlam error", "2FA"]
+        .iter()
+        .any(|mark| error.contains(mark))
+    {
+        return Culprit::Apple;
+    }
+    let lowercase = error.to_lowercase();
+    if lowercase.contains("anisette") || lowercase.contains("provisioning socket") {
+        return Culprit::HelperServer;
+    }
+    Culprit::Unclear
+}
+
+/// Whether a failure was a wait that ran out, in tokio's words, isideload's
+/// or this program's own.
+fn timed_out(error: &str) -> bool {
+    ["deadline has elapsed", "Timed out", "no answer within"]
+        .iter()
+        .any(|mark| error.contains(mark))
+}
+
+/// What to say when the helper server is why things stopped. `so_far` says
+/// what had and had not happened by then.
+fn helper_server_failure(server: &str, so_far: &str, details: &str) -> String {
+    let what = if timed_out(details) {
+        "did not answer in time"
+    } else {
+        "gave no usable answer"
+    };
+    // An example that is not the server that just failed.
+    let another = if server.contains("ani.sidestore.io") {
+        DEFAULT_ANISETTE_V3_URL
+    } else {
+        "https://ani.sidestore.io"
+    };
+    format!(
+        "the helper server {server} {what}.\n\
+         {so_far}\n\
+         What to do:\n  \
+           · run the same command again: these servers are slow at times\n  \
+           · or use another one, for example: --anisette {another}\n\n\
+         Details:\n{details}"
+    )
+}
+
+/// What to say when isideload's sign-in call failed.
+fn sign_in_failure(server: &str, error: &str) -> String {
+    match culprit(error) {
+        Culprit::Apple => format!("Apple did not accept the sign-in.\n\n{error}"),
+        Culprit::HelperServer => helper_server_failure(server, STOPPED_AT_HELPER, error),
+        Culprit::Unclear => format!(
+            "the sign-in did not finish, and the error does not say whether Apple \
+             judged the password.\n\n{error}"
+        ),
+    }
+}
+
+/// What to say when signing or installing failed after a good sign-in.
+fn install_failure(server: &str, error: &str) -> String {
+    match culprit(error) {
+        Culprit::HelperServer => {
+            let so_far = format!("{SIGNED_IN} The app was not installed.");
+            helper_server_failure(server, &so_far, error)
+        }
+        _ => format!("the app was not installed.\n\n{error}"),
+    }
 }
 
 /// isideload unpacks the .ipa into the temp folder and leaves that behind.
@@ -569,6 +839,25 @@ mod tests {
     }
 
     #[test]
+    fn helper_takes_a_server_and_nothing_about_an_app() {
+        assert_eq!(
+            parse_args(&args("helper")),
+            Ok(Command::Helper {
+                anisette: None,
+                verbose: false
+            })
+        );
+        assert_eq!(
+            parse_args(&args("helper --anisette https://example.test --verbose")),
+            Ok(Command::Helper {
+                anisette: Some("https://example.test".to_string()),
+                verbose: true
+            })
+        );
+        assert!(parse_args(&args("helper App.ipa")).is_err());
+    }
+
+    #[test]
     fn install_reads_the_ipa_and_its_options() {
         let parsed = parse_args(&args(
             "install App.ipa --udid 0000-AB --anisette https://example.test --verbose",
@@ -649,6 +938,158 @@ mod tests {
             two_factor_answer("d", true),
             TwoFactorCallbackResponse::SendToDevices
         ));
+    }
+
+    /// The chain of isideload's error from the first real run, where the
+    /// helper server took more than 30 seconds to accept the connection.
+    const HELPER_TOO_SLOW: &str = "\
+        Failed to log in to Apple ID\n\
+        Failed to get anisette data for login\n\
+        Failed to provision\n\
+        Failed to connect to provisioning socket\n\
+        deadline has elapsed";
+
+    /// What isideload makes of a wrong password.
+    const APPLE_SAID_NO: &str = "\
+        Failed to log in to Apple ID\n\
+        GrandSlam error during proof login request\n\
+        Auth error -22406: Your Apple ID or password was entered incorrectly.";
+
+    /// isideload's errors are rootcause reports; this is one as it prints.
+    fn printed(report: rootcause::Report) -> String {
+        report.to_string()
+    }
+
+    #[test]
+    fn a_slow_helper_server_is_not_blamed_on_apple() {
+        assert_eq!(culprit(HELPER_TOO_SLOW), Culprit::HelperServer);
+        assert!(timed_out(HELPER_TOO_SLOW));
+
+        let said = sign_in_failure("https://ani.iloader.app", HELPER_TOO_SLOW);
+        assert!(said.contains("https://ani.iloader.app did not answer in time"));
+        assert!(said.contains("not at Apple's check of the password"));
+        assert!(said.contains("--anisette https://ani.sidestore.io"));
+        assert!(!said.contains("did not accept"));
+    }
+
+    #[test]
+    fn a_refused_password_is_apples_answer() {
+        assert_eq!(culprit(APPLE_SAID_NO), Culprit::Apple);
+        let said = sign_in_failure("https://ani.iloader.app", APPLE_SAID_NO);
+        assert!(said.starts_with("Apple did not accept the sign-in."));
+        assert!(!said.contains("helper server"));
+    }
+
+    /// The same two, read from real reports the way isideload builds them.
+    #[test]
+    fn the_culprit_is_read_from_a_printed_report() {
+        use rootcause::prelude::*;
+
+        let slow = report!("deadline has elapsed")
+            .context("Failed to connect to provisioning socket")
+            .context("Failed to provision")
+            .context("Failed to get anisette data for login")
+            .context("Failed to log in to Apple ID");
+        assert_eq!(
+            culprit(&printed(slow.into_dynamic())),
+            Culprit::HelperServer
+        );
+
+        let refused = report!(isideload::SideloadError::AuthWithMessage(
+            -22406,
+            "Your Apple ID or password was entered incorrectly.".to_string(),
+        ))
+        .context("GrandSlam error during proof login request")
+        .context("Failed to log in to Apple ID");
+        assert_eq!(culprit(&printed(refused.into_dynamic())), Culprit::Apple);
+    }
+
+    #[test]
+    fn a_failed_two_factor_step_is_apples_answer() {
+        let error = "Failed to verify trusted device 2FA\nAuth error -21669: Incorrect code.";
+        assert_eq!(culprit(error), Culprit::Apple);
+    }
+
+    /// Never tell someone their password was not checked when Apple did
+    /// answer, whatever else the chain mentions.
+    #[test]
+    fn an_answer_from_apple_wins_over_a_mention_of_anisette() {
+        let both = format!("{APPLE_SAID_NO}\nFailed to get anisette data for login");
+        assert_eq!(culprit(&both), Culprit::Apple);
+    }
+
+    #[test]
+    fn an_error_that_names_neither_is_left_unclear() {
+        let offline = "Failed to fetch URL Bag\nerror sending request";
+        assert_eq!(culprit(offline), Culprit::Unclear);
+        let said = sign_in_failure("https://ani.iloader.app", offline);
+        assert!(said.starts_with("the sign-in did not finish"));
+    }
+
+    /// A provisioning profile is Apple's and has nothing to do with the
+    /// helper server's "provisioning".
+    #[test]
+    fn a_provisioning_profile_is_not_the_helper_server() {
+        let error = "Failed to download provisioning profile\nDeveloper error 9401: no";
+        assert_eq!(culprit(error), Culprit::Unclear);
+        let said = install_failure("https://ani.iloader.app", error);
+        assert!(said.starts_with("the app was not installed."));
+    }
+
+    #[test]
+    fn the_helper_server_can_fail_during_the_install_too() {
+        let error = "Failed to list developer teams\nFailed to get anisette headers";
+        let said = install_failure("https://ani.iloader.app", error);
+        assert!(said.contains("gave no usable answer"));
+        assert!(said.contains("The sign-in itself worked"));
+        assert!(said.contains("The app was not installed."));
+    }
+
+    #[test]
+    fn the_other_server_suggested_is_not_the_one_that_failed() {
+        let said = helper_server_failure("https://ani.sidestore.io", NOTHING_TYPED_YET, "x");
+        assert!(said.contains(&format!("--anisette {DEFAULT_ANISETTE_V3_URL}")));
+    }
+
+    /// Runs `with_tries` on a step that fails `failures` times and then
+    /// works. Gives back the outcome, how often the step ran, and the tries
+    /// that were announced.
+    async fn tried(failures: u32) -> (Result<&'static str, String>, u32, Vec<u32>) {
+        let mut runs = 0;
+        let mut announced = Vec::new();
+        let outcome = with_tries(
+            3,
+            Duration::ZERO,
+            async || {
+                runs += 1;
+                if runs > failures {
+                    Ok("data")
+                } else {
+                    Err(format!("failure {runs}"))
+                }
+            },
+            |next, _problem: &String| announced.push(next),
+        )
+        .await;
+        (outcome, runs, announced)
+    }
+
+    #[tokio::test]
+    async fn a_step_that_works_is_run_once() {
+        assert_eq!(tried(0).await, (Ok("data"), 1, vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fails_is_tried_again_and_each_try_is_announced() {
+        assert_eq!(tried(2).await, (Ok("data"), 3, vec![2, 3]));
+    }
+
+    #[tokio::test]
+    async fn after_three_tries_the_last_failure_comes_back() {
+        assert_eq!(
+            tried(5).await,
+            (Err("failure 3".to_string()), 3, vec![2, 3])
+        );
     }
 
     #[test]

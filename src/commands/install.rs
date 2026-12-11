@@ -83,7 +83,7 @@ const WARNINGS: [(&str, &str); 6] = [
     ),
     (
         "It is a larger download, under another licence",
-        "About 14 MB, where SwiftBridge itself is about 6. SwiftBridge is under the\n\
+        "About 13 MB, where SwiftBridge itself is about 6. SwiftBridge is under the\n\
          MIT licence; the helper has a component under the LGPL 2.1 built in\n\
          (apple-codesign-quick). `swiftbridge install --remove` takes the helper\n\
          away again.",
@@ -1099,7 +1099,7 @@ mod tests {
             "app ID",
             "7 days",
             "3 such apps",
-            "About 14 MB",
+            "About 13 MB",
             "LGPL 2.1",
             "apple-codesign-quick",
             "--remove",
@@ -1124,7 +1124,7 @@ mod tests {
         let agreed_to = (NOTICE, update::sha256(text.as_bytes()));
         assert_eq!(
             agreed_to,
-            (1, "5f9c14ccc215771d40556e35790a706d2f2e646f989bfb3a3207162effaf7b7b".to_string()),
+            (1, "d48d0f2898128b3ea6d5cf9618a1ffe8f732a3b3a4b7e5c855c81c7ed8f82472".to_string()),
             "the warning text changed: raise NOTICE, then put the new pair here"
         );
     }

@@ -290,7 +290,7 @@ stops it, with nothing downloaded.
 - **A free Apple ID has limits.** The app opens for 7 days and is then
   installed again, there can be 3 such apps on a phone at a time, and 10 new
   app IDs in 7 days. A paid Apple Developer account makes the 7 days a year.
-- **It is a larger download, under another licence.** About 14 MB, where
+- **It is a larger download, under another licence.** About 13 MB, where
   SwiftBridge itself is about 6. SwiftBridge is MIT; the helper has a
   component under the LGPL 2.1 built in. See [License](#license).
 

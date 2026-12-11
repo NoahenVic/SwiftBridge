@@ -1,21 +1,31 @@
-//! A probe for a possible `swiftbridge install`: can a Windows PC, with an
-//! iPhone on a USB cable and a free Apple ID, sign an unsigned `.ipa` and
-//! put it on the phone, using the `isideload` crate?
+//! The sideload helper: the optional part of SwiftBridge that signs an
+//! unsigned `.ipa` with an Apple ID and puts it on an iPhone on a USB cable,
+//! from Windows, using the `isideload` crate.
 //!
-//!   sideload-probe devices           lists the iPhones this PC can see
-//!   sideload-probe helper            checks that the helper server answers
-//!   sideload-probe install App.ipa   signs the .ipa and installs it
+//! `swiftbridge install` downloads this program when the user asks for it
+//! and has agreed to its warnings, and then runs it with the terminal
+//! attached. It is a program of its own and can be run by hand as well:
 //!
-//! `devices` and `helper` need no Apple ID. `install` asks for one at the terminal: the
+//!   swiftbridge-sideload install App.ipa   signs the .ipa and installs it
+//!   swiftbridge-sideload devices           lists the iPhones this PC can see
+//!   swiftbridge-sideload check             says whether Apple's device service answers
+//!   swiftbridge-sideload helper            checks that the helper server answers
+//!   swiftbridge-sideload forget            removes what it kept on this PC
+//!   swiftbridge-sideload licenses          shows the licences of what it is built from
+//!
+//! Only `install` needs an Apple ID, and it asks for one at the terminal: the
 //! password is read from the console with nothing shown, is handed to
 //! isideload's sign-in, and is never taken from an argument, a file or the
-//! environment, never written anywhere and never printed.
+//! environment, never written anywhere and never printed. SwiftBridge itself
+//! never sees it: all it passes on is the app and the options below.
 
 use idevice::lockdown::LockdownClient;
 use idevice::provider::IdeviceProvider;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use idevice::IdeviceService;
-use isideload::anisette::remote_v3::{RemoteV3AnisetteProvider, DEFAULT_ANISETTE_V3_URL};
+use isideload::anisette::remote_v3::{
+    RemoteV3AnisetteProvider, ANISETTE_STATE_KEY, DEFAULT_ANISETTE_V3_URL,
+};
 use isideload::anisette::AnisetteDataGenerator;
 use isideload::auth::apple_account::{
     AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
@@ -36,33 +46,62 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing_subscriber::filter::LevelFilter;
 
-/// The name this probe gives itself: to the iPhone, on the signing
+/// The name this program gives itself: to the iPhone, on the signing
 /// certificate it asks Apple for, and in the Windows Credential Manager.
-const NAME: &str = "swiftbridge-sideload-probe";
+const NAME: &str = "swiftbridge-sideload";
+
+/// The name it had while it was still a probe. What was kept under that name
+/// is cleared by `forget` as well.
+const EARLIER_NAME: &str = "swiftbridge-sideload-probe";
+
+/// The licences of everything this program is built from, and where the
+/// source of its LGPL component is. Travels inside the program, so that it
+/// is there wherever the program goes.
+const NOTICES: &str = include_str!("../NOTICES.md");
 
 const USAGE: &str = "\
-A probe for a possible `swiftbridge install`. It is not part of SwiftBridge.
+The sideload helper of SwiftBridge: puts an app on your own iPhone. It is an
+optional part, and `swiftbridge install` runs it for you.
 
-  sideload-probe devices
-      Lists the iPhones and iPads this PC can see. Needs no Apple ID.
-
-  sideload-probe helper [--anisette <URL>] [--verbose]
-      Checks that the helper (anisette) server answers, the step a sign-in
-      starts with. Needs no Apple ID and sends nothing about you.
-
-  sideload-probe install <app.ipa> [--udid <UDID>] [--anisette <URL>] [--verbose]
+  swiftbridge-sideload install <app.ipa> [--udid <UDID>] [--anisette <URL>] [--verbose]
       Signs the .ipa with your Apple ID and installs it on the iPhone on the
       USB cable. Asks for the Apple ID and its password at the terminal.
 
       --udid <UDID>      which device, when more than one is on a cable
       --anisette <URL>   another anisette server than the default one
-      --verbose          show isideload's own progress lines";
+      --verbose          show isideload's own progress lines
+
+  swiftbridge-sideload devices
+      Lists the iPhones and iPads this PC can see. Needs no Apple ID.
+
+  swiftbridge-sideload check
+      Says in one line whether Apple's device service answers on this PC.
+
+  swiftbridge-sideload helper [--anisette <URL>] [--verbose]
+      Checks that the helper (anisette) server answers, the step a sign-in
+      starts with. Needs no Apple ID and sends nothing about you.
+
+  swiftbridge-sideload forget [--yes]
+      Removes what this program kept in the Windows Credential Manager: the
+      signing certificate's private key and the \"this is a Mac\" data. Asks
+      first, unless --yes is given. Changes nothing on your Apple ID.
+
+  swiftbridge-sideload licenses
+      Shows the licences of everything this program is built from.
+
+  swiftbridge-sideload --version";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq)]
 enum Command {
     Help,
+    Version,
     Devices,
+    Check,
+    Forget {
+        yes: bool,
+    },
+    Licenses,
     Helper {
         anisette: Option<String>,
         verbose: bool,
@@ -84,9 +123,19 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut rest = args.iter();
     match rest.next().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => Ok(Command::Help),
-        Some("devices") => match rest.next() {
-            None => Ok(Command::Devices),
-            Some(extra) => Err(format!("`devices` takes nothing else, but got `{extra}`")),
+        Some("--version" | "-V") => Ok(Command::Version),
+        Some(alone @ ("devices" | "check" | "licenses")) => match rest.next() {
+            None => Ok(match alone {
+                "devices" => Command::Devices,
+                "check" => Command::Check,
+                _ => Command::Licenses,
+            }),
+            Some(extra) => Err(format!("`{alone}` takes nothing else, but got `{extra}`")),
+        },
+        Some("forget") => match (rest.next().map(String::as_str), rest.next()) {
+            (None, _) => Ok(Command::Forget { yes: false }),
+            (Some("--yes"), None) => Ok(Command::Forget { yes: true }),
+            (Some(other), _) => Err(format!("`forget` takes only `--yes`, but got `{other}`")),
         },
         Some("helper") => {
             let mut anisette = None;
@@ -148,7 +197,21 @@ async fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
+        Ok(Command::Version) => {
+            // The form SwiftBridge reads, to see that the helper is at its
+            // own version.
+            println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Ok(Command::Licenses) => {
+            // It is long, and whoever reads it may stop early (`| more`):
+            // a closed pipe is no error.
+            let _ = std::io::stdout().write_all(NOTICES.as_bytes());
+            Ok(())
+        }
         Ok(Command::Devices) => devices().await,
+        Ok(Command::Check) => check().await,
+        Ok(Command::Forget { yes }) => forget(yes),
         Ok(Command::Helper { anisette, verbose }) => helper(anisette, verbose).await,
         Ok(Command::Install(args)) => install(args).await,
         Err(problem) => Err(format!("{problem}\n\n{USAGE}")),
@@ -274,6 +337,30 @@ async fn devices() -> Result<(), String> {
         println!("  {}", phone.summary());
     }
     Ok(())
+}
+
+/// `swiftbridge-sideload check`: whether Apple's device service answers, in
+/// one line. This is what `swiftbridge doctor` asks. It only counts the
+/// devices and does not talk to any of them, so it is quick whatever state
+/// a phone is in.
+async fn check() -> Result<(), String> {
+    let unreachable = |e| format!("cannot reach Apple's device service on this PC ({e})");
+    let mut service = UsbmuxdConnection::default().await.map_err(unreachable)?;
+    let devices = service
+        .get_devices()
+        .await
+        .map_err(|e| format!("Apple's device service did not list its devices: {e}"))?;
+    println!("{}", service_summary(devices.len()));
+    Ok(())
+}
+
+fn service_summary(devices: usize) -> String {
+    let connected = match devices {
+        0 => "no device is connected".to_string(),
+        1 => "1 device is connected".to_string(),
+        more => format!("{more} devices are connected"),
+    };
+    format!("Apple's device service answers; {connected}")
 }
 
 /// Picks the device to install on: the one named, or the only one on a cable.
@@ -472,7 +559,7 @@ const STOPPED_AT_HELPER: &str =
 const SIGNED_IN: &str =
     "The sign-in itself worked: nothing is wrong with the Apple ID or the password.";
 
-/// `sideload-probe helper`: only the helper server's step, to see whether it
+/// `swiftbridge-sideload helper`: only the helper server's step, to see whether it
 /// answers, without an iPhone, an .ipa or an Apple ID.
 async fn helper(anisette: Option<String>, verbose: bool) -> Result<(), String> {
     let anisette = anisette.as_deref().unwrap_or(DEFAULT_ANISETTE_V3_URL);
@@ -685,6 +772,151 @@ fn ask(question: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// What is kept on this PC
+// ---------------------------------------------------------------------------
+
+/// One thing this program keeps in the Windows Credential Manager.
+#[derive(Debug, PartialEq)]
+enum Kept {
+    /// What makes Apple see the same made-up Mac the next time.
+    MacData,
+    /// The private key of the signing certificate, one for each Apple ID.
+    CertificateKey,
+}
+
+/// Says whether an entry of the Credential Manager is this program's, going
+/// by its name. isideload keeps two kinds of things, and the library it
+/// stores them with names an entry `<what>.<the program's name>`.
+///
+/// Anything else is somebody else's and is never touched, also when its
+/// name happens to end the same way.
+fn kept_as(entry: &str) -> Option<Kept> {
+    let what = [NAME, EARLIER_NAME]
+        .iter()
+        .find_map(|name| entry.strip_suffix(name)?.strip_suffix('.'))?;
+    if what == ANISETTE_STATE_KEY {
+        return Some(Kept::MacData);
+    }
+    // The key is filed under the SHA-256 of the Apple ID it belongs to.
+    let hash = what.strip_suffix("/key")?;
+    (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(Kept::CertificateKey)
+}
+
+/// The names of this program's entries in the Windows Credential Manager.
+#[cfg(windows)]
+fn kept_entries() -> Result<Vec<String>, String> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{
+        CredEnumerateW, CredFree, CREDENTIALW, CRED_TYPE_GENERIC,
+    };
+
+    let mut count = 0u32;
+    let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
+    // Windows can only pick entries by how their name starts, and these are
+    // told apart by how it ends. So the user's entries are all listed, their
+    // names are looked at, and nothing else of them is read.
+    //
+    // SAFETY: both pointers are to variables that live through the call.
+    let listed = unsafe { CredEnumerateW(std::ptr::null(), 0, &mut count, &mut list) };
+    if listed == 0 {
+        // SAFETY: reads this thread's last error code and nothing else.
+        let code = unsafe { GetLastError() };
+        return if code == ERROR_NOT_FOUND {
+            Ok(Vec::new())
+        } else {
+            Err(format!("Windows did not list the Credential Manager's entries (error {code})"))
+        };
+    }
+    let mut found = Vec::new();
+    for index in 0..count as usize {
+        // SAFETY: Windows returned `count` valid pointers in `list`, each to
+        // an entry whose name is a null-terminated string, and they stay
+        // valid until `CredFree` below.
+        let name = unsafe {
+            let entry = &**list.add(index);
+            if entry.Type != CRED_TYPE_GENERIC || entry.TargetName.is_null() {
+                continue;
+            }
+            let length = (0..).take_while(|&at| *entry.TargetName.add(at) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(entry.TargetName, length))
+        };
+        if kept_as(&name).is_some() {
+            found.push(name);
+        }
+    }
+    // SAFETY: `list` came from `CredEnumerateW` and is not used after this.
+    unsafe { CredFree(list.cast()) };
+    found.sort();
+    Ok(found)
+}
+
+#[cfg(windows)]
+fn remove_entry(name: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
+
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: `wide` is a null-terminated string that lives through the call.
+    if unsafe { CredDeleteW(wide.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        // SAFETY: reads this thread's last error code and nothing else.
+        return Err(format!("error {}", unsafe { GetLastError() }));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn kept_entries() -> Result<Vec<String>, String> {
+    Err("`forget` only knows the Windows Credential Manager".into())
+}
+
+#[cfg(not(windows))]
+fn remove_entry(_name: &str) -> Result<(), String> {
+    Err("`forget` only knows the Windows Credential Manager".into())
+}
+
+/// `swiftbridge-sideload forget`: removes what this program kept on this PC.
+/// The Apple ID and its password are not among it: those were never kept.
+fn forget(yes: bool) -> Result<(), String> {
+    let entries = kept_entries()?;
+    if entries.is_empty() {
+        println!("This program has nothing in the Windows Credential Manager.");
+        return Ok(());
+    }
+    println!("In the Windows Credential Manager, kept by this program:");
+    for entry in &entries {
+        let what = match kept_as(entry) {
+            Some(Kept::MacData) => "the \"this is a Mac\" data",
+            _ => "a signing certificate's private key",
+        };
+        println!("  · {what}  ({entry})");
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err("nothing was removed: run this in a terminal, or add --yes".into());
+        }
+        if !ask("Remove these? [y/N] ")?.eq_ignore_ascii_case("y") {
+            println!("Nothing was removed.");
+            return Ok(());
+        }
+    }
+    let mut failed = Vec::new();
+    for entry in &entries {
+        if let Err(problem) = remove_entry(entry) {
+            failed.push(format!("{entry} ({problem})"));
+        }
+    }
+    if !failed.is_empty() {
+        return Err(format!("could not remove {}", failed.join(", ")));
+    }
+    println!("Removed.");
+    println!("Nothing changed on your Apple ID: the certificate, the device and the app IDs");
+    println!("are still registered there. The certificate is of no use without its key, so");
+    println!("the next install asks Apple for a new one, and asks the helper server to");
+    println!("set up its data again, which is the slow step.");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Questions isideload asks along the way
 // ---------------------------------------------------------------------------
 
@@ -836,6 +1068,110 @@ mod tests {
     fn devices_takes_nothing_else() {
         assert_eq!(parse_args(&args("devices")), Ok(Command::Devices));
         assert!(parse_args(&args("devices extra")).is_err());
+    }
+
+    #[test]
+    fn the_commands_swiftbridge_drives_it_with_are_read() {
+        assert_eq!(parse_args(&args("--version")), Ok(Command::Version));
+        assert_eq!(parse_args(&args("check")), Ok(Command::Check));
+        assert_eq!(parse_args(&args("licenses")), Ok(Command::Licenses));
+        assert_eq!(parse_args(&args("forget")), Ok(Command::Forget { yes: false }));
+        assert_eq!(parse_args(&args("forget --yes")), Ok(Command::Forget { yes: true }));
+        assert!(parse_args(&args("forget everything")).is_err());
+        assert!(parse_args(&args("forget --yes twice")).is_err());
+        assert!(parse_args(&args("check now")).is_err());
+    }
+
+    /// `swiftbridge update` brings both programs to one version and checks
+    /// that by asking each for its own, so the two numbers have to be one.
+    #[test]
+    fn the_helper_carries_swiftbridges_version() {
+        let swiftbridge = include_str!("../../Cargo.toml");
+        let line = swiftbridge
+            .lines()
+            .find(|line| line.starts_with("version"))
+            .expect("SwiftBridge's Cargo.toml has a version");
+        assert_eq!(
+            line,
+            format!("version = \"{}\"", env!("CARGO_PKG_VERSION")),
+            "set the same version in sideload/Cargo.toml as in Cargo.toml"
+        );
+    }
+
+    /// `swiftbridge install` names the helper server in its warnings before
+    /// this program is even downloaded. It has to name the right one.
+    #[test]
+    fn swiftbridge_warns_about_the_server_that_is_used() {
+        let warnings = include_str!("../../src/commands/install.rs");
+        assert!(
+            warnings.contains(&format!("const ANISETTE: &str = \"{DEFAULT_ANISETTE_V3_URL}\";")),
+            "src/commands/install.rs names another helper server than {DEFAULT_ANISETTE_V3_URL}"
+        );
+    }
+
+    #[test]
+    fn the_device_service_is_summed_up_in_one_line() {
+        assert_eq!(service_summary(0), "Apple's device service answers; no device is connected");
+        assert_eq!(service_summary(1), "Apple's device service answers; 1 device is connected");
+        assert_eq!(service_summary(3), "Apple's device service answers; 3 devices are connected");
+    }
+
+    #[test]
+    fn only_this_programs_own_entries_are_cleared() {
+        let hash = "ab".repeat(32);
+        assert_eq!(kept_as("ani_state.swiftbridge-sideload"), Some(Kept::MacData));
+        assert_eq!(
+            kept_as(&format!("{hash}/key.swiftbridge-sideload")),
+            Some(Kept::CertificateKey)
+        );
+        // What it kept while it was still a probe goes too.
+        assert_eq!(kept_as("ani_state.swiftbridge-sideload-probe"), Some(Kept::MacData));
+        assert_eq!(
+            kept_as(&format!("{hash}/key.swiftbridge-sideload-probe")),
+            Some(Kept::CertificateKey)
+        );
+
+        for somebody_elses in [
+            "ani_state.isideload",
+            "ani_state.swiftbridge",
+            "git:https://github.com",
+            "swiftbridge-sideload",
+            ".swiftbridge-sideload",
+            "password.swiftbridge-sideload",
+            "short/key.swiftbridge-sideload",
+            "ani_state.swiftbridge-sideload.backup",
+            "MicrosoftAccount:user=someone",
+        ] {
+            assert_eq!(kept_as(somebody_elses), None, "{somebody_elses} is not this program's");
+        }
+        let not_a_hash = format!("{}/key.swiftbridge-sideload", "zz".repeat(32));
+        assert_eq!(kept_as(&not_a_hash), None);
+    }
+
+    /// The licences travel inside the program, and name the one component
+    /// that is not under a licence like SwiftBridge's own.
+    #[test]
+    fn the_notices_are_built_in_and_name_the_lgpl_component() {
+        assert!(NOTICES.contains("apple-codesign-quick"));
+        assert!(NOTICES.contains("GNU LESSER GENERAL PUBLIC LICENSE"));
+        assert!(NOTICES.contains("Version 2.1, February 1999"));
+    }
+
+    /// NOTICES.md is written from Cargo.lock by `cargo run --example notices`.
+    /// A dependency that was added or updated since makes it out of date.
+    #[test]
+    fn the_notices_are_those_of_the_dependencies_in_cargo_lock() {
+        use sha2::{Digest, Sha256};
+
+        let lock = include_str!("../Cargo.lock").replace("\r\n", "\n");
+        let sum: String = Sha256::digest(lock.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(
+            NOTICES.contains(&format!("Cargo.lock sha256: {sum}")),
+            "Cargo.lock changed: run `cargo run --example notices` in the sideload folder"
+        );
     }
 
     #[test]

@@ -28,6 +28,8 @@ $ProgressPreference = "SilentlyContinue"
 $Repo = "NoahenVic/SwiftBridge"
 $Downloads = "https://github.com/$Repo/releases/download/"
 # What a release calls each program, and what it is called once installed.
+# The sideload helper is deliberately not among them: it is an optional part
+# that `swiftbridge install` fetches for someone who asks for it.
 $Programs = [ordered]@{
     "swiftbridge-windows-x64.exe" = "swiftbridge.exe"
     "sb-windows-x64.exe"          = "sb.exe"

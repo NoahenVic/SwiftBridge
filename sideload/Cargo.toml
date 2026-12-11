@@ -11,7 +11,7 @@
 [package]
 name = "swiftbridge-sideload"
 # The same number as SwiftBridge itself. A test holds the two together.
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Signs an .ipa with an Apple ID and installs it on an iPhone over USB, from Windows."
 # This crate's own code. What the built program also carries is in NOTICES.md.

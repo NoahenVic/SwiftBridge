@@ -11,7 +11,7 @@ x86_64-pc-windows-msvc. That errs on the side of too many: a library that is
 an optional part of another, and not switched on in this build, is listed
 all the same.
 
-Cargo.lock sha256: 6bdcb582401b9252cb917671d30fcff7b45e3be4652def9147470959b76756db
+Cargo.lock sha256: 5851aa5097941fefcf4cc7fb76e88a7a5521717a6284c80355fcf553bf12b760
 
 ## A library under the LGPL: apple-codesign-quick
 

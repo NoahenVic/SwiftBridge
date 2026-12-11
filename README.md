@@ -25,15 +25,20 @@ and brings a screenshot back to your terminal. No Mac required.
 </sub></p>
 
 It runs on your own GitHub account and repository. There is no SwiftBridge
-server, and your code and credentials never go anywhere else.
+server, and your code and your GitHub sign-in go to GitHub and nowhere else.
+
+One part is different, and it is optional: putting an app
+[on your own iPhone](#on-your-own-iphone). That signs in to Apple with your
+Apple ID, from your PC, and leans on a server that is neither yours nor
+Apple's. It is not in the download, and nothing of it runs until you have
+asked for it and agreed to what it does.
 
 > Early days. Building for the simulator works, and so does a
 > [live simulator](#live-simulator-prototype) in your browser, as a prototype.
 > An AI agent can use both through the [MCP server](#for-ai-agents-mcp).
-> A build can also bring back an unsigned `.ipa`
-> [for your own iPhone](#on-your-own-iphone), which a sideloading tool signs
-> and installs. Signing it here, installing it from the CLI and TestFlight are
-> not built yet.
+> A build can also bring back an unsigned `.ipa`, and `swiftbridge install`
+> signs it and puts it [on your own iPhone](#on-your-own-iphone) over USB.
+> TestFlight and the App Store are not built yet.
 
 ## Install
 
@@ -76,6 +81,10 @@ you had is put back. Only the two programs are replaced: your apps, your
 settings and what the CLI remembers are not part of the installation and stay
 as they are.
 
+If you have the optional [sideload helper](#on-your-own-iphone), an update
+brings it to the same version in the same way. If you do not have it, an
+update does not add it, and neither does `install.ps1`.
+
 An update that is cut off, by a closed terminal or a power cut, leaves you
 with programs that run: each one is the old version or the new one, never
 half of either. What the update left beside them is cleared away the next
@@ -87,8 +96,10 @@ ask with `--beta`, or when the version you have is a beta itself.
 
 The menu looks for a newer version at most once a day, in the background, and
 shows an **Update** line when there is one. That is a single request to
-GitHub that carries the program's name and version and nothing about you. Set
-`SWIFTBRIDGE_NO_UPDATE_CHECK=1` to switch it off.
+GitHub that carries the program's name and version and nothing about you.
+`swiftbridge doctor`, which is **Check setup** in the menu, asks the same each
+time it runs and offers to install what it finds. Set
+`SWIFTBRIDGE_NO_UPDATE_CHECK=1` to switch both off.
 
 ## Requirements
 
@@ -121,12 +132,20 @@ The menu is short, and each line opens what belongs to it:
   [for your iPhone](#on-your-own-iphone), and the last screenshot.
 - **Simulator** opens the live simulator, or chooses the device the app runs
   on, from the list the Mac reported at your last build or session.
+- **Install on iPhone** puts the app on the iPhone on your cable. It takes
+  the `.ipa` your last build for the iPhone brought back; when there is none
+  yet, it makes that build first. It is [an optional part](#on-your-own-iphone)
+  that asks before it downloads anything.
 - **Manage apps** lists the apps you have worked on and any in the folders
   below the current one, so you can carry on with one from any folder. It is
   also where a new app is made: it asks where the app should go, with the
   folder your last app went into on top, and lets you walk through your
   folders or make a new one. Then it asks whether the app starts empty or as
   [the demo app](#the-demo-app).
+
+- **Check setup** is `swiftbridge doctor`: it verifies git, your GitHub
+  sign-in and the folder you are in, and asks GitHub whether a newer
+  SwiftBridge is out. When one is, it offers to install it there and then.
 
 Esc goes back one step, and out of the program from the main menu.
 
@@ -165,7 +184,10 @@ swiftbridge build
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge sim --settle` | Opens the session only once the simulator lists and pictures its screen quickly; for a program that reads the screen |
-| `swiftbridge doctor` | Checks your tools, GitHub sign-in and project |
+| `swiftbridge install` | Signs the newest `.ipa` with your Apple ID and puts it on the iPhone on the USB cable; an optional part that asks first, see [On your own iPhone](#on-your-own-iphone) |
+| `swiftbridge install App.ipa` | The same, for an `.ipa` you name |
+| `swiftbridge install --remove` | Takes the sideload helper away again |
+| `swiftbridge doctor` | Checks your tools, GitHub sign-in and project, whether a newer version is out, and Apple's device service if you have the sideload helper |
 | `swiftbridge update` | Installs the newest version; see [Updating](#updating) |
 | `swiftbridge mcp` | Lets an AI agent build and drive the simulator; see [For AI agents](#for-ai-agents-mcp) |
 
@@ -178,8 +200,9 @@ there: every build and session reports it, and the CLI keeps the latest. The
 choice is saved as `device` in the app's `swiftbridge.toml`. If the Mac does
 not have the one you asked for, it runs its newest iPhone Pro and the CLI says
 so. What the CLI remembers between runs (your apps, where new ones go, the
-simulator list) is one file, `%APPDATA%\SwiftBridge\memory.json`; deleting
-it only empties those lists.
+simulator list, and whether you agreed to the sideload helper's warnings) is
+one file, `%APPDATA%\SwiftBridge\memory.json`; deleting it only empties
+those lists, and has the warnings shown again.
 
 ## The demo app
 
@@ -221,20 +244,121 @@ brings back `<name>.ipa` next to the screenshot. In the menu this is **Build**,
 then **For your iPhone**.
 
 The `.ipa` is not signed, and an iPhone installs nothing that is not. Signing
-needs an Apple ID, and yours is not sent to GitHub for it: a sideloading tool
-does it on your own computer, with the phone on a cable.
-[Sideloadly](https://sideloadly.io) is one that runs on Windows. Open the
-`.ipa` in it, sign in with your Apple ID, and it signs the app and puts it on
-the phone. The first time, the phone wants Developer Mode switched on and
-your Apple ID trusted before it opens the app, both in Settings.
+needs an Apple ID, and yours is not sent to GitHub for it: it happens on your
+own computer, with the phone on a cable. Plug the iPhone in, unlock it, tap
+Trust, and run:
 
-With a free Apple ID an app installed this way works for 7 days and is then
-installed again, and Apple allows only a few such apps at a time. A paid
-Apple Developer account makes that a year.
+```powershell
+swiftbridge install
+```
+
+That takes the newest `.ipa` a build brought back to this folder; name a file
+to install another one. In the menu it is **Build**, then **Install on
+iPhone**. The first time, the phone wants your Apple ID trusted (Settings ›
+General › VPN & Device Management) and Developer Mode switched on (Settings ›
+Privacy & Security) before it opens the app.
+
+| Command | What it does |
+| --- | --- |
+| `swiftbridge install` | Signs and installs the newest `.ipa` under `.swiftbridge/builds/` |
+| `swiftbridge install App.ipa` | Signs and installs that file |
+| `swiftbridge install --udid <UDID>` | Names the device, when more than one is on a cable |
+| `swiftbridge install --anisette <URL>` | Uses another helper server than the default one |
+| `swiftbridge install --verbose` | Shows the signing library's own progress lines |
+| `swiftbridge install --remove` | Takes the helper away again |
+
+### This part is optional, and not like the rest
+
+Everything else in SwiftBridge talks to GitHub and to nothing else. This does
+not, so it is kept apart. The work is done by a second program, the sideload
+helper (`swiftbridge-sideload.exe`). It is not in the download and
+`install.ps1` does not fetch it. The first time you run `swiftbridge install`,
+it tells you the following and waits for you to type `yes`; anything else
+stops it, with nothing downloaded.
+
+- **It is unofficial.** Apple offers no way to do this from Windows. The
+  helper is built on the open-source
+  [isideload](https://github.com/nab138/isideload) library.
+- **It uses Apple services that are not public.** It signs in to Apple's
+  undocumented developer services and presents itself to them as Xcode on a
+  Mac. Apple does not support this, and can change or close those services at
+  any time.
+- **A third-party server takes part.** Apple wants "this is a Mac" data with
+  a sign-in, and a so-called anisette server makes it:
+  `https://ani.iloader.app` unless you name another with `--anisette`. That
+  server is neither yours nor Apple's nor SwiftBridge's. It sees your IP
+  address and a made-up machine identifier. It does not see your Apple ID or
+  your password, which go from your PC to Apple only. These servers are run
+  by volunteers and are slow at times; the helper asks one before it asks you
+  for anything, tries three times, and says so when it is the server that
+  failed.
+- **It adds things to your Apple ID.** This iPhone as a development device, a
+  development certificate named `swiftbridge-sideload`, and an app ID and an
+  app group for the app. The app is installed under its bundle identifier
+  with your team's identifier added to the end.
+- **A free Apple ID has limits.** The app opens for 7 days and is then
+  installed again, there can be 3 such apps on a phone at a time, and 10 new
+  app IDs in 7 days. A paid Apple Developer account makes the 7 days a year.
+- **It is a larger download, under another licence.** About 13 MB, where
+  SwiftBridge itself is about 6. SwiftBridge is MIT; the helper has a
+  component under the LGPL 2.1 built in. See [License](#license).
+
+After your `yes`, the helper for the version you have is downloaded from this
+repository's release, checked against the release's SHA-256 list, and put
+beside `swiftbridge.exe`. That you agreed is remembered, so you are asked
+once; if the list above ever changes, you are shown the new one and asked
+again.
+
+It never happens silently. Without a terminal, as in a script or under the
+[MCP server](#for-ai-agents-mcp), `swiftbridge install` downloads nothing,
+takes nothing as agreed and installs nothing: it stops and says that you have
+to run it yourself. There is no MCP tool for it.
+
+### Your Apple ID
+
+The helper asks for your Apple ID, its password and the two-factor code
+itself, in your terminal, each time. The password is read with nothing shown
+and is never written anywhere. `swiftbridge.exe` does not see any of it:
+there is no option, file or environment variable for it. Before it asks, the
+helper shows which iPhone and which app it found and what it is about to do,
+and waits for a `y`.
+
+Sign-in is tried once. If Apple refuses the password or the code, the helper
+says so in Apple's words and stops. If your Apple ID already has as many
+certificates as it may, the helper lists them and asks which to revoke; none
+is ever revoked without you choosing it.
+
+On your PC it keeps two things, in the Windows Credential Manager: the
+certificate's private key, and the data that makes Apple see the same "Mac"
+the next time.
+
+### Taking it away
+
+```powershell
+swiftbridge install --remove
+```
+
+That deletes the helper, forgets that you agreed, and offers to clear what
+the helper kept in the Windows Credential Manager. What was registered on
+your Apple ID stays there; nothing on this PC can remove it.
+
+`swiftbridge doctor` checks, when the helper is installed, that Apple's
+device service answers. That service is how a PC reaches an iPhone on a
+cable. It comes with the "Apple Devices" app from the Microsoft Store, or
+with iTunes, and SwiftBridge does not install it.
+
+### Without the helper
+
+[Sideloadly](https://sideloadly.io) is a separate program with a window of
+its own that does the same job, by the same means: open the `.ipa` in it,
+sign in with your Apple ID, and it signs the app and puts it on the phone.
+The 7 days and the limits of a free Apple ID are Apple's and apply there too.
+
+### The build's side
 
 `--ipa` goes with either configuration. Release is the one to keep on a phone;
 Debug is larger and slower. A project made with a version before this one has
-a build workflow that cannot package an `.ipa`. `swiftbridge build --ipa`
+build workflow that cannot package an `.ipa`. `swiftbridge build --ipa`
 says so and offers to replace `.github/workflows/swiftbridge.yml` with the
 current one; if you changed that file, copy the `ipa` input and the "Package
 for iPhone" step from [the template](templates/workflow.yml) instead.
@@ -368,7 +492,7 @@ each call.
 | --- | --- |
 | `doctor` | Checks the tools, the GitHub sign-in and the project |
 | `create_app` | Creates a new SwiftUI app project, empty or as the demo app |
-| `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app. With `ipa` it also brings back an unsigned `.ipa` for the user's own iPhone |
+| `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app. With `ipa` it also brings back an unsigned `.ipa` for the user's own iPhone. Putting it on the phone is not among the tools: that takes the user's Apple ID, typed by them at a terminal |
 | `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
 | `sim_screenshot` | A picture of the simulator as it is now |
 | `sim_elements` | What is on the screen by name: each button, field and piece of text, with what it holds and where it is |
@@ -526,17 +650,36 @@ cargo build --release
 The binary is `target\release\swiftbridge.exe`. A copy built this way is
 updated by building it again; `swiftbridge update` leaves it alone.
 
+The sideload helper is a crate of its own, in [sideload](sideload), with its
+own dependencies. Building SwiftBridge does not build it:
+
+```powershell
+cargo build --release --manifest-path sideload/Cargo.toml
+```
+
+A copy of SwiftBridge built from source has no published helper to download.
+Point it at the one you built, and `swiftbridge install` uses that file as it
+is. It still shows the warnings and asks, once:
+
+```powershell
+$env:SWIFTBRIDGE_SIDELOAD = "$PWD\sideload\target\release\swiftbridge-sideload.exe"
+```
+
 ```powershell
 cargo test
 ```
 
-The tests for updating talk to a stand-in on your own machine, not to GitHub.
-All of them also run on GitHub, on a Windows runner, for every push to `main`
-and every pull request ([test workflow](.github/workflows/test.yml)).
+The tests for updating, and for downloading the sideload helper, talk to a
+stand-in on your own machine, not to GitHub. The helper has tests of its own,
+run with `cargo test` in the `sideload` folder; none of them signs in
+anywhere or needs an iPhone. All of them also run on GitHub, on a Windows
+runner, for every push to `main` and every pull request
+([test workflow](.github/workflows/test.yml)).
 
 ## Releasing a version
 
-Set the version in `Cargo.toml`, commit, and push a tag with the same number:
+Set the version in `Cargo.toml` and the same one in `sideload/Cargo.toml`,
+commit, and push a tag with the same number:
 
 ```powershell
 git tag v0.3.0
@@ -547,6 +690,13 @@ The [release workflow](.github/workflows/release.yml) tests and builds that
 commit on a Windows runner and publishes the programs with their SHA-256 list.
 A tag with a hyphen, such as `v0.3.0-beta.1`, becomes a pre-release. If the
 tag and the version in `Cargo.toml` differ, nothing is published.
+
+The sideload helper is built in the same run and published as a file of its
+own, `swiftbridge-sideload-windows-x64.exe`, with its licence notices and the
+source of its LGPL library beside it. It is in the SHA-256 list and not in
+the zip. When a dependency of the helper changes, run
+`cargo run --example notices` in the `sideload` folder to write
+`sideload/NOTICES.md` again; a test fails until that is done.
 
 From then on `swiftbridge update` offers that version to everyone who has an
 older one, so wait for the tests on `main` to pass before pushing a tag.
@@ -587,3 +737,16 @@ cargo preview fail
 ## License
 
 [MIT](LICENSE)
+
+That covers SwiftBridge, the programs you download and the source in this
+repository, the sideload helper's own source included.
+
+The optional sideload helper, as a built program, also contains the libraries
+it is made from, each under its own licence. One of them,
+[apple-codesign-quick](https://crates.io/crates/apple-codesign-quick), is
+under the LGPL 2.1 or later; the others are under MIT, Apache 2.0 and
+licences like them. [sideload/NOTICES.md](sideload/NOTICES.md) lists them all
+with their texts, and says where the LGPL library's source is and how to
+build the helper with a changed copy of it. The helper shows the same with
+`swiftbridge-sideload licenses`. This is why the helper is a separate
+download: `swiftbridge.exe` and `sb.exe` contain none of it.

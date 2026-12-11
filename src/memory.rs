@@ -1,8 +1,10 @@
 //! What SwiftBridge remembers on this machine between runs: the apps it has
-//! worked on, where new apps go, and the simulators the Mac offered last.
+//! worked on, where new apps go, the simulators the Mac offered last, and
+//! whether the user agreed to the sideload helper's warnings.
 //!
 //! It is a convenience and nothing depends on it. A file that is missing
-//! counts as empty, and a file that cannot be written is left alone.
+//! counts as empty, and a file that cannot be written is left alone. For the
+//! sideload helper that means being asked again, never being taken to agree.
 //!
 //! An update of the program must never cost the user what is kept here. The
 //! file lives outside the program's folder, so replacing the program does not
@@ -41,6 +43,10 @@ pub struct Memory {
     pub update_checked: u64,
     /// The newest version GitHub had then, such as `0.3.0`.
     pub update_latest: Option<String>,
+    /// The number of the sideload helper's warning text the user agreed to,
+    /// or 0 when they have not agreed to any. A text that has changed since
+    /// carries another number, and is then shown and asked about again.
+    pub sideload_notice: u32,
     /// Whatever else the file holds: entries from a newer version of the
     /// program, kept so that this one does not drop them.
     #[serde(flatten)]

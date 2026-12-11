@@ -2,7 +2,7 @@
 //! shows its progress and brings the simulator screenshot back.
 
 use crate::cli::BuildArgs;
-use crate::commands::device;
+use crate::commands::{device, install};
 use crate::config::{self, Config};
 use crate::live::Live;
 use crate::mascot::Mood;
@@ -187,7 +187,7 @@ fn ensure_packaging(dir: &Path) -> Result<()> {
 }
 
 /// The .ipa among a build's results, when the build made one.
-fn find_ipa(out_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_ipa(out_dir: &Path) -> Option<PathBuf> {
     fs::read_dir(out_dir)
         .ok()?
         .filter_map(|item| Some(item.ok()?.path()))
@@ -733,9 +733,7 @@ fn succeed(
     if args.ipa {
         println!();
         if ipa.is_some() {
-            ui::info("The .ipa is not signed, so an iPhone does not take it as it is.");
-            ui::hint("A sideloading tool such as Sideloadly signs it with your Apple ID and installs it.");
-            ui::hint("With a free Apple ID the app works for 7 days, and is then installed again.");
+            install::after_build();
         } else {
             ui::warn("The build brought back no .ipa.");
             ui::hint("The \"Package for iPhone\" step of the run, linked above, says why.");

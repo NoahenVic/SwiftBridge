@@ -57,6 +57,7 @@ pub fn run() -> ExitCode {
         Some(cli::Command::Build(args)) => commands::build::run(args),
         Some(cli::Command::Sim(args)) => commands::sim::run(args),
         Some(cli::Command::Device(args)) => commands::device::run(args),
+        Some(cli::Command::Install(args)) => commands::install::run(args),
         Some(cli::Command::Doctor) => commands::doctor::run(),
         Some(cli::Command::Update(args)) => commands::update::run(args),
         Some(cli::Command::Mcp) => mcp::run(),

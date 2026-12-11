@@ -2,12 +2,13 @@
 //! the mascot beside the wordmark, and a menu underneath.
 //!
 //! The menu is short on purpose. What belongs together sits behind one line:
-//! Build holds the kinds of build, Simulator the live session and its device,
-//! Manage apps the other apps and making a new one.
+//! Build holds the kinds of build; Simulator the live session and its device;
+//! Manage apps the other apps and making a new one. Putting the app on an
+//! iPhone has a line of its own, because it is where a build is headed.
 
 use crate::cli::{BuildArgs, CreateArgs, SimArgs, UpdateArgs};
 use crate::commands::update::{self, Version};
-use crate::commands::{build, create, device, doctor, sim};
+use crate::commands::{build, create, device, doctor, install, sim};
 use crate::config::{self, Config};
 use crate::mascot::{self, Actor, Mood};
 use crate::memory::{self, KnownApp};
@@ -36,6 +37,11 @@ enum Action {
     /// Opens the list of builds.
     Builds,
     Build { release: bool, ipa: bool },
+    /// Puts the .ipa a build brought back on the iPhone on the cable.
+    Install(PathBuf),
+    /// The same for an app no build has made an .ipa of yet: that build
+    /// comes first.
+    BuildAndInstall,
     Screenshot(PathBuf),
     /// Opens the list for the simulator.
     Simulators,
@@ -105,7 +111,8 @@ pub fn run() -> Result<()> {
         actor.set_mood(mood);
         // The mood is for the result just shown; a menu drawn again is calm.
         mood = Mood::Calm;
-        let main = main_menu(app.as_ref(), &others, newer.as_ref());
+        let ipa = install::newest_ipa(&dir);
+        let main = main_menu(app.as_ref(), ipa.as_ref(), &others, newer.as_ref());
         let picked = choose(&mut actor, &mut seen, first, &status, main)?;
         first = false;
         let Some(mut action) = picked else { break };
@@ -143,6 +150,19 @@ pub fn run() -> Result<()> {
                 yes: false,
             })
             .map(|_| Mood::Calm),
+            Action::Install(ipa) => install::from_menu(ipa),
+            Action::BuildAndInstall => build::run(BuildArgs {
+                release: true,
+                device: None,
+                ipa: true,
+                no_open: false,
+                yes: false,
+            })
+            .and_then(|_| match install::newest_ipa(&dir) {
+                Some((_, ipa)) => install::from_menu(ipa),
+                // The build has said why it brought no .ipa back.
+                None => Ok(Mood::Calm),
+            }),
             Action::Screenshot(path) => {
                 build::open_file(&path);
                 println!();
@@ -211,7 +231,12 @@ fn name_some(apps: &[KnownApp]) -> String {
     }
 }
 
-fn main_menu(app: Option<&Project>, others: &[KnownApp], newer: Option<&Version>) -> Menu {
+fn main_menu(
+    app: Option<&Project>,
+    ipa: Option<&(u64, PathBuf)>,
+    others: &[KnownApp],
+    newer: Option<&Version>,
+) -> Menu {
     let mut items = Vec::new();
     if let Some(Project { name, device }) = app {
         items.push(item(
@@ -224,6 +249,20 @@ fn main_menu(app: Option<&Project>, others: &[KnownApp], newer: Option<&Version>
             format!("Use {name} live in your browser · {}", device::plainly(device)),
             Action::Simulators,
         ));
+        // Always there for an app, so it is found before the first .ipa
+        // exists. Without one, the build that makes it comes first.
+        items.push(match ipa {
+            Some((number, ipa)) => item(
+                "Install on iPhone",
+                format!("Sign the .ipa from build #{number} with your Apple ID, over USB"),
+                Action::Install(ipa.clone()),
+            ),
+            None => item(
+                "Install on iPhone",
+                format!("Build {name} for your iPhone, then put it on over USB"),
+                Action::BuildAndInstall,
+            ),
+        });
     }
     let apps = match (app.is_some(), others.is_empty()) {
         (true, true) => "Create another app, or open one from another folder".to_string(),
@@ -241,7 +280,7 @@ fn main_menu(app: Option<&Project>, others: &[KnownApp], newer: Option<&Version>
     }
     items.push(item(
         "Check setup",
-        "Verify git, your GitHub sign-in and this folder",
+        "Verify git, your GitHub sign-in and this folder, and look for a newer version",
         Action::Doctor,
     ));
     items.push(item("Quit", "", Action::Quit));
@@ -667,20 +706,37 @@ mod tests {
 
     #[test]
     fn the_main_menu_is_short_and_groups_what_belongs_together() {
-        let with_app = main_menu(Some(&app()), &[], None);
-        assert_eq!(names(&with_app), ["Build", "Simulator", "Manage apps", "Check setup", "Quit"]);
+        let with_app = main_menu(Some(&app()), None, &[], None);
+        assert_eq!(
+            names(&with_app),
+            ["Build", "Simulator", "Install on iPhone", "Manage apps", "Check setup", "Quit"]
+        );
         assert!(!with_app.inner);
 
-        // Without an app there is nothing to build or to run.
-        let without = main_menu(None, &[other("Notes")], None);
+        // Without an app there is nothing to build, to run or to install.
+        let without = main_menu(None, None, &[other("Notes")], None);
         assert_eq!(names(&without), ["Manage apps", "Check setup", "Quit"]);
         assert!(without.items[0].about.contains("Notes"));
 
         // A newer version gets a line of its own, and only then.
         let newer = Version::parse("99.0.0").unwrap();
-        let with_news = main_menu(None, &[], Some(&newer));
+        let with_news = main_menu(None, None, &[], Some(&newer));
         assert_eq!(names(&with_news), ["Manage apps", "Update", "Check setup", "Quit"]);
         assert!(with_news.items[1].about.contains("99.0.0"));
+    }
+
+    #[test]
+    fn installing_is_offered_for_an_app_whether_or_not_a_build_made_an_ipa() {
+        // No .ipa yet: the line is there, and the build comes first.
+        let before = main_menu(Some(&app()), None, &[], None);
+        assert!(matches!(before.items[2].action, Action::BuildAndInstall));
+        assert!(before.items[2].about.contains("Build Demo for your iPhone"));
+
+        // With one, it is that .ipa that goes on the phone.
+        let ipa = (4, PathBuf::from("/apps/Demo/.swiftbridge/builds/4/Demo.ipa"));
+        let after = main_menu(Some(&app()), Some(&ipa), &[], None);
+        assert!(matches!(&after.items[2].action, Action::Install(path) if path == &ipa.1));
+        assert!(after.items[2].about.contains("build #4"));
     }
 
     #[test]

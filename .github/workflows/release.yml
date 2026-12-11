@@ -7,6 +7,11 @@ name: Release
 # The tag must match the version in Cargo.toml. A tag with a hyphen, such as
 # v0.3.0-beta.1, is published as a pre-release: `swiftbridge update` only
 # offers those to someone who asks for betas.
+#
+# The sideload helper is built here too and published as a file of its own.
+# It is not in the zip and install.ps1 does not fetch it: `swiftbridge
+# install` downloads it for someone who asks for it and agrees to its
+# warnings, and `swiftbridge update` keeps it level from then on.
 
 on:
   push:
@@ -35,6 +40,11 @@ jobs:
             echo "error: the tag is $TAG but Cargo.toml says version $VERSION"
             exit 1
           fi
+          HELPER=$(grep -m 1 '^version' sideload/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          if [ "$HELPER" != "$VERSION" ]; then
+            echo "error: Cargo.toml says version $VERSION but sideload/Cargo.toml says $HELPER"
+            exit 1
+          fi
 
       - name: Test
         run: cargo test --locked
@@ -42,8 +52,24 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      # The names here are the ones `swiftbridge update` and install.ps1 ask
-      # for. SHA256SUMS is what both check a download against.
+      # A crate of its own, with its own Cargo.lock and target folder.
+      - name: Test the sideload helper
+        working-directory: sideload
+        run: cargo test --locked
+
+      - name: Build the sideload helper
+        working-directory: sideload
+        run: cargo build --release --locked
+
+      # The names here are the ones `swiftbridge update`, `swiftbridge
+      # install` and install.ps1 ask for. SHA256SUMS is what all three check
+      # a download against.
+      #
+      # The helper is a file of its own and stays out of the zip, which is
+      # the ordinary download. Its licence notices go beside it, and so does
+      # the source of its one LGPL library, exactly as crates.io has it: that
+      # licence asks for the library's source to be offered from the same
+      # place as the program. (A .crate file is a gzipped tar archive.)
       - name: Package
         shell: bash
         run: |
@@ -51,10 +77,36 @@ jobs:
           cp target/release/swiftbridge.exe dist/swiftbridge-windows-x64.exe
           cp target/release/sb.exe dist/sb-windows-x64.exe
           (cd target/release && 7z a -tzip ../../dist/swiftbridge-windows-x64.zip swiftbridge.exe sb.exe > /dev/null)
+
+          cp sideload/target/release/swiftbridge-sideload.exe dist/swiftbridge-sideload-windows-x64.exe
+          cp sideload/NOTICES.md dist/swiftbridge-sideload-NOTICES.md
+          LGPL=apple-codesign-quick
+          LGPL_VERSION=$(grep -A 1 "^name = \"$LGPL\"" sideload/Cargo.lock | grep -m 1 '^version' | sed -E 's/.*"(.*)".*/\1/')
+          # CARGO_HOME is a Windows path here; the shell wants its own kind.
+          CARGO_DIR=$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}")
+          CRATE=$(ls "$CARGO_DIR"/registry/cache/*/"$LGPL-$LGPL_VERSION.crate" | head -n 1)
+          if [ ! -f "$CRATE" ]; then
+            echo "error: the source of $LGPL $LGPL_VERSION is not in Cargo's cache"
+            exit 1
+          fi
+          cp "$CRATE" "dist/$LGPL-$LGPL_VERSION-source.tar.gz"
+          if ! grep -q "$LGPL-$LGPL_VERSION-source.tar.gz" sideload/NOTICES.md; then
+            echo "error: sideload/NOTICES.md does not name $LGPL-$LGPL_VERSION-source.tar.gz; run cargo run --example notices"
+            exit 1
+          fi
+
           cd dist
-          sha256sum swiftbridge-windows-x64.exe sb-windows-x64.exe swiftbridge-windows-x64.zip > SHA256SUMS
+          sha256sum swiftbridge-windows-x64.exe sb-windows-x64.exe swiftbridge-windows-x64.zip \
+            swiftbridge-sideload-windows-x64.exe swiftbridge-sideload-NOTICES.md \
+            "$LGPL-$LGPL_VERSION-source.tar.gz" > SHA256SUMS
           cat SHA256SUMS
           ./swiftbridge-windows-x64.exe --version
+          SAID=$(./swiftbridge-sideload-windows-x64.exe --version)
+          echo "$SAID"
+          if [ "$SAID" != "swiftbridge-sideload ${TAG#v}" ]; then
+            echo "error: the sideload helper should report swiftbridge-sideload ${TAG#v}"
+            exit 1
+          fi
 
       - name: Publish
         shell: bash

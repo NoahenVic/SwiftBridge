@@ -263,6 +263,7 @@ pub fn overview() {
         ("build", "Build on a macOS runner and fetch a simulator screenshot"),
         ("sim", "Open a live simulator you can see and touch (prototype)"),
         ("device [name]", "Choose the simulator this app runs on"),
+        ("install [ipa]", "Put an app on your own iPhone, over USB (optional part)"),
         ("doctor", "Check that this machine is ready"),
         ("update", "Install the newest version of SwiftBridge"),
         ("mcp", "Let an AI agent build and drive the simulator"),

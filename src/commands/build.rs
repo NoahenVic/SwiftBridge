@@ -391,9 +391,46 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
         Some(dir),
     )?;
     if !push.ok {
+        if keeps_email_private(&push.stderr) {
+            return Err(ui::hinted(
+                "GitHub refused the push: it would publish an email address you keep private",
+                private_email_advice(noreply_address().as_deref()),
+            ));
+        }
         return Err(ui::hinted("Could not push your code to GitHub", push.stderr));
     }
     Ok((branch, sha, changed))
+}
+
+/// True when GitHub turned a push down because a commit in it carries an
+/// email address that the account is set to keep private.
+fn keeps_email_private(stderr: &str) -> bool {
+    stderr.contains("GH007") || stderr.contains("email privacy restrictions")
+}
+
+/// The address GitHub gives the signed-in account to commit with in place of
+/// a private one. None when GitHub cannot be asked.
+fn noreply_address() -> Option<String> {
+    let user = api("user").ok()?;
+    let (id, login) = (user["id"].as_u64()?, user["login"].as_str()?);
+    Some(format!("{id}+{login}@users.noreply.github.com"))
+}
+
+/// What to do about a push refused for a private email address. The commit
+/// that was just made carries that address too, so it is made again.
+fn private_email_advice(noreply: Option<&str>) -> String {
+    let address = match noreply {
+        Some(address) => address,
+        None => "<the noreply address shown at https://github.com/settings/emails>",
+    };
+    format!(
+        "Git puts an address on your commits that your GitHub account does not show to others.\n\
+         To commit to this project with the address GitHub gives you for that, run in its folder:\n\
+         \x20 git config user.email \"{address}\"\n\
+         \x20 git commit --amend --reset-author --no-edit\n\
+         and build again. Earlier commits that were never pushed need the same change.\n\
+         The setting itself is at https://github.com/settings/emails"
+    )
 }
 
 /// Keeps downloaded build results out of the repository.
@@ -974,6 +1011,25 @@ mod tests {
         assert!(!packages_ipa(earlier));
         // A word in a comment or a file's name is not the input.
         assert!(!packages_ipa("# makes no ipa: yet\n      - run: zip out/App.ipa Payload\n"));
+    }
+
+    #[test]
+    fn explains_a_push_refused_for_a_private_email_address() {
+        let refused = "remote: error: GH007: Your push would publish a private email address.\n\
+                       ! [remote rejected] HEAD -> main (push declined due to email privacy restrictions)";
+        assert!(keeps_email_private(refused));
+        assert!(!keeps_email_private("fatal: unable to access 'https://github.com/': Could not resolve host"));
+
+        let advice = private_email_advice(Some("12345+octo@users.noreply.github.com"));
+        assert!(advice.contains("git config user.email \"12345+octo@users.noreply.github.com\""));
+        assert!(advice.contains("git commit --amend --reset-author --no-edit"));
+        // Only this project is changed, never the user's settings for all of git.
+        assert!(!advice.contains("--global"));
+
+        // Without the address, the advice says where it is to be found.
+        let unknown = private_email_advice(None);
+        assert!(unknown.contains("https://github.com/settings/emails"));
+        assert!(!unknown.contains("users.noreply.github.com\""));
     }
 
     #[test]

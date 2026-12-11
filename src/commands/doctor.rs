@@ -1,5 +1,6 @@
 //! `swiftbridge doctor`: checks the tools, GitHub sign-in and current project.
 
+use crate::commands::install;
 use crate::config::{self, Config};
 use crate::mascot::Mood;
 use crate::{live, proc, ui};
@@ -101,6 +102,10 @@ pub fn run() -> Result<()> {
         ui::info("No project in this folder");
         ui::hint("Create one with `swiftbridge create MyApp`");
     }
+
+    // Only for someone who has the sideload helper. What it finds is not
+    // counted among the problems: a build does not need an iPhone.
+    install::doctor();
 
     let fix = "Fix what is marked ✗ above, then check again";
     match problems {

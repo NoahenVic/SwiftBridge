@@ -2,12 +2,13 @@
 //! the mascot beside the wordmark, and a menu underneath.
 //!
 //! The menu is short on purpose. What belongs together sits behind one line:
-//! Build holds the kinds of build, Simulator the live session and its device,
+//! Build holds the kinds of build and, once one has brought back an .ipa,
+//! putting it on an iPhone; Simulator the live session and its device;
 //! Manage apps the other apps and making a new one.
 
 use crate::cli::{BuildArgs, CreateArgs, SimArgs, UpdateArgs};
 use crate::commands::update::{self, Version};
-use crate::commands::{build, create, device, doctor, sim};
+use crate::commands::{build, create, device, doctor, install, sim};
 use crate::config::{self, Config};
 use crate::mascot::{self, Actor, Mood};
 use crate::memory::{self, KnownApp};
@@ -36,6 +37,8 @@ enum Action {
     /// Opens the list of builds.
     Builds,
     Build { release: bool, ipa: bool },
+    /// Puts the .ipa a build brought back on the iPhone on the cable.
+    Install(PathBuf),
     Screenshot(PathBuf),
     /// Opens the list for the simulator.
     Simulators,
@@ -143,6 +146,7 @@ pub fn run() -> Result<()> {
                 yes: false,
             })
             .map(|_| Mood::Calm),
+            Action::Install(ipa) => install::from_menu(ipa),
             Action::Screenshot(path) => {
                 build::open_file(&path);
                 println!();
@@ -270,6 +274,14 @@ fn build_menu(dir: &Path, app: &Project) -> Menu {
             Action::Build { release: true, ipa: true },
         ),
     ];
+    // Only once there is something to install, so the list stays short.
+    if let Some((number, ipa)) = install::newest_ipa(dir) {
+        items.push(item(
+            "Install on iPhone",
+            format!("Sign the .ipa from build #{number} with your Apple ID, over USB"),
+            Action::Install(ipa),
+        ));
+    }
     if let Some((number, path)) = last_screenshot(dir) {
         items.push(item(
             "Show last screenshot",
@@ -686,6 +698,11 @@ mod tests {
     #[test]
     fn every_inner_menu_can_be_left() {
         let here = Path::new("/apps/Demo");
+        // A folder whose last build brought back an .ipa.
+        let with_ipa = std::env::temp_dir().join(format!("swiftbridge-test-menu-{}", std::process::id()));
+        let build = with_ipa.join(".swiftbridge").join("builds").join("4");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("Demo.ipa"), "ipa").unwrap();
         let menus = [
             build_menu(here, &app()),
             simulator_menu(&app()),
@@ -696,6 +713,11 @@ mod tests {
             assert!(matches!(menu.items.last().map(|item| &item.action), Some(Action::Back)));
         }
         assert_eq!(names(&menus[0]), ["Debug", "Release", "For your iPhone", "Back"]);
+        assert_eq!(
+            names(&build_menu(&with_ipa, &app())),
+            ["Debug", "Release", "For your iPhone", "Install on iPhone", "Back"]
+        );
+        let _ = fs::remove_dir_all(with_ipa);
         assert_eq!(names(&menus[1]), ["Open live simulator", "Choose device", "Back"]);
         assert_eq!(names(&menus[2]), ["Notes", "In another folder…", "New app…", "Back"]);
         assert_eq!(names(&apps_menu(here, &[])), ["New app…", "In another folder…", "Back"]);

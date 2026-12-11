@@ -180,8 +180,8 @@ pub fn list() -> Value {
         tool(
             "build",
             "Build the app",
-            "Builds the app on a macOS runner and runs it once in the iOS Simulator. Commits the project's changes and pushes them to its GitHub repository first. Answers with the compiler's errors when the build fails, and with a screenshot of the running app when it succeeds. A build takes 2 to 5 minutes; when it is not done within the wait, call build_status.",
-            json!({ "project": project, "release": { "type": "boolean", "description": "Build the Release configuration instead of Debug." }, "device": device, "create_repository": repository, "wait_seconds": wait }),
+            "Builds the app on a macOS runner and runs it once in the iOS Simulator. Commits the project's changes and pushes them to its GitHub repository first. Answers with the compiler's errors when the build fails, and with a screenshot of the running app when it succeeds. A build takes 2 to 5 minutes; when it is not done within the wait, call build_status. With `ipa` it also builds the app for a real iPhone and brings back an unsigned .ipa, whose place on disk is in the answer; that file is for the user to put on their phone with a sideloading tool, which signs it with their Apple ID.",
+            json!({ "project": project, "release": { "type": "boolean", "description": "Build the Release configuration instead of Debug." }, "ipa": { "type": "boolean", "description": "Also build for a real iPhone and bring back an unsigned .ipa. Adds a second compile to the build. Leave out unless the user wants the app on their own phone." }, "device": device, "create_repository": repository, "wait_seconds": wait }),
             &[],
             false,
         ),
@@ -572,6 +572,9 @@ impl Tools {
         let mut command = vec!["build".to_string(), "--no-open".to_string()];
         if flag(args, "release", false) {
             command.push("--release".to_string());
+        }
+        if flag(args, "ipa", false) {
+            command.push("--ipa".to_string());
         }
         if let Some(device) = text(args, "device") {
             command.extend(["--device".to_string(), device.to_string()]);

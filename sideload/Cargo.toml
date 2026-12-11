@@ -1,0 +1,55 @@
+# The optional part of SwiftBridge that signs an .ipa with an Apple ID and
+# installs it on an iPhone over USB. `swiftbridge install` downloads it when
+# the user asks for it and has agreed to its warnings; it is never part of the
+# normal download.
+#
+# It is a crate of its own, and nothing in SwiftBridge depends on it. That
+# keeps swiftbridge.exe small and under the MIT licence alone: this program
+# has a component under the LGPL built into it (see NOTICES.md). Build it from
+# this folder with `cargo build --release`.
+
+[package]
+name = "swiftbridge-sideload"
+# The same number as SwiftBridge itself. A test holds the two together.
+version = "0.6.0"
+edition = "2021"
+description = "Signs an .ipa with an Apple ID and installs it on an iPhone over USB, from Windows."
+# This crate's own code. What the built program also carries is in NOTICES.md.
+license = "MIT"
+publish = false
+
+# An empty table makes this folder its own workspace, so Cargo never tries to
+# attach it to the SwiftBridge package one folder up.
+[workspace]
+
+[dependencies]
+# Signs with an Apple ID and installs over USB. The default features bring the
+# installer and storage in the Windows Credential Manager.
+isideload = "0.6.0"
+# Talks to the iPhone through Apple's own Windows service. The same version
+# and TLS library (ring) as isideload asks for, so it is compiled once.
+idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# Reads the password from the console without showing it.
+rpassword = "7"
+# The error type isideload's questions (two-factor code, certificates) answer with.
+rootcause = "0.13.0"
+# Shows isideload's own warnings, and its progress lines with --verbose.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+# Lists and removes what was kept in the Windows Credential Manager. The
+# version the storage itself is built on, so it is compiled once.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+# For `cargo run --example notices`, which writes NOTICES.md, and for the test
+# that says when it has to be written again.
+[dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"
+
+# The same settings as SwiftBridge itself.
+[profile.release]
+strip = true
+lto = "thin"

@@ -132,6 +132,11 @@ pub struct BuildArgs {
     #[arg(long, value_name = "NAME")]
     pub device: Option<String>,
 
+    /// Also build for a real iPhone and bring back an unsigned .ipa, which
+    /// a sideloading tool signs and installs
+    #[arg(long)]
+    pub ipa: bool,
+
     /// Do not open the screenshot when the build finishes
     #[arg(long)]
     pub no_open: bool,

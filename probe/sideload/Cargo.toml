@@ -1,0 +1,36 @@
+# A feasibility probe, not part of SwiftBridge. It is a crate of its own so
+# that the main program's dependencies and build time stay as they are: build
+# it from this folder with `cargo build --release`.
+
+[package]
+name = "sideload-probe"
+version = "0.0.0"
+edition = "2021"
+description = "Tries signing and installing an .ipa from Windows with the isideload crate."
+license = "MIT"
+publish = false
+
+# An empty table makes this folder its own workspace, so Cargo never tries to
+# attach it to the SwiftBridge package two folders up.
+[workspace]
+
+[dependencies]
+# Signs with an Apple ID and installs over USB. The default features bring the
+# installer and storage in the Windows Credential Manager.
+isideload = "0.6.0"
+# Talks to the iPhone through Apple's own Windows service. The same version
+# and TLS library (ring) as isideload asks for, so it is compiled once.
+idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# Reads the password from the console without showing it.
+rpassword = "7"
+# The error type isideload's questions (two-factor code, certificates) answer with.
+rootcause = "0.13.0"
+# Shows isideload's own warnings, and its progress lines with --verbose.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+# The same settings as SwiftBridge itself, so the two sizes can be compared.
+[profile.release]
+strip = true
+lto = "thin"

@@ -30,7 +30,10 @@ server, and your code and credentials never go anywhere else.
 > Early days. Building for the simulator works, and so does a
 > [live simulator](#live-simulator-prototype) in your browser, as a prototype.
 > An AI agent can use both through the [MCP server](#for-ai-agents-mcp).
-> Code signing, running on a real iPhone and TestFlight are not built yet.
+> A build can also bring back an unsigned `.ipa`
+> [for your own iPhone](#on-your-own-iphone), which a sideloading tool signs
+> and installs. Signing it here, installing it from the CLI and TestFlight are
+> not built yet.
 
 ## Install
 
@@ -114,7 +117,8 @@ swiftbridge
 
 The menu is short, and each line opens what belongs to it:
 
-- **Build** has the Debug and the Release build, and the last screenshot.
+- **Build** has the Debug and the Release build, one
+  [for your iPhone](#on-your-own-iphone), and the last screenshot.
 - **Simulator** opens the live simulator, or chooses the device the app runs
   on, from the list the Mac reported at your last build or session.
 - **Manage apps** lists the apps you have worked on and any in the folders
@@ -155,6 +159,7 @@ swiftbridge build
 | `swiftbridge build` | Pushes your code, builds it on a macOS runner and downloads a simulator screenshot |
 | `swiftbridge build --release` | Builds the Release configuration |
 | `swiftbridge build --device "iPhone 17 Pro"` | Runs on that simulator, this once |
+| `swiftbridge build --ipa` | Also builds for a real iPhone and brings back an unsigned `.ipa`; see [On your own iPhone](#on-your-own-iphone) |
 | `swiftbridge device` | Chooses the simulator this app runs on, from a list, and remembers it |
 | `swiftbridge device "iPhone 17"` | Sets it by name; `--auto` goes back to the Mac's newest iPhone Pro |
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
@@ -166,7 +171,7 @@ swiftbridge build
 
 Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, a
 smaller copy of it, the zipped `.app`, and a small `build.json` describing the
-simulator and toolchain.
+simulator and toolchain. With `--ipa` the `.ipa` is there as well.
 
 Which simulators exist depends on the Xcode on the Mac, so the list comes from
 there: every build and session reports it, and the CLI keeps the latest. The
@@ -201,6 +206,38 @@ It uses the Liquid Glass of iOS 26 where there is one, and ordinary materials
 on iOS 17 and 18. Nothing typed into it leaves the phone. All of it is yours
 to change or take apart: the Swift files are in `Sources/<name>/`, like those
 of any other app.
+
+## On your own iPhone
+
+What a build runs in the simulator does not run on a phone: it is compiled for
+the Mac's processor. Ask for the phone's version as well:
+
+```powershell
+swiftbridge build --release --ipa
+```
+
+The Mac then compiles the app a second time, for a real iPhone, and the build
+brings back `<name>.ipa` next to the screenshot. In the menu this is **Build**,
+then **For your iPhone**.
+
+The `.ipa` is not signed, and an iPhone installs nothing that is not. Signing
+needs an Apple ID, and yours is not sent to GitHub for it: a sideloading tool
+does it on your own computer, with the phone on a cable.
+[Sideloadly](https://sideloadly.io) is one that runs on Windows. Open the
+`.ipa` in it, sign in with your Apple ID, and it signs the app and puts it on
+the phone. The first time, the phone wants Developer Mode switched on and
+your Apple ID trusted before it opens the app, both in Settings.
+
+With a free Apple ID an app installed this way works for 7 days and is then
+installed again, and Apple allows only a few such apps at a time. A paid
+Apple Developer account makes that a year.
+
+`--ipa` goes with either configuration. Release is the one to keep on a phone;
+Debug is larger and slower. A project made with a version before this one has
+a build workflow that cannot package an `.ipa`. `swiftbridge build --ipa`
+says so and offers to replace `.github/workflows/swiftbridge.yml` with the
+current one; if you changed that file, copy the `ipa` input and the "Package
+for iPhone" step from [the template](templates/workflow.yml) instead.
 
 ## How it works
 
@@ -331,7 +368,7 @@ each call.
 | --- | --- |
 | `doctor` | Checks the tools, the GitHub sign-in and the project |
 | `create_app` | Creates a new SwiftUI app project, empty or as the demo app |
-| `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app |
+| `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app. With `ipa` it also brings back an unsigned `.ipa` for the user's own iPhone |
 | `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
 | `sim_screenshot` | A picture of the simulator as it is now |
 | `sim_elements` | What is on the screen by name: each button, field and piece of text, with what it holds and where it is |

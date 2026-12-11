@@ -6,8 +6,12 @@
 //! the ones installed. If anything goes wrong after that point, the previous
 //! programs are put back.
 //!
-//! Only the two programs are touched. What the user has set and what is
+//! Only the programs are touched. What the user has set and what is
 //! remembered between runs lives elsewhere and is left alone.
+//!
+//! The sideload helper is an optional third program, downloaded only when the
+//! user asks for it (see `install.rs`). An update brings it along when it is
+//! installed, and never installs it when it is not.
 //!
 //! An update can be cut off at any moment: the terminal is closed, the
 //! machine loses power. That must never leave the user without a program, so
@@ -42,6 +46,9 @@ const REPO: &str = "NoahenVic/SwiftBridge";
 const CHECKSUMS: &str = "SHA256SUMS";
 /// The programs an installation consists of.
 const PROGRAMS: [&str; 2] = ["swiftbridge", "sb"];
+/// The optional part that puts an app on an iPhone. It is in an installation
+/// only when the user asked for it.
+pub(crate) const HELPER: &str = "swiftbridge-sideload";
 /// The largest program that is accepted.
 const MAX_PROGRAM: u64 = 100 * 1024 * 1024;
 /// The largest answer to a question about releases, and the largest list of
@@ -165,16 +172,16 @@ impl PartialOrd for Version {
 }
 
 /// Where versions are asked for and downloaded from.
-struct Source {
+pub(crate) struct Source {
     /// The address that answers questions about the repository's releases.
-    api: String,
+    pub(crate) api: String,
     /// What the address of every download must start with. A release that
     /// points anywhere else is not trusted.
-    downloads: String,
+    pub(crate) downloads: String,
 }
 
 impl Source {
-    fn github() -> Source {
+    pub(crate) fn github() -> Source {
         // A build made for development can be pointed at a stand-in, to try
         // an update from start to finish. A released program has no such
         // switch: it only ever asks GitHub.
@@ -193,16 +200,16 @@ impl Source {
 }
 
 /// The system a set of programs is built for.
-struct Platform {
+pub(crate) struct Platform {
     /// How its files are marked in a release, such as `windows-x64`.
-    tag: &'static str,
+    pub(crate) tag: &'static str,
     /// What its programs' names end in.
-    suffix: &'static str,
+    pub(crate) suffix: &'static str,
 }
 
 impl Platform {
     /// The system this program runs on, when versions are published for it.
-    fn this() -> Option<Platform> {
+    pub(crate) fn this() -> Option<Platform> {
         cfg!(all(target_os = "windows", target_arch = "x86_64")).then_some(Platform {
             tag: "windows-x64",
             suffix: ".exe",
@@ -210,19 +217,19 @@ impl Platform {
     }
 
     /// The name of a program in a release: `swiftbridge-windows-x64.exe`.
-    fn asset(&self, program: &str) -> String {
+    pub(crate) fn asset(&self, program: &str) -> String {
         format!("{program}-{}{}", self.tag, self.suffix)
     }
 
     /// The name of a program where it is installed: `swiftbridge.exe`.
-    fn file(&self, program: &str) -> String {
+    pub(crate) fn file(&self, program: &str) -> String {
         format!("{program}{}", self.suffix)
     }
 }
 
 /// A published version.
-struct Release {
-    version: Version,
+pub(crate) struct Release {
+    pub(crate) version: Version,
     /// The page on GitHub that describes it.
     page: String,
     /// Its files: name and address.
@@ -255,7 +262,7 @@ impl Release {
         })
     }
 
-    fn address(&self, name: &str) -> Option<&str> {
+    pub(crate) fn address(&self, name: &str) -> Option<&str> {
         self.assets
             .iter()
             .find(|(known, _)| known == name)
@@ -318,7 +325,19 @@ fn newest(source: &Source, beta: bool, wait: Duration) -> Result<Option<Release>
     Ok(releases.into_iter().max_by(|a, b| a.version.cmp(&b.version)))
 }
 
-fn sha256(bytes: &[u8]) -> String {
+/// Finds one published version by its number. `None` means that version was
+/// never published.
+pub(crate) fn release_of(source: &Source, version: &Version, wait: Duration) -> Result<Option<Release>> {
+    let address = format!("{}/releases/tags/v{version}", source.api);
+    let Some(body) = fetch(&address, MAX_ANSWER, wait)? else {
+        return Ok(None);
+    };
+    let answer: Value =
+        serde_json::from_slice(&body).context("GitHub's answer could not be read")?;
+    Ok(Release::read(&answer).filter(|release| &release.version == version))
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -336,6 +355,17 @@ fn read_checksums(text: &str) -> Vec<(String, String)> {
             valid.then(|| (name.to_string(), sum.to_lowercase()))
         })
         .collect()
+}
+
+/// Fetches the list of checksums a release carries.
+fn checksums(source: &Source, release: &Release) -> Result<Vec<(String, String)>> {
+    let list = release
+        .address(CHECKSUMS)
+        .filter(|address| address.starts_with(&source.downloads))
+        .ok_or_else(|| anyhow!("version {} has no list of checksums", release.version))?;
+    let list = fetch(list, MAX_ANSWER, Duration::from_secs(60))?
+        .ok_or_else(|| anyhow!("version {} has no list of checksums", release.version))?;
+    Ok(read_checksums(&String::from_utf8_lossy(&list)))
 }
 
 /// Downloads one of a release's files and checks it against the list.
@@ -475,21 +505,19 @@ fn install(
     dir: &Path,
     works: impl Fn(&Path) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let programs: Vec<&str> = PROGRAMS
+    let mut programs: Vec<&str> = PROGRAMS
         .into_iter()
         .filter(|program| dir.join(platform.file(program)).is_file())
         .collect();
     if programs.is_empty() {
         bail!("there is no SwiftBridge program in {} to update", dir.display());
     }
+    // The helper goes along when the user has it, and stays away when not.
+    if helper_goes_along(release, platform, dir) {
+        programs.push(HELPER);
+    }
 
-    let list = release
-        .address(CHECKSUMS)
-        .filter(|address| address.starts_with(&source.downloads))
-        .ok_or_else(|| anyhow!("version {} has no list of checksums", release.version))?;
-    let list = fetch(list, MAX_ANSWER, Duration::from_secs(60))?
-        .ok_or_else(|| anyhow!("version {} has no list of checksums", release.version))?;
-    let sums = read_checksums(&String::from_utf8_lossy(&list));
+    let sums = checksums(source, release)?;
 
     let _busy = Busy::take(dir)?;
 
@@ -553,8 +581,89 @@ fn install(
     Ok(programs.iter().map(|program| platform.file(program)).collect())
 }
 
+/// Whether an update replaces the helper too: when it is installed, and the
+/// release has one. A release without it still updates the two programs.
+fn helper_goes_along(release: &Release, platform: &Platform, dir: &Path) -> bool {
+    dir.join(platform.file(HELPER)).is_file() && release.address(&platform.asset(HELPER)).is_some()
+}
+
+/// Adds one program of a release to the folder the others are installed in,
+/// or replaces the one that is there. This is how the sideload helper
+/// arrives, when the user has asked for it.
+///
+/// The download is checked against the release's SHA-256 list before the
+/// folder is touched, and `works` is asked whether the program runs. If it
+/// does not, the folder is left as it was.
+pub(crate) fn add(
+    source: &Source,
+    release: &Release,
+    platform: &Platform,
+    dir: &Path,
+    program: &str,
+    works: impl Fn(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let name = platform.asset(program);
+    if release.address(&name).is_none() {
+        bail!("version {} has no {name}", release.version);
+    }
+    let sums = checksums(source, release)?;
+    let bytes = download(source, release, &name, &sums)?;
+
+    let _busy = Busy::take(dir)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis())
+        .unwrap_or(0);
+    let file = dir.join(platform.file(program));
+    let named = |kind: &str| dir.join(format!("{}.{kind}-{stamp}", platform.file(program)));
+    let mut swap = Swap {
+        fresh: named("new"),
+        aside: named("old"),
+        file,
+        done: false,
+    };
+    fs::write(&swap.fresh, bytes).with_context(|| format!("cannot write in {}", dir.display()))?;
+
+    let was_there = swap.file.is_file();
+    let placed = if was_there {
+        replace(&swap)
+    } else {
+        fs::rename(&swap.fresh, &swap.file)
+    };
+    if let Err(err) = placed {
+        let _ = fs::remove_file(&swap.fresh);
+        return Err(anyhow!(err).context(format!("could not write {}", swap.file.display())));
+    }
+    swap.done = was_there;
+
+    if let Err(err) = works(&swap.file) {
+        if was_there {
+            put_back(&[swap]);
+        } else {
+            let _ = fs::remove_file(&swap.file);
+        }
+        return Err(err.context(format!("the downloaded {} did not start, so it was not kept", platform.file(program))));
+    }
+    let _ = fs::remove_file(&swap.aside);
+    Ok(swap.file)
+}
+
+/// The version a program reports when asked, or `None` when it does not
+/// start or says something else.
+pub(crate) fn reports(file: &Path) -> Option<Version> {
+    let mut command = Command::new(file);
+    command.arg("--version").stdin(Stdio::null());
+    crate::proc::quiet(&mut command);
+    let out = command.output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    out.status
+        .success()
+        .then(|| Version::parse(said.split_whitespace().last().unwrap_or_default()))
+        .flatten()
+}
+
 /// Checks that a newly installed program starts and is the version expected.
-fn starts_as(file: &Path, version: &Version) -> Result<()> {
+pub(crate) fn starts_as(file: &Path, version: &Version) -> Result<()> {
     let out = Command::new(file)
         .arg("--version")
         .stdin(Stdio::null())
@@ -569,7 +678,7 @@ fn starts_as(file: &Path, version: &Version) -> Result<()> {
 }
 
 /// The folder this program runs from.
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     let program = std::env::current_exe().context("cannot find where this program is installed")?;
     program
         .parent()
@@ -579,7 +688,7 @@ fn home() -> Result<PathBuf> {
 
 /// Whether this copy was built from the source code, in Cargo's `target`
 /// folder. Such a copy is updated by building it again.
-fn built_from_source(dir: &Path) -> bool {
+pub(crate) fn built_from_source(dir: &Path) -> bool {
     let parts: Vec<String> = dir
         .components()
         .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
@@ -620,7 +729,7 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     // older version. That is found here and put right.
     let behind = match (Platform::this(), home()) {
         (Some(platform), Ok(dir)) if release.version == current && !built_from_source(&dir) => {
-            behind(&dir, &platform, &current)
+            behind(&dir, &platform, &current, &release)
         }
         _ => Vec::new(),
     };
@@ -663,6 +772,9 @@ pub fn run(args: UpdateArgs) -> Result<()> {
         ));
     }
 
+    // A release made without the helper leaves the one installed as it is.
+    let helper_stays = dir.join(platform.file(HELPER)).is_file() && !helper_goes_along(&release, &platform, &dir);
+
     let spinner = ui::spinner(format!("Downloading {}", release.version));
     let installed = install(&Source::github(), &release, &platform, &dir, |file| {
         starts_as(file, &release.version)
@@ -678,15 +790,23 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     ));
     ui::hint("Checked against the release's SHA-256 list. Your settings were not touched.");
     ui::hint("A window that is still running keeps the old version until it is restarted.");
+    if helper_stays {
+        ui::warn(format!(
+            "Version {} was published without the sideload helper, so the one you have was left as it is",
+            release.version
+        ));
+    }
     println!();
     Ok(())
 }
 
 /// The installed programs that do not report `version`: left behind by an
 /// update that was cut off, or not able to start at all.
-fn behind(dir: &Path, platform: &Platform, version: &Version) -> Vec<String> {
+fn behind(dir: &Path, platform: &Platform, version: &Version, release: &Release) -> Vec<String> {
+    let helper = helper_goes_along(release, platform, dir).then_some(HELPER);
     PROGRAMS
-        .iter()
+        .into_iter()
+        .chain(helper)
         .map(|program| platform.file(program))
         .filter(|file| dir.join(file).is_file() && starts_as(&dir.join(file), version).is_err())
         .collect()
@@ -715,7 +835,7 @@ fn recover_in(dir: &Path, suffix: &str) {
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .collect();
-    for program in PROGRAMS {
+    for program in PROGRAMS.into_iter().chain([HELPER]) {
         let file = format!("{program}{suffix}");
         // Newest last: the number at the end is the time it was made.
         let left = |kind: &str| -> Vec<&String> {
@@ -783,12 +903,12 @@ pub fn check_quietly() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    fn version(text: &str) -> Version {
+    pub(crate) fn version(text: &str) -> Version {
         Version::parse(text).unwrap_or_else(|| panic!("{text} should be a version"))
     }
 
@@ -841,12 +961,12 @@ mod tests {
     }
 
     /// A stand-in for GitHub on this machine, serving what it is given.
-    struct Stand {
-        source: Source,
-        base: String,
+    pub(crate) struct Stand {
+        pub(crate) source: Source,
+        pub(crate) base: String,
     }
 
-    fn stand(build: impl FnOnce(&str) -> HashMap<String, Vec<u8>>) -> Stand {
+    pub(crate) fn stand(build: impl FnOnce(&str) -> HashMap<String, Vec<u8>>) -> Stand {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr());
         let pages = Arc::new(build(&base));
@@ -867,20 +987,29 @@ mod tests {
         }
     }
 
-    const PLATFORM: Platform = Platform {
+    pub(crate) const PLATFORM: Platform = Platform {
         tag: "test-os",
         suffix: ".bin",
     };
 
     /// The pages of a stand-in that has published the given versions, each
     /// with both programs and a list of checksums.
-    fn published(base: &str, versions: &[&str]) -> HashMap<String, Vec<u8>> {
+    pub(crate) fn published(base: &str, versions: &[&str]) -> HashMap<String, Vec<u8>> {
+        published_with(base, versions, &PROGRAMS)
+    }
+
+    /// The same, for releases that carry the sideload helper as well.
+    pub(crate) fn published_with_helper(base: &str, versions: &[&str]) -> HashMap<String, Vec<u8>> {
+        published_with(base, versions, &[PROGRAMS[0], PROGRAMS[1], HELPER])
+    }
+
+    fn published_with(base: &str, versions: &[&str], programs: &[&str]) -> HashMap<String, Vec<u8>> {
         let mut pages = HashMap::new();
         let mut all = Vec::new();
         for tag in versions {
             let mut sums = String::new();
             let mut assets = Vec::new();
-            for program in PROGRAMS {
+            for program in programs {
                 let name = PLATFORM.asset(program);
                 let body = format!("{program} {tag}").into_bytes();
                 sums.push_str(&format!("{}  {name}\n", sha256(&body)));
@@ -893,10 +1022,12 @@ mod tests {
                 "name": CHECKSUMS, "browser_download_url": format!("{base}/dl/{tag}/{CHECKSUMS}"),
             }));
             pages.insert(format!("/dl/{tag}/{CHECKSUMS}"), sums.into_bytes());
-            all.push(serde_json::json!({
+            let release = serde_json::json!({
                 "tag_name": tag, "draft": false, "prerelease": tag.contains('-'),
                 "html_url": format!("{base}/page/{tag}"), "assets": assets,
-            }));
+            });
+            pages.insert(format!("/api/releases/tags/{tag}"), release.to_string().into_bytes());
+            all.push(release);
         }
         let finals: Vec<&Value> = all.iter().filter(|r| r["prerelease"] == false).collect();
         if let Some(latest) = finals.iter().max_by_key(|r| version(r["tag_name"].as_str().unwrap())) {
@@ -909,7 +1040,7 @@ mod tests {
         pages
     }
 
-    fn installed(name: &str) -> PathBuf {
+    pub(crate) fn installed(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("swiftbridge-test-update-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -920,7 +1051,7 @@ mod tests {
         dir
     }
 
-    fn contents(dir: &Path) -> Vec<(String, String)> {
+    pub(crate) fn contents(dir: &Path) -> Vec<(String, String)> {
         let mut found: Vec<(String, String)> = fs::read_dir(dir)
             .unwrap()
             .flatten()
@@ -933,11 +1064,11 @@ mod tests {
         found
     }
 
-    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    pub(crate) fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
         list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
     }
 
-    const WAIT: Duration = Duration::from_secs(10);
+    pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
     #[test]
     fn the_newest_final_version_is_found_and_betas_only_when_asked() {
@@ -981,6 +1112,79 @@ mod tests {
             pairs(&[("settings.json", "mine"), ("swiftbridge.bin", "swiftbridge v0.3.0")])
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_update_brings_the_helper_along_only_where_it_is_installed() {
+        let github = stand(|base| published_with_helper(base, &["v0.3.0"]));
+        let release = newest(&github.source, false, WAIT).unwrap().unwrap();
+
+        // Someone who never asked for the helper does not get it.
+        let dir = installed("no-helper");
+        let done = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap();
+        assert_eq!(done, ["swiftbridge.bin", "sb.bin"]);
+        assert!(!dir.join("swiftbridge-sideload.bin").exists());
+        let _ = fs::remove_dir_all(dir);
+
+        // Someone who has it gets the new one, at the same version.
+        let dir = installed("with-helper");
+        fs::write(dir.join("swiftbridge-sideload.bin"), "swiftbridge-sideload old").unwrap();
+        let done = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap();
+        assert_eq!(done, ["swiftbridge.bin", "sb.bin", "swiftbridge-sideload.bin"]);
+        assert_eq!(
+            contents(&dir),
+            pairs(&[
+                ("sb.bin", "sb v0.3.0"),
+                ("settings.json", "mine"),
+                ("swiftbridge-sideload.bin", "swiftbridge-sideload v0.3.0"),
+                ("swiftbridge.bin", "swiftbridge v0.3.0"),
+            ])
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_release_without_the_helper_still_updates_the_programs() {
+        let github = stand(|base| published(base, &["v0.3.0"]));
+        let release = newest(&github.source, false, WAIT).unwrap().unwrap();
+        let dir = installed("helper-left");
+        fs::write(dir.join("swiftbridge-sideload.bin"), "swiftbridge-sideload old").unwrap();
+
+        let done = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap();
+        assert_eq!(done, ["swiftbridge.bin", "sb.bin"]);
+        assert_eq!(
+            fs::read_to_string(dir.join("swiftbridge-sideload.bin")).unwrap(),
+            "swiftbridge-sideload old"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_tampered_helper_stops_the_whole_update() {
+        let github = stand(|base| {
+            let mut pages = published_with_helper(base, &["v0.3.0"]);
+            pages.insert(format!("/dl/v0.3.0/{}", PLATFORM.asset(HELPER)), b"something else".to_vec());
+            pages
+        });
+        let release = newest(&github.source, false, WAIT).unwrap().unwrap();
+        let dir = installed("helper-tampered");
+        fs::write(dir.join("swiftbridge-sideload.bin"), "swiftbridge-sideload old").unwrap();
+        let before = contents(&dir);
+
+        let err = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("does not match its checksum"), "{err:#}");
+        assert_eq!(contents(&dir), before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_version_is_found_by_its_number() {
+        let github = stand(|base| published(base, &["v0.2.0", "v0.3.0", "v0.4.0-beta.1"]));
+        let found = release_of(&github.source, &version("0.2.0"), WAIT).unwrap().unwrap();
+        assert_eq!(found.version, version("0.2.0"));
+        let beta = release_of(&github.source, &version("0.4.0-beta.1"), WAIT).unwrap().unwrap();
+        assert_eq!(beta.version, version("0.4.0-beta.1"));
+        assert!(release_of(&github.source, &version("0.9.0"), WAIT).unwrap().is_none());
     }
 
     #[test]
@@ -1062,7 +1266,14 @@ mod tests {
     fn what_an_update_left_behind_is_cleared_away_at_the_next_start() {
         let dir = installed("leftovers");
         // The last one is what an update that was cut off leaves behind.
-        for name in ["swiftbridge.bin.old-5", "swiftbridge.bin.new-9", "sb.bin.new-9", "sbx.bin.old-1", BUSY] {
+        for name in [
+            "swiftbridge.bin.old-5",
+            "swiftbridge.bin.new-9",
+            "sb.bin.new-9",
+            "swiftbridge-sideload.bin.new-9",
+            "sbx.bin.old-1",
+            BUSY,
+        ] {
             fs::write(dir.join(name), "left").unwrap();
         }
         recover_in(&dir, ".bin");

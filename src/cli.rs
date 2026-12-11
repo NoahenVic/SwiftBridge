@@ -38,12 +38,37 @@ pub enum Command {
     Sim(SimArgs),
     /// Choose the simulator this app runs on
     Device(DeviceArgs),
+    /// Put an app on your own iPhone, over USB (an optional part, asks first)
+    Install(InstallArgs),
     /// Check that this machine is ready
     Doctor,
     /// Install the newest version of SwiftBridge
     Update(UpdateArgs),
     /// Let an AI agent build and drive the simulator (an MCP server)
     Mcp,
+}
+
+#[derive(Args)]
+pub struct InstallArgs {
+    /// The .ipa to install [default: the newest one a build brought back]
+    #[arg(value_name = "APP.IPA")]
+    pub ipa: Option<PathBuf>,
+
+    /// Which iPhone, when more than one is on a cable
+    #[arg(long, value_name = "UDID")]
+    pub udid: Option<String>,
+
+    /// Another anisette server than the default one
+    #[arg(long, value_name = "URL")]
+    pub anisette: Option<String>,
+
+    /// Show the signing library's own progress lines
+    #[arg(long)]
+    pub verbose: bool,
+
+    /// Take the sideload helper away again, and forget that you agreed to it
+    #[arg(long, conflicts_with_all = ["ipa", "udid", "anisette", "verbose"])]
+    pub remove: bool,
 }
 
 #[derive(Args)]

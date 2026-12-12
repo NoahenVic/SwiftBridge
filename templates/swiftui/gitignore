@@ -1,6 +1,12 @@
 # SwiftBridge build results
 .swiftbridge/
 
+# Keep signing files on this PC.
+*.p12
+*.pfx
+*.p8
+*.mobileprovision
+
 # Xcode (the project is generated from project.yml on the runner)
 *.xcodeproj
 build/

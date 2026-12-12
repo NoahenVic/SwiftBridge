@@ -48,17 +48,33 @@ pub enum Command {
     Mcp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Signing {
+    #[value(alias = "auto")]
+    Automatic,
+    #[value(alias = "developer")]
+    Manual,
+    // Older local builds offered --method personal. Keep its free-team
+    // restriction even when both kinds of team belong to the same Apple ID.
+    #[value(hide = true)]
+    Personal,
+}
+
 #[derive(Args)]
 pub struct InstallArgs {
     /// The .ipa to install [default: the newest one a build brought back]
     #[arg(value_name = "APP.IPA")]
     pub ipa: Option<PathBuf>,
 
+    /// Sign in and choose a team, or use local signing files [default: ask]
+    #[arg(long, value_enum)]
+    pub method: Option<Signing>,
+
     /// Which iPhone, when more than one is on a cable
     #[arg(long, value_name = "UDID")]
     pub udid: Option<String>,
 
-    /// Another anisette server than the default one
+    /// Use automatic signing with a different anisette server
     #[arg(long, value_name = "URL")]
     pub anisette: Option<String>,
 
@@ -67,7 +83,7 @@ pub struct InstallArgs {
     pub verbose: bool,
 
     /// Take the sideload helper away again, and forget that you agreed to it
-    #[arg(long, conflicts_with_all = ["ipa", "udid", "anisette", "verbose"])]
+    #[arg(long, conflicts_with_all = ["ipa", "method", "udid", "anisette", "verbose"])]
     pub remove: bool,
 }
 

@@ -47,6 +47,8 @@ pub struct Memory {
     /// or 0 when they have not agreed to any. A text that has changed since
     /// carries another number, and is then shown and asked about again.
     pub sideload_notice: u32,
+    /// Manual signing with local files has its own notice.
+    pub developer_notice: u32,
     /// Whatever else the file holds: entries from a newer version of the
     /// program, kept so that this one does not drop them.
     #[serde(flatten)]

@@ -27,11 +27,10 @@ and brings a screenshot back to your terminal. No Mac required.
 It runs on your own GitHub account and repository. There is no SwiftBridge
 server, and your code and your GitHub sign-in go to GitHub and nowhere else.
 
-One part is different, and it is optional: putting an app
-[on your own iPhone](#on-your-own-iphone). That signs in to Apple with your
-Apple ID, from your PC, and leans on a server that is neither yours nor
-Apple's. It is not in the download, and nothing of it runs until you have
-asked for it and agreed to what it does.
+Putting an app [on your own iPhone](#on-your-own-iphone) is optional. Sign
+in with your Apple ID and choose a personal or paid team, or use a signing
+certificate and profile you already have. The helper is a separate download
+and asks first. Automatic signing uses a third-party server during sign-in.
 
 > Early days. Building for the simulator works, and so does a
 > [live simulator](#live-simulator-prototype) in your browser, as a prototype.
@@ -132,10 +131,9 @@ The menu is short, and each line opens what belongs to it:
   [for your iPhone](#on-your-own-iphone), and the last screenshot.
 - **Simulator** opens the live simulator, or chooses the device the app runs
   on, from the list the Mac reported at your last build or session.
-- **Install on iPhone** puts the app on the iPhone on your cable. It takes
-  the `.ipa` your last build for the iPhone brought back; when there is none
-  yet, it makes that build first. It is [an optional part](#on-your-own-iphone)
-  that asks before it downloads anything.
+- **Install on iPhone** lets you choose **Automatic signing** or **Manual
+  signing**. It uses the newest `.ipa` a build brought back. If
+  there is none, choosing a method starts a build for the iPhone first.
 - **Manage apps** lists the apps you have worked on and any in the folders
   below the current one, so you can carry on with one from any folder. It is
   also where a new app is made: it asks where the app should go, with the
@@ -184,7 +182,7 @@ swiftbridge build
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge sim --settle` | Opens the session only once the simulator lists and pictures its screen quickly; for a program that reads the screen |
-| `swiftbridge install` | Signs the newest `.ipa` with your Apple ID and puts it on the iPhone on the USB cable; an optional part that asks first, see [On your own iPhone](#on-your-own-iphone) |
+| `swiftbridge install` | Asks how to sign the newest `.ipa` and puts it [on your own iPhone](#on-your-own-iphone) over USB |
 | `swiftbridge install App.ipa` | The same, for an `.ipa` you name |
 | `swiftbridge install --remove` | Takes the sideload helper away again |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project, whether a newer version is out, and Apple's device service if you have the sideload helper |
@@ -243,38 +241,63 @@ The Mac then compiles the app a second time, for a real iPhone, and the build
 brings back `<name>.ipa` next to the screenshot. In the menu this is **Build**,
 then **For your iPhone**.
 
-The `.ipa` is not signed, and an iPhone installs nothing that is not. Signing
-needs an Apple ID, and yours is not sent to GitHub for it: it happens on your
-own computer, with the phone on a cable. Plug the iPhone in, unlock it, tap
-Trust, and run:
+The Mac returns an unsigned `.ipa`. Signing happens on a copy on your PC.
+Plug the iPhone in, unlock it, tap Trust and run the following command.
 
 ```powershell
 swiftbridge install
 ```
 
-That takes the newest `.ipa` a build brought back to this folder; name a file
-to install another one. In the menu it is **Build**, then **Install on
-iPhone**. The first time, the phone wants your Apple ID trusted (Settings ›
-General › VPN & Device Management) and Developer Mode switched on (Settings ›
-Privacy & Security) before it opens the app.
+Choose **Automatic signing** to sign in and pick a team. It works with a
+free personal team or a paid membership, including a company team. Choose
+**Manual signing** if you already have signing files and want to use them
+without signing in. The main menu's **Install on iPhone** offers the same
+two choices.
+
+The first time the app opens, you may need to turn on Developer Mode in
+Settings › Privacy & Security. If asked, trust your Apple ID under Settings
+› General › VPN & Device Management.
 
 | Command | What it does |
 | --- | --- |
-| `swiftbridge install` | Signs and installs the newest `.ipa` under `.swiftbridge/builds/` |
+| `swiftbridge install` | Choose how to sign the newest `.ipa` under `.swiftbridge/builds/` |
+| `swiftbridge install --method automatic` | Sign in to Apple at the terminal and choose a team |
+| `swiftbridge install --method manual` | Use your own `.p12` and `.mobileprovision` on this PC |
 | `swiftbridge install App.ipa` | Signs and installs that file |
 | `swiftbridge install --udid <UDID>` | Names the device, when more than one is on a cable |
-| `swiftbridge install --anisette <URL>` | Uses another helper server than the default one |
+| `swiftbridge install --anisette <URL>` | Use automatic signing with a different helper server |
 | `swiftbridge install --verbose` | Shows the signing library's own progress lines |
 | `swiftbridge install --remove` | Takes the helper away again |
 
-### This part is optional, and not like the rest
+Both methods use the optional helper, `swiftbridge-sideload.exe`. The first
+time you use **each** method, SwiftBridge explains it and waits for you to
+type `yes`. If needed, it then downloads the matching helper from this
+repository's release, checks it against the release's SHA-256 list and puts
+it beside `swiftbridge.exe`. This is a separate download of about 13 MB and
+includes a [library under the LGPL](#license). If the warnings change, you
+are asked again. Without a terminal nothing is downloaded or installed.
+There is no MCP tool for either method.
 
-Everything else in SwiftBridge talks to GitHub and to nothing else. This does
-not, so it is kept apart. The work is done by a second program, the sideload
-helper (`swiftbridge-sideload.exe`). It is not in the download and
-`install.ps1` does not fetch it. The first time you run `swiftbridge install`,
-it tells you the following and waits for you to type `yes`; anything else
-stops it, with nothing downloaded.
+### Automatic signing
+
+The helper shows the iPhone and app, then asks whether to sign in. Enter your
+Apple ID, password and two-factor code in your own terminal. If you belong
+to several teams, choose one by number. Check its name and team ID, the
+iPhone and the bundle ID before confirming with `y`. Even a single team
+needs confirmation. Press Enter to cancel before registering anything.
+
+The helper uses [isideload](https://github.com/nab138/isideload) to register
+the phone if needed, get a development certificate and provisioning profile,
+and sign the app. It can create an app ID and an app group on the chosen
+team. Only use a company team if you have permission to do this. If the
+team restricts automatic signing, ask its admin for help. SwiftBridge
+never retries on a different team.
+
+Automatic signing adds the team ID to the bundle ID. For example, a build
+of `com.example.Demo` on team `TEAM000001` installs as
+`com.example.Demo.TEAM000001`. Use the same team next time to update that
+copy. Switching teams or using the original ID with manual signing gives
+you a separate app with its own data.
 
 - **It is unofficial.** Apple offers no way to do this from Windows. The
   helper is built on the open-source
@@ -284,53 +307,64 @@ stops it, with nothing downloaded.
   Mac. Apple does not support this, and can change or close those services at
   any time.
 - **A third-party server takes part.** Apple wants "this is a Mac" data with
-  a sign-in, and a so-called anisette server makes it:
+  a sign-in, and an anisette server makes it. The helper uses
   `https://ani.iloader.app` unless you name another with `--anisette`. That
   server is neither yours nor Apple's nor SwiftBridge's. It sees your IP
   address and a made-up machine identifier. It does not see your Apple ID or
   your password, which go from your PC to Apple only. These servers are run
-  by volunteers and are slow at times; the helper asks one before it asks you
+  by volunteers and are slow at times. The helper asks one before it asks you
   for anything, tries three times, and says so when it is the server that
   failed.
-- **It adds things to your Apple ID.** This iPhone as a development device, a
-  development certificate named `swiftbridge-sideload`, and an app ID and an
-  app group for the app. The app is installed under its bundle identifier
-  with your team's identifier added to the end.
-- **A free Apple ID has limits.** The app opens for 7 days and is then
-  installed again, there can be 3 such apps on a phone at a time, and 10 new
-  app IDs in 7 days. A paid Apple Developer account makes the 7 days a year.
-- **It is a larger download, under another licence.** About 13 MB, where
-  SwiftBridge itself is about 6. SwiftBridge is MIT; the helper has a
-  component under the LGPL 2.1 built in. See [License](#license).
+- **Free teams have limits.** On a free personal team the app lasts 7 days.
+  Install it again to renew it. You can have 3 such apps on a phone at a
+  time and register 10 new app IDs in 7 days. See [Apple's Personal Team limits](https://developer.apple.com/help/account/basics/about-your-developer-account/).
+  The helper shows the expiration date from the profile when available.
 
-After your `yes`, the helper for the version you have is downloaded from this
-repository's release, checked against the release's SHA-256 list, and put
-beside `swiftbridge.exe`. That you agreed is remembered, so you are asked
-once; if the list above ever changes, you are shown the new one and asked
-again.
+#### Your Apple ID
 
-It never happens silently. Without a terminal, as in a script or under the
-[MCP server](#for-ai-agents-mcp), `swiftbridge install` downloads nothing,
-takes nothing as agreed and installs nothing: it stops and says that you have
-to run it yourself. There is no MCP tool for it.
+The helper reads your password without showing it and never saves it.
+`swiftbridge.exe` never receives it. There is no option, file or environment
+variable for it. Sign-in is tried once. If Apple refuses the password or
+code, the helper reports Apple's answer and stops.
 
-### Your Apple ID
+Windows Credential Manager keeps the certificate's private key and the
+data that makes Apple see the same "Mac" next time. The helper reuses a
+matching certificate when possible. At the certificate limit, only a
+confirmed free personal team gets the option to revoke certificates. On
+other teams, the helper stops without revoking anything.
 
-The helper asks for your Apple ID, its password and the two-factor code
-itself, in your terminal, each time. The password is read with nothing shown
-and is never written anywhere. `swiftbridge.exe` does not see any of it:
-there is no option, file or environment variable for it. Before it asks, the
-helper shows which iPhone and which app it found and what it is about to do,
-and waits for a `y`.
+### Manual signing
 
-Sign-in is tried once. If Apple refuses the password or the code, the helper
-says so in Apple's words and stops. If your Apple ID already has as many
-certificates as it may, the helper lists them and asks which to revoke; none
-is ever revoked without you choosing it.
+This method signs on Windows with the helper's open-source signing library.
+It uses no Apple ID sign-in, anisette server or API key. It never registers
+a device, creates an App ID or revokes a certificate on the team's behalf.
 
-On your PC it keeps two things, in the Windows Credential Manager: the
-certificate's private key, and the data that makes Apple see the same "Mac"
-the next time.
+1. In your [Apple Developer account](https://developer.apple.com/account/),
+   choose the team that owns the app. The profile you download selects
+   that team for manual signing.
+2. Have your own **Apple Development** certificate and its private key
+   exported together as a password-protected RSA `.p12`. Use a development
+   identity your team has authorized for this purpose.
+3. Ask the team admin for an [iOS development profile](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile/)
+   (`.mobileprovision`) that covers the app's bundle ID, your certificate
+   and your iPhone. The helper shows the bundle ID and the phone's UDID
+   before setup. Keep both files outside the project. Builds and live
+   sessions sync project files to GitHub.
+4. Choose **Set up signing**, paste the two file paths and enter the
+   `.p12` export password in the terminal. Check the team name and ID,
+   app, phone and expiration dates before confirming.
+
+The helper can remember the file locations for this app in Windows
+Credential Manager. Saving the `.p12` password too is a separate choice.
+Press Enter to save nothing. Choose **Change signing settings** to switch
+teams or replace an expired profile. The original bundle ID stays the same.
+
+This is for a single iOS app like the SwiftBridge templates, with the
+standard development entitlements. Extensions, Watch apps, App Clips and
+custom capabilities need separate signing work in Xcode. The helper checks
+the files for a match. iOS makes the final decision about their signatures
+and validity. This path has been tested with a sample app and a test
+certificate. It still needs a trial on a real iPhone.
 
 ### Taking it away
 
@@ -338,9 +372,9 @@ the next time.
 swiftbridge install --remove
 ```
 
-That deletes the helper, forgets that you agreed, and offers to clear what
-the helper kept in the Windows Credential Manager. What was registered on
-your Apple ID stays there; nothing on this PC can remove it.
+That deletes the helper, forgets both agreements and offers to clear what
+the helper kept in Windows Credential Manager, including saved signing
+settings. Your own files and anything registered with Apple stay in place.
 
 `swiftbridge doctor` checks, when the helper is installed, that Apple's
 device service answers. That service is how a PC reaches an iPhone on a
@@ -492,7 +526,7 @@ each call.
 | --- | --- |
 | `doctor` | Checks the tools, the GitHub sign-in and the project |
 | `create_app` | Creates a new SwiftUI app project, empty or as the demo app |
-| `build`, `build_status` | Builds on a macOS runner; answers with the compiler's errors, or with a screenshot of the running app. With `ipa` it also brings back an unsigned `.ipa` for the user's own iPhone. Putting it on the phone is not among the tools: that takes the user's Apple ID, typed by them at a terminal |
+| `build`, `build_status` | Builds on a macOS runner and returns compiler errors or a screenshot. With `ipa` it also brings back an unsigned `.ipa`. Only the user can sign and install it, in their own terminal |
 | `sim_start`, `sim_status` | Opens a live simulator session and says where it stands |
 | `sim_screenshot` | A picture of the simulator as it is now |
 | `sim_elements` | What is on the screen by name: each button, field and piece of text, with what it holds and where it is |

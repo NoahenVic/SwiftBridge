@@ -2820,16 +2820,28 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "swiftbridge-sideload"
 version = "0.7.0"
 dependencies = [
+ "apple-codesign-quick",
+ "cms 0.2.3",
  "idevice",
  "isideload",
+ "isideload-p12-keystore",
+ "keyring",
+ "plist",
+ "rand 0.8.8",
+ "rcgen",
  "rootcause",
  "rpassword",
+ "rsa",
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
  "windows-sys 0.60.2",
+ "x509-cert 0.2.5",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]

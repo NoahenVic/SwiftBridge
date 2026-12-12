@@ -2,7 +2,7 @@
 
 swiftbridge-sideload's own source is under the MIT licence, like the rest of
 SwiftBridge (https://github.com/NoahenVic/SwiftBridge/blob/main/LICENSE). The program as it is
-built and published is also made from the 280 libraries listed here, each
+built and published is also made from the 281 libraries listed here, each
 under its own licence.
 
 This file is written by `cargo run --example notices` and is not edited by
@@ -11,7 +11,7 @@ x86_64-pc-windows-msvc. That errs on the side of too many: a library that is
 an optional part of another, and not switched on in this build, is listed
 all the same.
 
-Cargo.lock sha256: 5851aa5097941fefcf4cc7fb76e88a7a5521717a6284c80355fcf553bf12b760
+Cargo.lock sha256: 4abe52cb9b1dc2fa2a4e3bb773bcd4af753385517166a993102d5fcf95e0e018
 
 ## A library under the LGPL: apple-codesign-quick
 
@@ -549,14 +549,14 @@ That's all there is to it!
 
 ## The libraries, by licence
 
-All 280 come from crates.io as published: `name version` is at
+All 281 come from crates.io as published: `name version` is at
 https://crates.io/crates/name/version, which leads to its source. The
 numbers in brackets are the texts further down that the library came with.
 Where a library may be used under one licence or another, the heading says
 which one this program takes it under: MIT where that is offered, and
 otherwise Apache-2.0. The texts of the other licences are kept all the same.
 
-### Apache-2.0 OR MIT, taken under MIT (200 libraries)
+### Apache-2.0 OR MIT, taken under MIT (201 libraries)
 
 aead 0.5.2 [1, 2], aead 0.6.1 [1, 2], aes 0.8.4 [1, 2], aes 0.9.4 [1, 2],
 aes-gcm 0.11.1 [1, 2], anyhow 1.0.105 [1, 3], asn1-rs 0.7.2 [1, 2],
@@ -619,13 +619,13 @@ sha2 0.10.9 [1, 2], sha2 0.11.3 [1, 2], sha3 0.10.9 [1, 2],
 signature 2.2.0 [1, 2], simdutf8 0.1.5 [1, 35], siphasher 1.0.5 [1, 3, 36],
 smallvec 1.16.6 [1, 2], socket2 0.6.5 [1, 2], spki 0.7.3 [1, 2],
 spki 0.8.1 [1, 2], srp 0.7.0-rc.3 [1, 2], stable_deref_trait 1.2.1 [1, 2],
-thiserror 2.0.21 [1, 3], thread_local 1.1.10 [1, 2], time 0.3.55 [1, 2],
-time-core 0.1.9 [1, 2], tls_codec 0.4.2 [1, 2], tokio-rustls 0.26.6 [1, 2],
-triomphe 0.1.17 [1, 6], tungstenite 0.30.0 [1, 2], typed-path 0.13.0 [1, 3],
-typenum 1.20.1 [1, 4, 37], universal-hash 0.5.1 [1, 2],
-universal-hash 0.6.1 [1, 2], url 2.5.9 [1, 2], utf8_iter 1.1.0 [1, 9, 39],
-utf_types 1.0.0 [1, 9, 40], uuid 1.29.3 [1, 2], web-time 1.1.0 [1, 6],
-windows-link 0.101.0 [1, 7], windows-link 0.2.1 [1, 7],
+tempfile 3.27.0 [1, 2], thiserror 2.0.21 [1, 3], thread_local 1.1.10 [1, 2],
+time 0.3.55 [1, 2], time-core 0.1.9 [1, 2], tls_codec 0.4.2 [1, 2],
+tokio-rustls 0.26.6 [1, 2], triomphe 0.1.17 [1, 6], tungstenite 0.30.0 [1, 2],
+typed-path 0.13.0 [1, 3], typenum 1.20.1 [1, 4, 37],
+universal-hash 0.5.1 [1, 2], universal-hash 0.6.1 [1, 2], url 2.5.9 [1, 2],
+utf8_iter 1.1.0 [1, 9, 39], utf_types 1.0.0 [1, 9, 40], uuid 1.29.3 [1, 2],
+web-time 1.1.0 [1, 6], windows-link 0.101.0 [1, 7], windows-link 0.2.1 [1, 7],
 windows-registry 0.101.0 [1, 7], windows-result 0.101.0 [1, 7],
 windows-strings 0.101.0 [1, 7], windows-sys 0.60.2 [1, 7],
 windows-sys 0.61.2 [1, 7], windows-targets 0.53.5 [1, 7],
@@ -806,9 +806,9 @@ any other way than its spacing is printed apart, as it came.
   serdect 0.4.3, sha1 0.10.7, sha1 0.11.0, sha2 0.10.9, sha2 0.11.3,
   sha3 0.10.9, signature 2.2.0, simdutf8 0.1.5, siphasher 1.0.5,
   smallvec 1.16.6, socket2 0.6.5, spki 0.7.3, spki 0.8.1, srp 0.7.0-rc.3,
-  stable_deref_trait 1.2.1, sync_wrapper 1.0.3, thiserror 2.0.21,
-  thread_local 1.1.10, time 0.3.55, time-core 0.1.9, tls_codec 0.4.2,
-  triomphe 0.1.17, tungstenite 0.30.0, typed-path 0.13.0,
+  stable_deref_trait 1.2.1, sync_wrapper 1.0.3, tempfile 3.27.0,
+  thiserror 2.0.21, thread_local 1.1.10, time 0.3.55, time-core 0.1.9,
+  tls_codec 0.4.2, triomphe 0.1.17, tungstenite 0.30.0, typed-path 0.13.0,
   universal-hash 0.5.1, universal-hash 0.6.1, url 2.5.9, utf8_iter 1.1.0,
   utf_types 1.0.0, uuid 1.29.3, x509-cert 0.2.5, x509-cert 0.3.1,
   x509-parser 0.18.1, yasna 0.6.0, zeroize 1.9.2
@@ -1066,6 +1066,8 @@ any other way than its spacing is printed apart, as it came.
   - Copyright (c) 2015
 - plist 1.10.5
   - Copyright (c) 2015 Edward Barnard
+- tempfile 3.27.0
+  - Copyright (c) 2015 Steven Allen
 - hkdf 0.12.4
   - Copyright (c) 2015-2018 Vlad Filippov
   - Copyright (c) 2018-2021 RustCrypto Developers

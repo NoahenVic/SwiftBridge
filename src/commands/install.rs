@@ -1,11 +1,8 @@
 //! `swiftbridge install`: puts an app on the user's own iPhone, over USB.
 //!
-//! The work is done by a second program, the sideload helper. It signs the
-//! `.ipa` with the user's Apple ID and installs it. It is not part of
-//! SwiftBridge's own download, for reasons the user has to hear first: it
-//! uses Apple services that are not public, it leans on a server that is
-//! neither the user's nor Apple's, it changes things on the Apple ID, and it
-//! carries a component under another licence than SwiftBridge's.
+//! A second program, the sideload helper, signs and installs the app.
+//! Automatic signing uses Apple's sign-in and a third-party server. Manual
+//! signing uses files on this PC. Each has its own warnings and consent.
 //!
 //! So the first time, this command explains all of that and asks. Only a
 //! `yes` typed at a terminal counts. The helper is then downloaded from this
@@ -18,18 +15,17 @@
 //! the MCP server, the command downloads nothing, takes nothing as agreed and
 //! installs nothing: it stops and says so.
 //!
-//! The helper runs with the terminal attached and asks for the Apple ID, its
-//! password and the two-factor code itself. This program never sees them and
-//! has no way to pass them on.
+//! The helper asks for credentials itself with the terminal attached.
+//! This program never sees them and has no way to pass them on.
 
-use crate::cli::InstallArgs;
+use crate::cli::{BuildArgs, InstallArgs, Signing};
 use crate::commands::build;
 use crate::commands::update::{self, Platform, Source, Version, HELPER};
 use crate::mascot::Mood;
 use crate::{memory, proc, ui};
 use anyhow::{Context, Result};
 use console::style;
-use dialoguer::Confirm;
+use dialoguer::{Confirm, Select};
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -39,7 +35,7 @@ use std::time::Duration;
 /// The number of the warning text below. Raise it whenever the text changes
 /// in what it says, and everyone is shown the new text and asked again. A
 /// test holds the text and this number together.
-pub const NOTICE: u32 = 1;
+pub const NOTICE: u32 = 3;
 
 /// Set this to the path of a helper built from source, and that one is used
 /// in place of a downloaded one. For working on SwiftBridge itself.
@@ -48,6 +44,20 @@ pub const LOCAL: &str = "SWIFTBRIDGE_SIDELOAD";
 /// The anisette server the helper asks unless it is given another. A test in
 /// the helper's own crate fails when the two stop agreeing.
 const ANISETTE: &str = "https://ani.iloader.app";
+
+/// Also used by the main menu, so the two ways in offer the same choices.
+pub(super) const METHODS: [(Signing, &str, &str); 2] = [
+    (Signing::Automatic, "Automatic signing", "Recommended · Sign in with Apple ID and choose a team"),
+    (Signing::Manual, "Manual signing", "Advanced · Use a .p12 and .mobileprovision"),
+];
+
+const LICENCE: (&str, &str) = (
+    "It is a larger download, under another licence",
+    "About 13 MB, where SwiftBridge itself is about 6. SwiftBridge is under the\n\
+     MIT licence; the helper has a component under the LGPL 2.1 built in\n\
+     (apple-codesign-quick). `swiftbridge install --remove` takes the helper\n\
+     away again.",
+);
 
 /// What the user has to know before the helper is downloaded or used: a
 /// heading and what goes under it. `{server}` is where the anisette server's
@@ -72,28 +82,60 @@ const WARNINGS: [(&str, &str); 6] = [
          your Apple ID or your password. At times it is slow or does not answer.",
     ),
     (
-        "It adds things to your Apple ID",
-        "This iPhone as a development device, a development certificate, and an\n\
-         app ID and an app group for the app.",
+        "You choose a team after sign-in",
+        "You can use a personal team or a paid team. On the team you confirm,\n\
+         the helper can register this iPhone as a development device and\n\
+         request a development certificate, an app ID and an app group.\n\
+         It adds the team ID to the app's bundle ID. Only use a company team\n\
+         if you have permission to make these changes.",
     ),
     (
-        "A free Apple ID has limits",
-        "The app opens for 7 days and is then installed again. At most 3 such apps\n\
-         on a phone at a time, and 10 new app IDs in 7 days.",
+        "Free personal teams have limits",
+        "On a free team, install again after 7 days. You can have 3 such apps\n\
+         on a phone at a time and register 10 new app IDs in 7 days.",
     ),
-    (
-        "It is a larger download, under another licence",
-        "About 13 MB, where SwiftBridge itself is about 6. SwiftBridge is under the\n\
-         MIT licence; the helper has a component under the LGPL 2.1 built in\n\
-         (apple-codesign-quick). `swiftbridge install --remove` takes the helper\n\
-         away again.",
-    ),
+    LICENCE,
 ];
 
 /// What is said under the warnings, whatever the helper's state.
 const CREDENTIALS: &str = "The helper asks for your Apple ID, its password and the code Apple sends,\n\
      here in this terminal. SwiftBridge does not see them, and they go to\n\
      Apple only.";
+
+const MANUAL_WARNINGS: [(&str, &str); 3] = [
+    (
+        "Signing happens on this PC",
+        "Use your own Apple Development certificate and private key (.p12)\n\
+         and an iOS development profile (.mobileprovision) for this app and\n\
+         iPhone. Keep both files outside the project. The helper uses an\n\
+         unofficial signing library. It does not sign in to Apple, contact\n\
+         an anisette server or register anything on your team.",
+    ),
+    (
+        "Only sign an app you trust",
+        "The helper asks for the .p12 password in this terminal. It can\n\
+         remember the files' locations and, only if you choose, that password\n\
+         in Windows Credential Manager. It sends the signed app, including\n\
+         its profile, to the iPhone over USB. Your private key stays here.",
+    ),
+    LICENCE,
+];
+
+impl Signing {
+    fn warnings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Automatic | Self::Personal => &WARNINGS,
+            Self::Manual => &MANUAL_WARNINGS,
+        }
+    }
+
+    fn agreement(self, memory: &mut memory::Memory) -> &mut u32 {
+        match self {
+            Self::Automatic | Self::Personal => &mut memory.sideload_notice,
+            Self::Manual => &mut memory.developer_notice,
+        }
+    }
+}
 
 /// Why the warnings are being shown.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,7 +149,7 @@ enum Why {
 }
 
 /// The warnings as lines of plain text, with what comes before and after.
-fn notice(why: Why, server: &str) -> Vec<String> {
+fn notice(method: Signing, why: Why, server: &str) -> Vec<String> {
     let lead = match why {
         Why::Download => {
             "Putting an app on an iPhone takes a helper program that is not part of\n\
@@ -124,13 +166,15 @@ fn notice(why: Why, server: &str) -> Vec<String> {
         }
     };
     let mut lines: Vec<String> = lead.lines().map(str::to_string).collect();
-    for (heading, body) in WARNINGS {
+    for &(heading, body) in method.warnings() {
         lines.push(String::new());
         lines.push(heading.to_string());
         lines.extend(body.replace("{server}", server).lines().map(|line| format!("  {line}")));
     }
-    lines.push(String::new());
-    lines.extend(CREDENTIALS.lines().map(str::to_string));
+    if method != Signing::Manual {
+        lines.push(String::new());
+        lines.extend(CREDENTIALS.lines().map(str::to_string));
+    }
     lines
 }
 
@@ -145,6 +189,7 @@ fn question(why: Why) -> &'static str {
 /// Everything `ready` needs from outside itself, so that a test can stand in
 /// for each part of it.
 struct Setting<'a> {
+    method: Signing,
     /// Whether a person is at a terminal, to read the warnings and answer.
     terminal: bool,
     source: &'a Source,
@@ -183,7 +228,7 @@ enum Ready {
 fn needs_a_terminal() -> anyhow::Error {
     ui::hinted(
         "`swiftbridge install` has to be run by you, in a terminal",
-        "It asks before it downloads anything, and for your Apple ID as it goes.\n\
+        "It asks before it downloads anything, and before it signs your app.\n\
          A script or an AI agent cannot do that for you. Nothing was downloaded or installed.",
     )
 }
@@ -282,9 +327,9 @@ fn ready(setting: &Setting) -> Result<Ready> {
 /// of the text it was said to.
 fn agrees(setting: &Setting, why: Why) -> bool {
     println!();
-    for line in notice(why, setting.server) {
+    for line in notice(setting.method, why, setting.server) {
         // A heading is the one kind of line that starts a paragraph of its own.
-        let heading = WARNINGS.iter().any(|(heading, _)| *heading == line);
+        let heading = setting.method.warnings().iter().any(|(heading, _)| *heading == line);
         if heading {
             println!("  {}", style(line).bold());
         } else {
@@ -300,10 +345,9 @@ fn agrees(setting: &Setting, why: Why) -> bool {
     }
     println!();
     ui::info(match why {
-        Why::Download => "Stopped. Nothing was downloaded, and nothing was sent to Apple.",
-        Why::Use | Why::Changed => "Stopped. Nothing was sent to Apple.",
+        Why::Download => "Stopped. Nothing was downloaded or installed.",
+        Why::Use | Why::Changed => "Stopped. Nothing was signed or installed.",
     });
-    ui::hint("Sideloadly does the same from a window of its own; the README says how.");
     println!();
     false
 }
@@ -405,12 +449,40 @@ pub fn run(args: InstallArgs) -> Result<()> {
     let ipa = pick_ipa(&here, args.ipa.as_deref())?;
     let shown = ipa.strip_prefix(&here).unwrap_or(&ipa).display().to_string();
     ui::title("install", &shown);
+    let method = match (args.method, args.anisette.is_some()) {
+        (Some(Signing::Manual), true) => {
+            return Err(ui::hinted(
+                "Only automatic signing uses an anisette server",
+                "Leave out --anisette to sign with your certificate and profile.",
+            ));
+        }
+        (Some(method), _) => method,
+        (None, true) => Signing::Automatic,
+        (None, false) => {
+            let mut labels: Vec<_> = METHODS.into_iter()
+                .map(|(_, name, about)| format!("{name:<21}{about}"))
+                .collect();
+            labels.push("Cancel".to_string());
+            let choice = Select::with_theme(&ui::theme())
+                .with_prompt("How do you want to sign the app?")
+                .items(&labels)
+                .default(0)
+                .report(false)
+                .interact_opt()
+                .context("could not read your choice")?;
+            let Some(&(method, _, _)) = choice.and_then(|i| METHODS.get(i)) else {
+                return Ok(());
+            };
+            method
+        }
+    };
 
     let dir = update::home()?;
     let source = Source::github();
     let platform = Platform::this();
     let version = Version::current();
     let setting = Setting {
+        method,
         terminal,
         source: &source,
         platform: platform.as_ref(),
@@ -418,33 +490,21 @@ pub fn run(args: InstallArgs) -> Result<()> {
         version: &version,
         local: local_helper(),
         from_source: update::built_from_source(&dir),
-        agreed: memory::load().sideload_notice,
+        agreed: *method.agreement(&mut memory::load()),
         server: args.anisette.as_deref().unwrap_or(ANISETTE),
         reports: &update::reports,
         ask: &ask_at_the_terminal,
-        remember: &|number| memory::update(|memory| memory.sideload_notice = number),
+        remember: &|number| memory::update(|memory| *method.agreement(memory) = number),
     };
     let helper = match ready(&setting)? {
         Ready::Go(helper) => helper,
         Ready::Declined => return Ok(()),
     };
 
-    // From here the helper has the terminal. It shows which iPhone and which
-    // app, says once more what it is about to do, and asks for the Apple ID
-    // itself. Nothing but the app and these options goes on its command line.
+    // From here the helper has the terminal. Only the app and these options
+    // go on its command line.
     println!();
-    let mut command = Command::new(&helper);
-    command.arg("install").arg(&ipa);
-    if let Some(udid) = &args.udid {
-        command.arg("--udid").arg(udid);
-    }
-    if let Some(server) = &args.anisette {
-        command.arg("--anisette").arg(server);
-    }
-    if args.verbose {
-        command.arg("--verbose");
-    }
-    let status = command
+    let status = helper_command(&helper, &ipa, method, &args)
         .status()
         .with_context(|| format!("cannot run {}", helper.display()))?;
     if !status.success() {
@@ -454,6 +514,29 @@ pub fn run(args: InstallArgs) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+fn helper_command(helper: &Path, ipa: &Path, method: Signing, args: &InstallArgs) -> Command {
+    let mut command = Command::new(helper);
+    // Select the method explicitly. An outdated helper must stop before
+    // signing in if it cannot honor the user's choice.
+    command.arg("install").arg(ipa).arg(match method {
+        Signing::Automatic => "--automatic",
+        Signing::Manual => "--manual",
+        Signing::Personal => "--personal",
+    });
+    if let Some(udid) = &args.udid {
+        command.arg("--udid").arg(udid);
+    }
+    if method != Signing::Manual {
+        if let Some(server) = &args.anisette {
+            command.arg("--anisette").arg(server);
+        }
+    }
+    if args.verbose {
+        command.arg("--verbose");
+    }
+    command
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +637,10 @@ fn remove() -> Result<()> {
         println!();
         done
     };
-    let forget = || memory::update(|memory| memory.sideload_notice = 0);
+    let forget = || memory::update(|memory| {
+        memory.sideload_notice = 0;
+        memory.developer_notice = 0;
+    });
     let removed = remove_in(&dir, &file, local.as_deref(), &offer, &clear, &forget);
 
     if removed.helper {
@@ -575,7 +661,7 @@ fn remove() -> Result<()> {
         Secrets::Cleared => ui::ok("Cleared what it kept in the Windows Credential Manager"),
         Secrets::Kept => {
             ui::info("What it kept in the Windows Credential Manager was left there");
-            ui::hint("That is the signing certificate's private key and the \"this is a Mac\" data.");
+            ui::hint("This can include saved settings for manual signing.");
             ui::hint(format!("To remove it by hand: {by_hand}"));
         }
         Secrets::Failed => {
@@ -586,7 +672,7 @@ fn remove() -> Result<()> {
             ui::hint(format!("If a helper was ever used on this PC, what it kept is in the {by_hand}"));
         }
     }
-    ui::hint("Nothing changes on your Apple ID: the certificate, the device and the app IDs registered there stay.");
+    ui::hint("Your own signing files and anything registered with Apple stay as they are.");
     println!();
     if was_there && !removed.helper {
         return Err(ui::reported());
@@ -648,10 +734,30 @@ pub fn doctor() {
     }
 }
 
-/// Runs an install from the menu, for the `.ipa` the menu showed.
-pub fn from_menu(ipa: PathBuf) -> Result<Mood> {
+/// Run the build only if the user chose a method and there was no .ipa yet.
+pub fn from_menu(dir: &Path, ipa: Option<PathBuf>, method: Signing) -> Result<Mood> {
+    if !at_a_terminal() {
+        return Err(needs_a_terminal());
+    }
+    let ipa = match ipa {
+        Some(ipa) => ipa,
+        None => {
+            build::run(BuildArgs {
+                release: true,
+                device: None,
+                ipa: true,
+                no_open: false,
+                yes: false,
+            })?;
+            let Some((_, ipa)) = newest_ipa(dir) else {
+                return Ok(Mood::Calm);
+            };
+            ipa
+        }
+    };
     run(InstallArgs {
         ipa: Some(ipa),
+        method: Some(method),
         udid: None,
         anisette: None,
         verbose: false,
@@ -663,9 +769,8 @@ pub fn from_menu(ipa: PathBuf) -> Result<Mood> {
 /// Says after a build that brought back an `.ipa` how it gets onto a phone.
 pub fn after_build() {
     ui::info("The .ipa is not signed, so an iPhone does not take it as it is.");
-    ui::hint("`swiftbridge install` signs it with your Apple ID and puts it on the iPhone on a USB cable.");
-    ui::hint("That part is optional and asks first. Sideloadly does the same from a window of its own.");
-    ui::hint("With a free Apple ID the app works for 7 days, and is then installed again.");
+    ui::hint("`swiftbridge install` lets you choose how to sign it and puts it on your iPhone over USB.");
+    ui::hint("Sign in and choose a personal or paid team, or sign manually with local files.");
 }
 
 #[cfg(test)]
@@ -679,6 +784,7 @@ mod tests {
     struct Scene {
         dir: PathBuf,
         version: Version,
+        method: Signing,
         terminal: bool,
         local: Option<PathBuf>,
         from_source: bool,
@@ -697,6 +803,7 @@ mod tests {
             Scene {
                 dir: installed(&format!("install-{name}")),
                 version: version("0.3.0"),
+                method: Signing::Automatic,
                 terminal: true,
                 local: None,
                 from_source: false,
@@ -727,6 +834,7 @@ mod tests {
             };
             let remember = |number: u32| self.remembered.set(Some(number));
             ready(&Setting {
+                method: self.method,
                 terminal: self.terminal,
                 source,
                 platform: Some(&PLATFORM),
@@ -772,6 +880,29 @@ mod tests {
         );
         assert_eq!(scene.remembered.get(), Some(NOTICE));
         assert_eq!(*scene.asked.borrow(), [question(Why::Download)]);
+        scene.done();
+    }
+
+    #[test]
+    fn switching_to_manual_asks_again_but_reuses_the_existing_helper() {
+        let github = silent();
+        let mut memory = memory::Memory::default();
+        *Signing::Automatic.agreement(&mut memory) = NOTICE;
+        let mut scene = Scene {
+            method: Signing::Manual,
+            agreed: *Signing::Manual.agreement(&mut memory),
+            typed: Some("no"),
+            ..Scene::new("switch-to-manual")
+        };
+        fs::write(scene.helper(), "swiftbridge-sideload v0.3.0").unwrap();
+        let before = contents(&scene.dir);
+        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Declined);
+        assert_eq!(scene.remembered.get(), None);
+        scene.typed = Some("yes");
+        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
+        assert_eq!(scene.remembered.get(), Some(NOTICE));
+        assert_eq!(*scene.asked.borrow(), [question(Why::Use), question(Why::Use)]);
+        assert_eq!(contents(&scene.dir), before);
         scene.done();
     }
 
@@ -1083,8 +1214,45 @@ mod tests {
     }
 
     #[test]
+    fn each_method_has_its_own_consent_and_manual_signing_has_no_login_prompt() {
+        let mut memory = memory::Memory::default();
+        *Signing::Manual.agreement(&mut memory) = NOTICE;
+        assert_eq!(*Signing::Automatic.agreement(&mut memory), 0);
+        assert_eq!(memory.developer_notice, NOTICE);
+        let text = notice(Signing::Manual, Why::Download, "https://example.test").join("\n");
+        for needed in [".p12", ".mobileprovision", "Credential Manager", "LGPL 2.1", "on this PC"] {
+            assert!(text.contains(needed));
+        }
+        assert!(!text.contains("example.test"));
+        assert!(!text.contains("asks for your Apple ID"));
+        assert!(text.lines().all(|line| line.chars().count() <= 76), "{text}");
+    }
+
+    #[test]
+    fn the_helper_is_told_exactly_which_method_to_use() {
+        let args = InstallArgs {
+            ipa: None,
+            method: None,
+            udid: Some("phone".to_string()),
+            anisette: Some("server".to_string()),
+            verbose: false,
+            remove: false,
+        };
+        let command = |method| helper_command(Path::new("helper"), Path::new("My App.ipa"), method, &args);
+        assert!(command(Signing::Manual).get_args().eq([
+            "install", "My App.ipa", "--manual", "--udid", "phone",
+        ]));
+        assert!(command(Signing::Automatic).get_args().eq([
+            "install", "My App.ipa", "--automatic", "--udid", "phone", "--anisette", "server",
+        ]));
+        assert!(command(Signing::Personal).get_args().eq([
+            "install", "My App.ipa", "--personal", "--udid", "phone", "--anisette", "server",
+        ]));
+    }
+
+    #[test]
     fn the_warnings_say_everything_there_is_to_know() {
-        let text = notice(Why::Download, "https://example.test").join("\n");
+        let text = notice(Signing::Automatic, Why::Download, "https://example.test").join("\n");
         for needed in [
             "not part of",
             "unofficial",
@@ -1094,6 +1262,9 @@ mod tests {
             "https://example.test",
             "your IP address",
             "does not see",
+            "personal team or a paid team",
+            "team you confirm",
+            "bundle ID",
             "development device",
             "development certificate",
             "app ID",
@@ -1117,14 +1288,14 @@ mod tests {
     #[test]
     fn a_changed_warning_text_needs_a_new_number() {
         let mut text = String::new();
-        for (heading, body) in WARNINGS {
+        for (heading, body) in WARNINGS.into_iter().chain(MANUAL_WARNINGS) {
             text.push_str(&format!("{heading}\n{body}\n"));
         }
         text.push_str(CREDENTIALS);
         let agreed_to = (NOTICE, update::sha256(text.as_bytes()));
         assert_eq!(
             agreed_to,
-            (1, "d48d0f2898128b3ea6d5cf9618a1ffe8f732a3b3a4b7e5c855c81c7ed8f82472".to_string()),
+            (3, "124a33fd9b0e2efb0a2b1eebeb311e57651b624f599df565fec63a21310a8904".to_string()),
             "the warning text changed: raise NOTICE, then put the new pair here"
         );
     }

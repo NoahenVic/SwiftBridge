@@ -346,6 +346,7 @@ pub(crate) fn sync_source(dir: &Path) -> Result<String> {
 /// commit id and how many files changed.
 pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
     ensure_ignored(dir)?;
+    check_signing_files(dir)?;
     proc::run("git", &["add", "-A"], Some(dir))?;
     let pending = proc::run("git", &["status", "--porcelain"], Some(dir))?;
     let changed = pending.lines().filter(|line| !line.trim().is_empty()).count();
@@ -431,6 +432,26 @@ fn private_email_advice(noreply: Option<&str>) -> String {
          and build again. Earlier commits that were never pushed need the same change.\n\
          The setting itself is at https://github.com/settings/emails"
     )
+}
+
+/// Older apps do not ignore signing files. Check the index as well, since
+/// adding a name to .gitignore cannot protect a file already staged.
+fn check_signing_files(dir: &Path) -> Result<()> {
+    let files = proc::run(
+        "git",
+        &[
+            "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+            ":(icase)*.p12", ":(icase)*.pfx", ":(icase)*.p8", ":(icase)*.mobileprovision",
+        ],
+        Some(dir),
+    )?;
+    if let Some(path) = files.split('\0').find(|s| !s.is_empty()) {
+        return Err(ui::hinted(
+            format!("Stopped before syncing a signing file ({path})"),
+            "Keep signing files outside the project. If you already added one to Git, remove it from the index as well.",
+        ));
+    }
+    Ok(())
 }
 
 /// Keeps downloaded build results out of the repository.
@@ -987,6 +1008,23 @@ fn strip_workspace(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_files_are_kept_out_of_builds_and_simulator_syncs() {
+        let dir = std::env::temp_dir().join(format!("swiftbridge-signing-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("Keys")).unwrap();
+        proc::run("git", &["init", "--quiet"], Some(&dir)).unwrap();
+        fs::write(dir.join("Keys/Team.P12"), "test").unwrap();
+        assert!(check_signing_files(&dir).is_err());
+        fs::write(dir.join(".gitignore"), include_str!("../../templates/swiftui/gitignore")).unwrap();
+        fs::write(dir.join("Keys/profile.mobileprovision"), "test").unwrap();
+        fs::remove_file(dir.join("Keys/Team.P12")).unwrap();
+        check_signing_files(&dir).unwrap();
+        proc::run("git", &["add", "-f", "Keys/profile.mobileprovision"], Some(&dir)).unwrap();
+        assert!(check_signing_files(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn reads_the_repository_and_run_from_a_line_of_output() {

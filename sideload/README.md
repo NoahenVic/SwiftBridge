@@ -1,9 +1,11 @@
 # swiftbridge-sideload
 
-The optional part of SwiftBridge that puts an app on your own iPhone: it
-signs the unsigned `.ipa` that `swiftbridge build --ipa` brings back with
-your Apple ID, and installs it on the iPhone on the USB cable. It is built on
-the [`isideload`](https://github.com/nab138/isideload) crate.
+The optional part of SwiftBridge that puts an app on your own iPhone. It
+signs a copy of the `.ipa` that `swiftbridge build --ipa` brings back and
+installs it on the iPhone on the USB cable. Automatic signing uses
+[`isideload`](https://github.com/nab138/isideload) for personal and paid
+teams. Manual signing uses your local files, `apple-codesign-quick` and
+`idevice` directly.
 
 It is a crate of its own. Nothing in SwiftBridge depends on it, building
 SwiftBridge does not build it, and it is not in SwiftBridge's download.
@@ -33,26 +35,52 @@ SwiftBridge that was built from source use it:
 $env:SWIFTBRIDGE_SIDELOAD = "$PWD\target\release\swiftbridge-sideload.exe"
 ```
 
-## Sign and install an .ipa
+## Automatic signing
 
 Plug the iPhone in, unlock it, and tap Trust. Then:
 
 ```powershell
-.\target\release\swiftbridge-sideload.exe install C:\path\to\App.ipa
+.\target\release\swiftbridge-sideload.exe install C:\path\to\App.ipa --automatic
 ```
 
 It first says what it is about to do to the Apple ID and asks whether to go
 on. Then it asks the helper server for its data, before you have typed
 anything. Only when that has answered does it ask for the Apple ID, for its
 password (nothing is shown while you type), and for the two-factor code Apple
-sends. The password is only ever read from the console: there is no option,
+sends. The password is read only from the console. There is no option,
 file or environment variable for it, and it is not written anywhere.
 SwiftBridge, when it runs this program, passes on the app and the options
 below and nothing else.
 
+This is the default when you run the helper without a method. If your Apple
+ID belongs to several teams, enter the number of the personal or paid team
+you want. The helper shows its name and ID, the phone and the bundle ID the
+app will use. Confirm with `y` or press Enter to cancel. The same team is
+used for registration, signing and provisioning throughout the install.
+There is no need to download signing files yourself.
+
 Add `--verbose` to see isideload's own progress lines, `--udid <UDID>` when
 more than one device is on a cable, and `--anisette <URL>` to use another
 anisette server than `https://ani.iloader.app`.
+
+## Manual signing
+
+```powershell
+.\target\release\swiftbridge-sideload.exe install C:\path\to\App.ipa --manual
+```
+
+Plug in your registered iPhone and choose **Set up signing**. The helper
+asks for a `.p12` and an iOS development `.mobileprovision` outside the app
+project. See [Manual signing](../README.md#manual-signing)
+for how to obtain them. Check the team, bundle ID, device and dates before
+confirming. Only the signed app is sent over USB. There is no Apple ID
+sign-in, no anisette request and no fallback to automatic signing.
+
+The profile lists [which entitlements Apple allows](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles).
+For the standard SwiftBridge app the helper signs with its concrete App ID,
+team, default keychain group when allowed, and development entitlement. The
+phone checks Apple's signature on the profile. Use Xcode for a project that
+needs more capabilities or profiles.
 
 ## The other commands
 
@@ -94,25 +122,30 @@ own words are in the lines below the message.
 the helper server, for example when the PC is offline. The lines below the
 message say where it stopped.
 
-**This Apple ID already has as many certificates as it may.** The helper
-lists them and asks which to revoke. Revoking one stops the apps signed with
-it from opening. Nothing is revoked that you did not choose, and an empty
-answer stops the install.
+**The certificate limit was reached.** On a free personal team the helper
+lists the certificates and asks which to revoke. Revoking one stops the
+apps signed with it from opening. Press Enter to stop without revoking
+anything. On a company, paid or unrecognized team the helper stops without
+offering to revoke certificates. Ask your team admin or use manual signing
+with an existing certificate and profile.
 
 **Cannot reach Apple's device service.** Open the Apple Devices app (or
 install it, or iTunes), plug the iPhone in, and try again.
 
 ## What it leaves behind
 
-On the Apple ID: this iPhone as a development device, a development
-certificate named `swiftbridge-sideload`, and an app ID and an app group for
-the app. The app is installed under its bundle identifier with the Apple ID's
-team identifier added to the end. Nothing on this PC removes these again.
+Automatic signing can register this iPhone as a development device on the
+team you chose. It also requests a development certificate named
+`swiftbridge-sideload` when needed, an app ID and an app group. It adds
+the team ID to the app's bundle ID. Removing the helper leaves those
+registrations in place.
 
-On this PC, in the Windows Credential Manager, in entries whose names end in
-`.swiftbridge-sideload`: the certificate's private key and the anisette state
-(what makes Apple see the same "Mac" the next time). The Apple ID and its
-password are not kept anywhere. To remove what is kept:
+Windows Credential Manager entries end in `.swiftbridge-sideload`. Automatic
+signing keeps the certificate's private key and the anisette state, which
+makes Apple see the same "Mac" the next time. The Apple ID and its password
+are never saved. Manual signing can remember the file locations per
+bundle ID and, if you choose, the `.p12` password. To clear these entries,
+run the following command.
 
 ```powershell
 .\target\release\swiftbridge-sideload.exe forget
@@ -121,8 +154,9 @@ password are not kept anywhere. To remove what is kept:
 It lists the entries and asks before removing them; `--yes` skips the
 question, which is how `swiftbridge install --remove` runs it after asking
 itself. It also clears what this program kept under the name it had while it
-was a probe (`swiftbridge-sideload-probe`). After it, the next install asks
-Apple for a new certificate and the helper server for new data.
+was a probe (`swiftbridge-sideload-probe`). The next automatic install asks
+Apple for a new certificate and the helper server for new data. Your own
+`.p12` and `.mobileprovision` files stay where you put them.
 
 ## Licences
 

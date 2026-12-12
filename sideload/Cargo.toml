@@ -1,4 +1,4 @@
-# The optional part of SwiftBridge that signs an .ipa with an Apple ID and
+# The optional part of SwiftBridge that signs an .ipa on this PC and
 # installs it on an iPhone over USB. `swiftbridge install` downloads it when
 # the user asks for it and has agreed to its warnings; it is never part of the
 # normal download.
@@ -13,7 +13,7 @@ name = "swiftbridge-sideload"
 # The same number as SwiftBridge itself. A test holds the two together.
 version = "0.7.0"
 edition = "2021"
-description = "Signs an .ipa with an Apple ID and installs it on an iPhone over USB, from Windows."
+description = "Signs an .ipa on Windows and installs it on an iPhone over USB."
 # This crate's own code. What the built program also carries is in NOTICES.md.
 license = "MIT"
 publish = false
@@ -28,7 +28,19 @@ publish = false
 isideload = "0.6.0"
 # Talks to the iPhone through Apple's own Windows service. The same version
 # and TLS library (ring) as isideload asks for, so it is compiled once.
-idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring"] }
+idevice = { version = "0.1.68", default-features = false, features = ["usbmuxd", "ring", "afc", "installation_proxy"] }
+# For an Apple Developer Program team, use the local signing and USB
+# libraries directly. These are already in the helper's dependency tree.
+apple-codesign-quick = "0.1.0"
+p12-keystore = { package = "isideload-p12-keystore", version = "0.3.0-rc4" }
+plist = "1.10"
+rsa = "0.9.9"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+tempfile = "3"
+zeroize = "1"
+keyring = { version = "3.6.3", features = ["windows-native"] }
+serde_json = "1"
+sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 # Reads the password from the console without showing it.
@@ -43,11 +55,12 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
-# For `cargo run --example notices`, which writes NOTICES.md, and for the test
-# that says when it has to be written again.
+# Make test certificates and provisioning profiles without contacting Apple.
 [dev-dependencies]
-serde_json = "1"
-sha2 = "0.10"
+cms = "0.2.3"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rand = "0.8"
+x509-cert = "0.2.5"
 
 # The same settings as SwiftBridge itself.
 [profile.release]

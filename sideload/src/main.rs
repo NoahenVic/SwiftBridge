@@ -1,6 +1,7 @@
 //! The sideload helper: the optional part of SwiftBridge that signs an
-//! unsigned `.ipa` with an Apple ID and puts it on an iPhone on a USB cable,
-//! from Windows, using the `isideload` crate.
+//! unsigned `.ipa` on Windows and puts it on an iPhone on a USB cable.
+//! Automatic signing uses isideload for personal and paid teams. Manual
+//! signing uses local files and never asks Apple for a team or certificate.
 //!
 //! `swiftbridge install` downloads this program when the user asks for it
 //! and has agreed to its warnings, and then runs it with the terminal
@@ -13,11 +14,15 @@
 //!   swiftbridge-sideload forget            removes what it kept on this PC
 //!   swiftbridge-sideload licenses          shows the licences of what it is built from
 //!
-//! Only `install` needs an Apple ID, and it asks for one at the terminal: the
+//! Only automatic signing needs an Apple ID, and it asks at the terminal: the
 //! password is read from the console with nothing shown, is handed to
 //! isideload's sign-in, and is never taken from an argument, a file or the
 //! environment, never written anywhere and never printed. SwiftBridge itself
 //! never sees it: all it passes on is the app and the options below.
+
+mod developer;
+mod ipa;
+mod teams;
 
 use idevice::lockdown::LockdownClient;
 use idevice::provider::IdeviceProvider;
@@ -33,13 +38,15 @@ use isideload::auth::apple_account::{
 use isideload::auth::grandslam::GrandSlam;
 use isideload::dev::certificates::DevelopmentCertificate;
 use isideload::dev::developer_session::DeveloperSession;
-use isideload::dev::teams::DeveloperTeam;
+use isideload::dev::device_type::{dev_url, DeveloperDeviceType};
+use isideload::dev::devices::DevicesApi;
 use isideload::sideload::builder::MaxCertsBehavior;
-use isideload::sideload::{SideloaderBuilder, TeamSelection};
+use isideload::sideload::SideloaderBuilder;
 use isideload::util::callbacks::ExtensionsBehaviorCallbackBox;
+use isideload::util::device::IdeviceInfo;
 use isideload::util::keyring_storage::KeyringStorage;
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,13 +70,14 @@ const USAGE: &str = "\
 The sideload helper of SwiftBridge: puts an app on your own iPhone. It is an
 optional part, and `swiftbridge install` runs it for you.
 
-  swiftbridge-sideload install <app.ipa> [--udid <UDID>] [--anisette <URL>] [--verbose]
-      Signs the .ipa with your Apple ID and installs it on the iPhone on the
-      USB cable. Asks for the Apple ID and its password at the terminal.
+  swiftbridge-sideload install <app.ipa> [--automatic | --manual] [--udid <UDID>] [--verbose]
+      Signs the app on this PC and installs it on the iPhone on the USB cable.
 
+      --automatic        sign in and choose a personal or paid team (default)
+      --manual           local .p12 and .mobileprovision, no Apple ID sign-in
       --udid <UDID>      which device, when more than one is on a cable
-      --anisette <URL>   another anisette server than the default one
-      --verbose          show isideload's own progress lines
+      --anisette <URL>   another anisette server (automatic signing only)
+      --verbose          show progress
 
   swiftbridge-sideload devices
       Lists the iPhones and iPads this PC can see. Needs no Apple ID.
@@ -83,7 +91,7 @@ optional part, and `swiftbridge install` runs it for you.
 
   swiftbridge-sideload forget [--yes]
       Removes what this program kept in the Windows Credential Manager: the
-      signing certificate's private key and the \"this is a Mac\" data. Asks
+      signing keys, \"this is a Mac\" data and saved manual signing settings. Asks
       first, unless --yes is given. Changes nothing on your Apple ID.
 
   swiftbridge-sideload licenses
@@ -109,9 +117,18 @@ enum Command {
     Install(InstallArgs),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Signing {
+    Automatic,
+    Manual,
+    // Keep --personal from the earlier local build limited to free teams.
+    Personal,
+}
+
 #[derive(Debug, PartialEq)]
 struct InstallArgs {
     ipa: PathBuf,
+    signing: Signing,
     udid: Option<String>,
     anisette: Option<String>,
     verbose: bool,
@@ -151,11 +168,22 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         Some("install") => {
             let mut ipa = None;
+            let mut signing = None;
             let mut udid = None;
             let mut anisette = None;
             let mut verbose = false;
             while let Some(arg) = rest.next() {
                 match arg.as_str() {
+                    "--automatic" | "--manual" | "--personal" | "--developer" => {
+                        let method = match arg.as_str() {
+                            "--manual" | "--developer" => Signing::Manual,
+                            "--personal" => Signing::Personal,
+                            _ => Signing::Automatic,
+                        };
+                        if signing.replace(method).is_some() {
+                            return Err("choose a single signing method, --automatic or --manual".into());
+                        }
+                    }
                     "--verbose" => verbose = true,
                     "--udid" => udid = Some(value_of("--udid", rest.next())?),
                     "--anisette" => anisette = Some(value_of("--anisette", rest.next())?),
@@ -167,8 +195,13 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 }
             }
             let ipa = ipa.ok_or("`install` needs the path of an .ipa")?;
+            let signing = signing.unwrap_or(Signing::Automatic);
+            if signing == Signing::Manual && anisette.is_some() {
+                return Err("--anisette is only for automatic signing".into());
+            }
             Ok(Command::Install(InstallArgs {
                 ipa,
+                signing,
                 udid,
                 anisette,
                 verbose,
@@ -393,14 +426,18 @@ fn choose_phone(phones: Vec<Phone>, udid: Option<&str>) -> Result<Phone, String>
 // ---------------------------------------------------------------------------
 
 async fn install(args: InstallArgs) -> Result<(), String> {
-    // Everything that can be checked without an Apple ID is checked first, so
-    // that nobody types a password only to hear that the cable is loose.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()
+        || std::env::var_os("SWIFTBRIDGE_WINDOWLESS").is_some()
+    {
+        return Err("run this yourself in a terminal to choose and confirm the install".into());
+    }
     if !args.ipa.is_file() {
         return Err(format!("there is no file at {}", args.ipa.display()));
     }
-    if !std::io::stdin().is_terminal() {
-        return Err("run this in a terminal: it asks for the Apple ID as it goes".into());
-    }
+    // Both paths speak TLS to the iPhone. Only automatic signing needs to
+    // start isideload or contact a server.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let phone = choose_phone(connected_phones().await?, args.udid.as_deref())?;
     if !phone.trusted {
         return Err(format!(
@@ -408,24 +445,29 @@ async fn install(args: InstallArgs) -> Result<(), String> {
             phone.name.as_deref().unwrap_or("the device")
         ));
     }
-    let anisette = args.anisette.as_deref().unwrap_or(DEFAULT_ANISETTE_V3_URL);
-
+    let app = ipa::App::unpack(&args.ipa)?;
     println!("Device   {}", phone.summary());
     println!("App      {}", args.ipa.display());
+    println!("Bundle   {}", app.id);
     println!();
-    println!("This signs in to Apple as Xcode would, from this PC, and then:");
-    println!("  · registers this iPhone on your Apple ID as a development device");
-    println!("  · asks Apple for a development certificate named \"{NAME}\"");
-    println!("  · registers an app ID and an app group for the app");
-    println!("A free Apple ID gets 7 days per signing, 3 such apps on a phone at a time,");
-    println!("and 10 new app IDs per 7 days.");
+    if args.signing == Signing::Manual {
+        return developer::install(&app, &phone, args.verbose).await;
+    }
+    let anisette = args.anisette.as_deref().unwrap_or(DEFAULT_ANISETTE_V3_URL);
+    println!("Automatic signing");
+    if args.signing == Signing::Personal {
+        println!("Only a free personal team can be used with --personal.");
+    } else {
+        println!("Sign in to Apple, then choose a personal or paid team.");
+    }
+    println!("You will see the team and the app ID before anything is registered.");
     println!();
-    println!("Your password stays on this PC. A helper server, {anisette},");
+    println!("Your password goes only to Apple. A helper server, {anisette},");
     println!("makes the \"this is a Mac\" data that Apple wants with a sign-in. It sees");
     println!("a made-up machine identifier and your IP address, not the Apple ID or password.");
     println!("The certificate's private key is kept in the Windows Credential Manager.");
     println!();
-    if !ask("Continue? [y/N] ")?.eq_ignore_ascii_case("y") {
+    if !confirmed(&ask("Continue to Apple sign-in? [y/N] ")?) {
         println!("Stopped. Nothing was sent to Apple.");
         return Ok(());
     }
@@ -476,38 +518,85 @@ async fn install(args: InstallArgs) -> Result<(), String> {
     fetch_anisette(&mut account.anisette_generator, &apple)
         .await
         .map_err(|details| helper_server_failure(anisette, SIGNED_IN, &details))?;
-    let session = DeveloperSession::from_account(&mut account)
+    let mut session = DeveloperSession::from_account(&mut account)
         .await
         .map_err(|e| format!("signed in, but Apple gave no developer session.\n\n{e}"))?;
 
+    // DeveloperTeam alone omits memberships. Read them for labels and free
+    // team limits, then pass the confirmed team to both operations below.
+    let teams: Vec<plist::Dictionary> = session
+        .send_dev_request(&dev_url("listTeams", DeveloperDeviceType::Any), None, "teams")
+        .await
+        .map_err(|e| install_failure(anisette, &e.to_string()))?;
+    let Some(choice) = teams::choose(&teams, args.signing, &app.id, &phone.summary(), ask)? else {
+        println!("Stopped. Nothing was registered or installed.");
+        return Ok(());
+    };
+    let free = choice.is_free();
+    let installed_id = choice.installed_id(&app.id);
+    let team = choice.team;
+    let provider = phone.device.to_provider(UsbmuxdAddr::default(), NAME);
+    let device = IdeviceInfo::from_device(&provider).await.map_err(|e| e.to_string())?;
+    if !device.udid.eq_ignore_ascii_case(&phone.device.udid) {
+        return Err("the iPhone changed during sign-in. Reconnect it and try again.".into());
+    }
+    println!("Checking the iPhone's registration…");
+    session
+        .ensure_device_registered(&team, &device.name, &device.udid, None)
+        .await
+        .map_err(|e| provisioning_failure(anisette, &e.to_string(), free))?;
+    // Never offer to revoke certificates on a shared or unrecognized team.
+    let max_certs = if free {
+        MaxCertsBehavior::Prompt(choose_certificates_to_revoke)
+    } else {
+        MaxCertsBehavior::Error
+    };
     let mut sideloader =
-        SideloaderBuilder::<_, ExtensionsBehaviorCallbackBox>::new(session, apple_id.clone())
-            .team_selection(TeamSelection::PromptOnce(choose_team))
-            .max_certs_behavior(MaxCertsBehavior::Prompt(choose_certificates_to_revoke))
+        SideloaderBuilder::<_, ExtensionsBehaviorCallbackBox>::new(session, apple_id)
+            .max_certs_behavior(max_certs)
             .storage(Box::new(KeyringStorage::new(NAME.to_string())))
             .machine_name(NAME.to_string())
             .build();
 
-    println!("Signing and installing…");
-    let provider = phone.device.to_provider(UsbmuxdAddr::default(), NAME);
-    let installed = sideloader
-        .install_app(
-            &provider,
-            args.ipa.clone(),
+    println!("Getting the signing certificate and profile, then signing the app…");
+    let (signed, _) = sideloader
+        .sign_app(
+            app.path.clone(),
+            Some(team),
             // No request for the "increased memory limit" capability.
             false,
             None::<fn(f32) -> std::future::Ready<()>>,
             None,
+            Some(&device.udid),
         )
-        .await;
-    remove_unpacked_copy(&args.ipa);
-    installed.map_err(|e| install_failure(anisette, &e.to_string()))?;
+        .await
+        .map_err(|e| provisioning_failure(anisette, &e.to_string(), free))?;
+    ipa::check_installed_id(&signed, &installed_id)?;
+    println!("Installing over USB…");
+    // The uploader calls back for every file and chunk, even when the
+    // percentage has not changed. Keep the usual ten-percent steps.
+    let last = std::sync::atomic::AtomicU64::new(0);
+    isideload::sideload::install::install_app(&provider, &signed, |percent| {
+        use std::sync::atomic::Ordering;
+        if args.verbose && percent >= last.load(Ordering::Relaxed) + 10 {
+            last.store(percent, Ordering::Relaxed);
+            println!("  Installing over USB  {percent}%");
+        }
+    })
+    .await
+    .map_err(|e| install_failure(anisette, &e.to_string()))?;
 
     println!();
-    println!("Installed. On the iPhone, the first time:");
-    println!("  · Settings › General › VPN & Device Management: trust your Apple ID");
-    println!("  · Settings › Privacy & Security › Developer Mode: turn it on (iOS 16 and later)");
-    println!("The app stops opening after 7 days; installing it again renews it.");
+    println!("Installed. If asked, turn on Developer Mode in Settings › Privacy & Security.");
+    if free {
+        println!("If asked, trust your Apple ID in Settings › General › VPN & Device Management.");
+    }
+    if let Some(expires) = app.profile_expiry() {
+        println!("Profile expires   {}", expires.to_xml_format());
+    }
+    if free {
+        println!("A free profile lasts 7 days. Install the app again to renew it.");
+    }
     Ok(())
 }
 
@@ -751,13 +840,33 @@ fn install_failure(server: &str, error: &str) -> String {
     }
 }
 
-/// isideload unpacks the .ipa into the temp folder and leaves that behind.
-fn remove_unpacked_copy(ipa: &Path) {
-    if let Some(name) = ipa.file_name() {
-        let mut folder = name.to_os_string();
-        folder.push("_extracted");
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(folder));
+/// An organization may limit automatic registration independently of the
+/// user's ability to sign in. Never try another team after a refusal.
+fn provisioning_failure(server: &str, error: &str, free: bool) -> String {
+    let message = install_failure(server, error);
+    if free || culprit(error) == Culprit::HelperServer {
+        return message;
     }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("developer error 7460") || lower.contains("maximum number of certificates") {
+        return format!(
+            "{message}\n\nThe team has reached its development certificate limit. Nothing was revoked.\n\
+             Check with the team admin or use Manual signing with an existing certificate and profile."
+        );
+    }
+    if ["permission", "not authorized", "not allowed", "not permitted", "access denied"]
+        .iter().any(|phrase| lower.contains(phrase))
+    {
+        return format!(
+            "{message}\n\nAsk the team admin about automatic signing permissions, or use Manual signing\n\
+             with a certificate and profile for this app and iPhone."
+        );
+    }
+    message
+}
+
+fn confirmed(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Prints a question and reads one line typed at the terminal.
@@ -782,6 +891,8 @@ enum Kept {
     MacData,
     /// The private key of the signing certificate, one for each Apple ID.
     CertificateKey,
+    /// The chosen signing files and, if requested, their .p12 password.
+    Developer,
 }
 
 /// Says whether an entry of the Credential Manager is this program's, going
@@ -796,6 +907,10 @@ fn kept_as(entry: &str) -> Option<Kept> {
         .find_map(|name| entry.strip_suffix(name)?.strip_suffix('.'))?;
     if what == ANISETTE_STATE_KEY {
         return Some(Kept::MacData);
+    }
+    if let Some(hash) = what.strip_prefix("developer/") {
+        return (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then_some(Kept::Developer);
     }
     // The key is filed under the SHA-256 of the Apple ID it belongs to.
     let hash = what.strip_suffix("/key")?;
@@ -886,6 +1001,7 @@ fn forget(yes: bool) -> Result<(), String> {
     for entry in &entries {
         let what = match kept_as(entry) {
             Some(Kept::MacData) => "the \"this is a Mac\" data",
+            Some(Kept::Developer) => "saved manual signing settings for an app",
             _ => "a signing certificate's private key",
         };
         println!("  · {what}  ({entry})");
@@ -909,10 +1025,8 @@ fn forget(yes: bool) -> Result<(), String> {
         return Err(format!("could not remove {}", failed.join(", ")));
     }
     println!("Removed.");
-    println!("Nothing changed on your Apple ID: the certificate, the device and the app IDs");
-    println!("are still registered there. The certificate is of no use without its key, so");
-    println!("the next install asks Apple for a new one, and asks the helper server to");
-    println!("set up its data again, which is the slow step.");
+    println!("Your .p12 and profile files and anything registered with Apple are unchanged.");
+    println!("Automatic signing will ask Apple for a new certificate next time.");
     Ok(())
 }
 
@@ -985,26 +1099,6 @@ fn two_factor_answer(typed: &str, no_code_yet: bool) -> TwoFactorCallbackRespons
     }
     // Codes are shown as "123 456"; Apple wants the digits alone.
     TwoFactorCallbackResponse::SubmitCode(typed.split_whitespace().collect())
-}
-
-/// A free Apple ID has one team, and isideload takes it without asking. This
-/// is only called for an Apple ID that belongs to more than one. isideload
-/// asks for exactly this shape of function, `&Vec` included.
-#[allow(clippy::ptr_arg)]
-fn choose_team(teams: &Vec<DeveloperTeam>) -> Option<String> {
-    println!();
-    println!("This Apple ID belongs to more than one team:");
-    for (index, team) in teams.iter().enumerate() {
-        println!(
-            "  {}  {} ({})",
-            index + 1,
-            team.name.as_deref().unwrap_or("unnamed"),
-            team.team_id
-        );
-    }
-    let typed = ask("Which one? ").ok()?;
-    let choice = numbers_between(&typed, teams.len()).into_iter().next()?;
-    Some(teams[choice - 1].team_id.clone())
 }
 
 /// Called when Apple refuses a new certificate because the Apple ID already
@@ -1130,6 +1224,10 @@ mod tests {
             kept_as(&format!("{hash}/key.swiftbridge-sideload-probe")),
             Some(Kept::CertificateKey)
         );
+        assert_eq!(
+            kept_as(&format!("{}.swiftbridge-sideload", developer::key_for("org.example.Demo"))),
+            Some(Kept::Developer)
+        );
 
         for somebody_elses in [
             "ani_state.isideload",
@@ -1139,6 +1237,7 @@ mod tests {
             ".swiftbridge-sideload",
             "password.swiftbridge-sideload",
             "short/key.swiftbridge-sideload",
+            "developer/mine.swiftbridge-sideload",
             "ani_state.swiftbridge-sideload.backup",
             "MicrosoftAccount:user=someone",
         ] {
@@ -1202,11 +1301,32 @@ mod tests {
             parsed,
             Ok(Command::Install(InstallArgs {
                 ipa: PathBuf::from("App.ipa"),
+                signing: Signing::Automatic,
                 udid: Some("0000-AB".to_string()),
                 anisette: Some("https://example.test".to_string()),
                 verbose: true,
             }))
         );
+    }
+
+    #[test]
+    fn install_selects_one_method_and_manual_signing_cannot_take_a_server() {
+        for (flag, expected) in [
+            ("", Signing::Automatic),
+            ("--automatic", Signing::Automatic),
+            ("--manual", Signing::Manual),
+            ("--developer", Signing::Manual),
+            ("--personal", Signing::Personal),
+        ] {
+            let line = format!("install Demo.ipa {flag} --udid phone");
+            let Ok(Command::Install(args)) = parse_args(&args(&line)) else {
+                panic!("could not parse {line}");
+            };
+            assert_eq!(args.signing, expected);
+        }
+        for extra in ["--automatic", "--manual", "--personal", "--developer", "--anisette server", "--password test", "--apple-id user"] {
+            assert!(parse_args(&args(&format!("install Demo.ipa --manual {extra}"))).is_err());
+        }
     }
 
     #[test]
@@ -1370,6 +1490,20 @@ mod tests {
         assert_eq!(culprit(error), Culprit::Unclear);
         let said = install_failure("https://ani.iloader.app", error);
         assert!(said.starts_with("the app was not installed."));
+    }
+
+    #[test]
+    fn a_team_refusal_explains_the_options_without_suggesting_revocation() {
+        let refusal = provisioning_failure("server", "You are not authorized to register this device", false);
+        assert!(refusal.contains("team admin"));
+        assert!(refusal.contains("Manual signing"));
+        let limit = provisioning_failure("server", "Developer error 7460: no", false);
+        assert!(limit.contains("Nothing was revoked."));
+        let free = provisioning_failure("server", "Developer error 7460: no", true);
+        assert!(!free.contains("team admin"));
+        let server = provisioning_failure("server", "Failed to get anisette headers", false);
+        assert!(!server.contains("team admin"));
+        assert!(server.contains("The sign-in itself worked"));
     }
 
     #[test]

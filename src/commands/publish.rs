@@ -4,6 +4,7 @@ mod apple;
 mod builds;
 mod github;
 mod identifiers;
+mod listing;
 mod project;
 mod review;
 #[cfg(test)]
@@ -279,14 +280,17 @@ pub fn run(args: PublishArgs) -> Result<()> {
             }
             project.check_archive_inputs(&dir)?;
             ui::ok("Found a 1024 × 1024 app icon.");
-            if github::workflow_ready(&dir, bundle)? {
-                ui::ok("Publishing workflow matches this CLI.");
-            } else if connection.is_some() {
-                bail!("Run `sb publish setup` to restore the workflow for {bundle}.");
-            } else {
-                ui::hint(
+            match github::workflow_state(&dir, bundle)? {
+                github::Workflow::Current => ui::ok("Publishing workflow matches this CLI."),
+                github::Workflow::Upgrade if connection.is_some() => {
+                    ui::warn("Your next `sb publish testflight` will offer to update the workflow to Xcode 27 and keep your publishing ID.");
+                }
+                _ if connection.is_some() => {
+                    bail!("Run `sb publish setup` to restore the workflow for {bundle}.");
+                }
+                _ => ui::hint(
                     "Run `sb publish setup` to configure the TestFlight workflow for this ID.",
-                );
+                ),
             }
             ui::info("Offline checks passed. Apple credentials and the GitHub environment were not checked.");
             return Ok(());

@@ -46,7 +46,9 @@ impl Project {
     }
 
     pub fn check_archive_inputs(&self, dir: &Path) -> Result<()> {
-        check_ipad_orientations(dir, &project_yaml(dir)?)?;
+        let yaml = project_yaml(dir)?;
+        check_deployment(&yaml)?;
+        check_ipad_orientations(dir, &yaml)?;
         let catalog = dir
             .join("Sources")
             .join(&self.name)
@@ -76,6 +78,33 @@ impl Project {
         );
         Ok(())
     }
+}
+
+// Only diagnose the single-target template and literal overrides. Xcode
+// resolves build settings and the archive check covers custom projects.
+fn check_deployment(yaml: &str) -> Result<()> {
+    let target = if yaml
+        .lines()
+        .any(|line| line.trim_start().starts_with("IPHONEOS_DEPLOYMENT_TARGET:"))
+    {
+        setting(yaml, "IPHONEOS_DEPLOYMENT_TARGET").ok()
+    } else {
+        let block = yaml
+            .lines()
+            .skip_while(|line| line.trim_end() != "options:")
+            .skip(1)
+            .take_while(|line| line.starts_with(' ') || line.is_empty())
+            .skip_while(|line| line.trim_end() != "  deploymentTarget:")
+            .skip(1)
+            .take_while(|line| line.starts_with("    ") || line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        setting(&block, "iOS").ok()
+    };
+    if let Some(value) = target.filter(|s| numeric(s)) {
+        ensure!(order(&value)[0] >= 15, "Set the iOS deployment target in project.yml to 15.0 or later before publishing. Found {value}.");
+    }
+    Ok(())
 }
 
 pub(super) fn ipad_error() -> anyhow::Error {
@@ -250,6 +279,18 @@ mod tests {
         assert!(setting(&format!("{yaml}\n{yaml}"), "MARKETING_VERSION").is_err());
         assert!(setting(yaml, "MISSING").is_err());
     }
+    #[test]
+    fn checks_the_literal_deployment_target_and_leaves_variables_to_xcode() {
+        let yaml = include_str!("../../../templates/swiftui/project.yml");
+        let old = yaml.replace("17.0", "14.8");
+        assert!(check_deployment(yaml).is_ok());
+        assert!(check_deployment(&old).is_err());
+        assert!(check_deployment(&format!("{old}\n  IPHONEOS_DEPLOYMENT_TARGET: 15.0")).is_ok());
+        assert!(check_deployment("IPHONEOS_DEPLOYMENT_TARGET: $(MIN_IOS)").is_ok());
+        assert!(check_deployment("IPHONEOS_DEPLOYMENT_TARGET: 12.0").is_err());
+        assert!(check_deployment("options:\r\n  deploymentTarget:\r\n    iOS: 14.0").is_err());
+    }
+
     #[test]
     fn rejects_invalid_versions_and_transparent_icons() {
         for value in [

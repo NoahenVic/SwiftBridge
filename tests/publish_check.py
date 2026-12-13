@@ -23,7 +23,23 @@ def step(text, name):
 STUBS = r"""
 set -eu
 export RUNNER_TEMP="$PWD"
+export GITHUB_PATH="$PWD/paths"
+if [[ -n "${PIN:-}" ]]; then
+  printf "%s" "$PIN" > .xcodegen-version
+fi
 # This stands in for Apple's tools on Windows as well as macOS.
+curl() {
+  [[ "$*" == *"/yonaskolb/XcodeGen/releases/download/$GEN_VERSION/xcodegen.zip "* ]]
+}
+shasum() {
+  read -r digest path
+  [[ "$digest" == "$GEN_DIGEST" && "$path" == "$PWD/xcodegen.zip" ]]
+}
+xcodegen() {
+  [[ "$PATH" == "$RUNNER_TEMP/xcodegen/bin:"* ]]
+  [[ "$1" == "--version" || "$1" == "generate" ]]
+  echo "$1" >> generator
+}
 xcrun() {
   [[ "$*" == "--sdk iphoneos --show-sdk-version" ]]
   echo "$SDK"
@@ -86,6 +102,11 @@ def check(workflow):
     assert "environment: swiftbridge-publish" in upload_job
     assert "secrets[" in upload_job and "reviewSubmissions" not in text
     assert text.count("__SWIFTBRIDGE_BUNDLE_ID__") == 1
+    generate = step(text, "Generate the Xcode project").split("set -euo pipefail\n", 1)[1]
+    for template in ("sim.yml", "workflow.yml"):
+        other = Path(workflow).with_name(template).read_text(encoding="utf-8")
+        body = step(other, "Generate Xcode project").splitlines()[1:-1]
+        assert textwrap.dedent("\n".join(body)).strip() == generate.strip(), template
     app = {"PRODUCT_TYPE": "com.apple.product-type.application",
            "PRODUCT_BUNDLE_IDENTIFIER": "be.demo.App"}
     bash = shutil.which("bash")
@@ -102,6 +123,7 @@ def check(workflow):
                    KEY_ID="KEY1234567", ISSUER="fixture", BUNDLE="be.demo.App",
                    SCHEME="Demo", VERSION="1.0", EXPORT_RESULT="0",
                    SDK="27.1", ARCHIVED_SDK="iphoneos27.1", MINIMUM="17.0",
+                   GEN_VERSION="2.49.1", GEN_DIGEST="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b",
                    EXPECTED_BUNDLE="be.demo.App", PROJECT_BUNDLE="be.demo.App",
                    ARCHIVED_BUNDLE="be.demo.App", SETTINGS=json.dumps([{"buildSettings": app}]))
         for key in ["SystemRoot", "TEMP", "TMP", "WINDIR"]:
@@ -118,6 +140,10 @@ def check(workflow):
                                     cwd=work, env=env, capture_output=True, text=True, timeout=30)
             assert (result.returncode == 0) == ok, (name, result.stdout, result.stderr)
             assert "fixture" not in result.stdout + result.stderr
+            if name == "Generate the Xcode project":
+                assert (folder / "generator").exists() == ok
+                if ok:
+                    assert (folder / "generator").read_text().splitlines() == ["--version", "generate"]
             if name == "Archive for iOS":
                 assert (folder / "archived").exists() == ok
             if name == "Cloud sign and upload for TestFlight":
@@ -137,6 +163,11 @@ def check(workflow):
     run(branch, False, BUNDLE=sideload)
     run(branch, BUNDLE=sideload, EXPECTED_BUNDLE=sideload)
     run("Check the iOS SDK")
+    generator = "Generate the Xcode project"
+    run(generator)
+    run(generator, PIN="2.49.0 " + "b" * 64, GEN_VERSION="2.49.0", GEN_DIGEST="b" * 64)
+    run(generator, False, PIN="2.49.1 " + "c" * 64)
+    run(generator, False, PIN="invalid")
     for version in ("26.6", "", "27.beta"):
         run("Check the iOS SDK", False, SDK=version)
     run("Archive for iOS")

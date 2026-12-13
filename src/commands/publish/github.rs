@@ -46,12 +46,23 @@ fn previous_bundle(contents: &str, digest: &str) -> Option<String> {
     (format!("{:x}", Sha256::digest(original.as_bytes())) == digest).then(|| id.to_owned())
 }
 
+#[derive(PartialEq)]
+pub(super) enum Workflow {
+    Current,
+    Upgrade,
+    NeedsSetup,
+}
+
+pub(super) fn workflow_ready(dir: &Path, bundle: &str) -> Result<bool> {
+    Ok(workflow_state(dir, bundle)? == Workflow::Current)
+}
+
 // Setup may switch the ID in a generated workflow. Every other byte must
 // still match our template. Never rewrite a customized GitHub workflow.
-pub(super) fn workflow_ready(dir: &Path, bundle: &str) -> Result<bool> {
+pub(super) fn workflow_state(dir: &Path, bundle: &str) -> Result<Workflow> {
     let file = path(dir);
     let meta = match file.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Workflow::NeedsSetup),
         result => result?,
     };
     ensure!(
@@ -60,7 +71,14 @@ pub(super) fn workflow_ready(dir: &Path, bundle: &str) -> Result<bool> {
     );
     let contents = fs::read_to_string(&file)?.replace("\r\n", "\n");
     if contents == workflow(bundle)? {
-        return Ok(true);
+        return Ok(Workflow::Current);
+    }
+    if let Some(old) = previous_bundle(&contents, XCODE_26_WORKFLOW) {
+        return Ok(if old == bundle {
+            Workflow::Upgrade
+        } else {
+            Workflow::NeedsSetup
+        });
     }
     let (before, after) = WORKFLOW.split_once(BUNDLE_MARKER).unwrap();
     let generated = contents
@@ -68,16 +86,16 @@ pub(super) fn workflow_ready(dir: &Path, bundle: &str) -> Result<bool> {
         .and_then(|s| s.strip_suffix(after))
         .is_some_and(|id| config::validate_bundle_id(id).is_ok());
     ensure!(
-        generated || previous_bundle(&contents, XCODE_26_WORKFLOW).is_some()
-            || format!("{:x}", Sha256::digest(contents.as_bytes())) == EARLIER_WORKFLOW,
+        generated || format!("{:x}", Sha256::digest(contents.as_bytes())) == EARLIER_WORKFLOW,
         "The publishing workflow differs from this CLI. Compare it with templates/publish.yml before continuing. Your file was left alone.");
-    Ok(false)
+    Ok(Workflow::NeedsSetup)
 }
 
 pub(super) fn install_workflow(dir: &Path, bundle: &str) -> Result<()> {
     if !workflow_ready(dir, bundle)? {
         let contents = workflow(bundle)?;
         let file = path(dir);
+        build::check_generated_path(dir, &file)?;
         fs::create_dir_all(file.parent().unwrap())?;
         ensure!(
             file.parent()
@@ -299,19 +317,18 @@ pub(super) fn upload(
     pem: zeroize::Zeroizing<String>,
     number: &str,
 ) -> Result<bool> {
-    if !workflow_ready(dir, &account.bundle)? {
-        let contents = fs::read_to_string(path(dir))
-            .unwrap_or_default()
-            .replace("\r\n", "\n");
-        ensure!(
-            previous_bundle(&contents, XCODE_26_WORKFLOW).as_ref() == Some(&account.bundle),
-            "Run `sb publish setup` to configure the workflow for this publishing ID."
-        );
-        ui::info("Update the generated TestFlight workflow to Xcode 27 and keep your publishing ID. Review the change before syncing.");
-        if !confirm("update workflow")? {
-            return Ok(false);
+    match workflow_state(dir, &account.bundle)? {
+        Workflow::Current => {}
+        Workflow::NeedsSetup => {
+            bail!("Run `sb publish setup` to configure the workflow for this publishing ID.")
         }
-        install_workflow(dir, &account.bundle)?;
+        Workflow::Upgrade => {
+            ui::info("Update the generated TestFlight workflow to Xcode 27 and keep your publishing ID. Review the change before syncing.");
+            if !confirm("update workflow")? {
+                return Ok(false);
+            }
+            install_workflow(dir, &account.bundle)?;
+        }
     }
     ensure!(
         dir.join(".git").exists(),
@@ -439,6 +456,18 @@ pub(super) fn upload_inputs(
 // Signing logs can contain sensitive data. Only return our own instructions
 // for recognized errors, never the raw log or parts of it.
 fn upload_error(log: &str) -> anyhow::Error {
+    let emitted = |part: &str| {
+        log.lines()
+            .any(|line| line.contains(part) && !line.contains("echo "))
+    };
+    if emitted("iOS SDK 27 or later") {
+        return anyhow::anyhow!(
+            "Check that both TestFlight jobs use xcode-27 and build with iOS SDK 27 or later."
+        );
+    }
+    if emitted("Set the iOS deployment target to 15.0 or later") {
+        return anyhow::anyhow!("Set the iOS deployment target to 15.0 or later in project.yml.");
+    }
     if log.lines().any(|line| {
         line.contains("Invalid bundle")
             && line.contains("UISupportedInterfaceOrientations")
@@ -504,6 +533,20 @@ fn follow(repo: &str, run: &build::Run, head: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_literal_valid_id_can_vary_in_the_previous_workflow() {
+        let template = "before\n          EXPECTED_BUNDLE: \"__SWIFTBRIDGE_BUNDLE_ID__\"\nafter\n";
+        let digest = format!("{:x}", Sha256::digest(template.as_bytes()));
+        let generated = template.replace(BUNDLE_MARKER, "com.example.Demo.TEAM012345");
+        assert_eq!(
+            previous_bundle(&generated, &digest).as_deref(),
+            Some("com.example.Demo.TEAM012345")
+        );
+        assert!(previous_bundle(&generated.replace("after", "edited"), &digest).is_none());
+        assert!(previous_bundle(&template.replace(BUNDLE_MARKER, "bad id"), &digest).is_none());
+        assert!(previous_bundle(&generated, XCODE_26_WORKFLOW).is_none());
+    }
 
     #[test]
     fn signing_failures_give_safe_guidance_without_copying_log_text() {

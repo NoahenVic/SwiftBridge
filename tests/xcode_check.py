@@ -22,19 +22,38 @@ VIEW = """
 import SwiftUI
 
 struct ContentView: View {
-    private func record(_ event: String) {
-        FileHandle.standardOutput.write(Data(("BridgeDemo " + event + "\\n").utf8))
-    }
-
+    @State private var color = Color.red
     var body: some View {
-        Color.blue.ignoresSafeArea()
+        color.ignoresSafeArea()
             .overlay(Text("SwiftBridge demo"))
             .contentShape(Rectangle())
-            .onAppear { record("ready") }
-            .onTapGesture { record("tap") }
-            .simultaneousGesture(DragGesture().onEnded { _ in record("swipe") })
+            .onTapGesture { color = .green }
+            .simultaneousGesture(DragGesture().onEnded { _ in color = .blue })
     }
 }
+"""
+
+# Sample the middle half of the same JPEG the viewer receives. Ignore
+# the title bar and bezel as well as minor JPEG and color profile changes.
+PROBE = """
+import AppKit
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+let image = NSBitmapImageRep(data: try Data(contentsOf: url))!
+let w = image.pixelsWide
+let h = image.pixelsHigh
+var counts = [0, 0, 0]
+for i in 0..<10 {
+    for j in 0..<10 {
+        let pixel = image.colorAt(x: w/4 + i*w/20, y: h/4 + j*h/20)
+        if let c = pixel?.usingColorSpace(.sRGB) {
+            let rgb = [c.redComponent, c.greenComponent, c.blueComponent]
+            for k in 0..<3 where rgb[k] > max(rgb[(k+1)%3], rgb[(k+2)%3]) + 0.18 {
+                counts[k] += 1
+            }
+        }
+    }
+}
+print(counts[0], counts[1], counts[2])
 """
 
 
@@ -94,29 +113,31 @@ def check_input():
     assert os.environ["SCREEN_ROUTE"] == "window" and os.environ["SCREEN_HOST"] == "hub"
     device = sim_agent.Window()
     device.start()
-    # Read the same launch log as the live viewer. A separate simctl query
-    # for the data container can block for a minute on a freshly booted Mac.
-    def received(event):
-        return "BridgeDemo " + event in Path(sim_agent.APP_OUT).read_text(errors="replace").splitlines()
 
-    for _ in range(30):
-        if received("ready"):
-            break
-        time.sleep(2)
-    assert received("ready"), "The app did not announce that the view had appeared."
-    assert device.picture("window.jpg").startswith(b"\xff\xd8")
-    print(f"Captured the window at {device.width} x {device.height}.")
+    def counts(image):
+        rgb = subprocess.check_output(["./probe", image], text=True, timeout=20)
+        return list(map(int, rgb.split()))
+
+    print("Simulator screenshot RGB counts", counts("out/screenshot.png"))
     try:
-        for name, gesture in [("tap", lambda: device.tap(.5, .5)),
-                              ("swipe", lambda: device.swipe(.5, .6, .5, .4, 300))]:
-            for _ in range(8):
+        actions = [("launch", None), ("tap", lambda: device.tap(.5, .5)),
+                   ("swipe", lambda: device.swipe(.5, .6, .5, .4, 350))]
+        for channel, (name, gesture) in enumerate(actions):
+            for attempt in range(12):
                 device.look()
-                gesture()
-                time.sleep(4)
-                if received(name):
+                if gesture and attempt % 3 == 0:
+                    gesture()
+                time.sleep(3)
+                device.picture("window.jpg")
+                rgb = counts("window.jpg")
+                print(name, device.width, device.height, rgb)
+                if rgb[channel] >= 60:
                     break
-            assert received(name), f"The app did not receive the {name}."
-            print(f"The demo received a {name} through Device Hub.")
+            else:
+                print("App running:", sim_agent.APP.running())
+                print("Device bounds:", device.look())
+                raise AssertionError(f"Device Hub did not show the expected color after {name}.")
+            print(f"Confirmed {name} in the Device Hub window.")
     finally:
         if device.input:
             device.input.communicate(timeout=10)
@@ -131,12 +152,14 @@ def check(work):
     run("publish.yml", "Check the iOS SDK")
     run("publish.yml", "Generate the Xcode project")
     run("workflow.yml", "Pick a simulator")
+    Path("probe.swift").write_text(PROBE)
+    subprocess.run(["swiftc", "-o", "probe", "probe.swift"], check=True, timeout=180)
     subprocess.run(["swiftc", "-O", "-o", "sim_screen", ".github/swiftbridge/sim_screen.swift"],
                    check=True, timeout=180)
     Path("helper.done").touch()
     run("workflow.yml", "Compile", 600)
     run("workflow.yml", "Boot simulator")
-    run("sim.yml", "Install and launch", 240)
+    run("sim.yml", "Install and launch", 300)
     os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))
     run("workflow.yml", "Capture screenshot", 180)
     print(json.loads(Path("out/build.json").read_text()))

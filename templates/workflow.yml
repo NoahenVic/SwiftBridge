@@ -102,10 +102,9 @@ jobs:
         timeout-minutes: 5
         run: |
           python3 .github/swiftbridge/sim_runtime.py boot
-          python3 .github/swiftbridge/sim_runtime.py status-bar
 
       - name: Install and launch
-        timeout-minutes: 4
+        timeout-minutes: 5
         run: |
           APP=$(find "build/Build/Products/$CONFIGURATION-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP" ]; then
@@ -121,6 +120,9 @@ jobs:
         timeout-minutes: 3
         run: |
           sleep 8
+          # A new runtime can take a minute to answer cosmetic requests
+          # right after boot. Let the app start before changing the clock.
+          python3 .github/swiftbridge/sim_runtime.py status-bar
           mkdir -p out
           xcrun simctl io "$SIM_UDID" screenshot out/screenshot.png
           # A smaller copy as well, which is the one handed to an AI agent.

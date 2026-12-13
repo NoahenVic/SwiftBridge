@@ -242,7 +242,7 @@ jobs:
           python3 .github/swiftbridge/sim_runtime.py boot
 
       - name: Install and launch
-        timeout-minutes: 4
+        timeout-minutes: 5
         run: |
           APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP" ]; then

@@ -51,28 +51,23 @@ struct ContentView: View {
 }
 """
 
-# Sample the middle half of the same JPEG the viewer receives. Ignore
-# the title bar and bezel as well as minor JPEG and color profile changes.
-PROBE = """
-import AppKit
-let url = URL(fileURLWithPath: CommandLine.arguments[1])
-let image = NSBitmapImageRep(data: try Data(contentsOf: url))!
-let w = image.pixelsWide
-let h = image.pixelsHigh
-var counts = [0, 0, 0]
-for i in 0..<10 {
-    for j in 0..<10 {
-        let pixel = image.colorAt(x: w/4 + i*w/20, y: h/4 + j*h/20)
-        if let c = pixel?.usingColorSpace(.sRGB) {
-            let rgb = [c.redComponent, c.greenComponent, c.blueComponent]
-            for k in 0..<3 where rgb[k] > max(rgb[(k+1)%3], rgb[(k+2)%3]) + 0.18 {
-                counts[k] += 1
-            }
-        }
-    }
-}
-print(counts[0], counts[1], counts[2])
-"""
+
+def counts(data, codec):
+    """Sample the middle half without launching AppKit for each frame."""
+    pixels = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-f", codec, "-threads", "1", "-i", "pipe:0",
+        "-filter_threads", "1", "-vf", "crop=iw/2:ih/2,scale=10:10:flags=neighbor",
+        "-fps_mode", "passthrough", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ], input=data, timeout=60)
+    assert pixels and len(pixels) % 300 == 0
+    pixels = pixels[-300:]
+    rgb = [0, 0, 0]
+    for offset in range(0, len(pixels), 3):
+        pixel = pixels[offset:offset+3]
+        for k in range(3):
+            if pixel[k] > max(pixel[(k+1) % 3], pixel[(k+2) % 3]) + 46:
+                rgb[k] += 1
+    return rgb
 
 
 def demo():
@@ -133,12 +128,18 @@ def video_frame(token):
         assert kind == 0x81 and json.loads(data)["codec"].startswith("avc1.")
         kind, data = packet()
         assert kind == 0x82 and data[0] == 1
-        h264 = data[9:]
-        # A cached keyframe alone does not prove that the stream is moving.
-        kind, following = packet()
-        assert kind == 0x82 and following[1:9] > data[1:9]
-    subprocess.run(["ffmpeg", "-v", "error", "-f", "h264", "-i", "pipe:0",
-                    "-frames:v", "1", "-y", "video.png"], input=h264, check=True, timeout=30)
+        # A cached keyframe can still show the previous screen. Decode the
+        # following frames as a viewer would, then sample the newest one.
+        h264 = bytearray(data[9:])
+        until = time.monotonic() + 0.3
+        for _ in range(160):
+            kind, following = packet()
+            assert kind == 0x82 and following[1:9] > data[1:9]
+            data = following
+            h264.extend(data[9:])
+            if time.monotonic() >= until:
+                break
+    return int.from_bytes(data[1:9], "big"), counts(bytes(h264), "h264")
 
 
 def check_session():
@@ -183,20 +184,21 @@ def check_session():
         with urlopen(req, timeout=20) as response:
             return response.read() if endpoint == "frame" else json.load(response)
 
-    def counts(image):
-        rgb = subprocess.check_output(["./probe", image], text=True, timeout=20)
-        return list(map(int, rgb.split()))
+    last_frame = -1
 
     def expect(name, channel, gesture=None):
-        for attempt in range(15):
-            if gesture and attempt % 4 == 0:
+        nonlocal last_frame
+        deadline = time.monotonic() + 120
+        repeat = 0
+        while time.monotonic() < deadline:
+            if gesture and time.monotonic() >= repeat:
                 request(*gesture)
-            time.sleep(2)
-            picture = request("frame")
-            if not picture:
+                repeat = time.monotonic() + 15
+            time.sleep(3)
+            stamp, rgb = video_frame(token)
+            if stamp <= last_frame:
                 continue
-            Path("window.jpg").write_bytes(picture)
-            rgb = counts("window.jpg")
+            last_frame = stamp
             print(name, rgb)
             if rgb[channel] >= 60:
                 print(f"Confirmed {name} in the Device Hub window.")
@@ -216,15 +218,19 @@ def check_session():
                 continue
         else:
             raise AssertionError("The live H.264 stream did not start.")
-        expect("launch", 0)
-        for _ in range(8):
-            video_frame(token)
-            if counts("video.png")[0] >= 60:
-                print("Decoded a live H.264 frame from the video WebSocket.")
+        # Check the fallback once, then observe the actual video stream.
+        # A request without an X-Frame cursor may return the last JPEG
+        # taken before a rebuild, even if the app has changed since.
+        for _ in range(15):
+            picture = request("frame")
+            if picture and counts(picture, "mjpeg")[0] >= 60:
+                print("Confirmed the fallback JPEG in the Device Hub window.")
                 break
             time.sleep(2)
         else:
-            raise AssertionError("The live video did not show the demo.")
+            raise AssertionError("The fallback JPEG did not show the demo.")
+        expect("launch", 0)
+        print("Decoded a live H.264 frame from the video WebSocket.")
         expect("tap", 1, ("tap", {"x": .5, "y": .5}))
         expect("swipe", 2, ("swipe", {"x1": .5, "y1": .6, "x2": .5, "y2": .4}))
         expect("keyboard input", 0, ("type", {"text": "bridge"}))
@@ -238,6 +244,7 @@ def check_session():
             time.sleep(3)
         else:
             raise AssertionError("The live rebuild did not finish in seven minutes.")
+        assert (Path("Sources") / NAME / "ContentView.swift").read_text() == source.read_text()
         expect("live rebuild", 1)
     finally:
         if agent.poll() is None:
@@ -254,8 +261,6 @@ def check(work):
     run("publish.yml", "Check the iOS SDK")
     run("publish.yml", "Generate the Xcode project")
     run("workflow.yml", "Pick a simulator")
-    Path("probe.swift").write_text(PROBE)
-    subprocess.run(["swiftc", "-o", "probe", "probe.swift"], check=True, timeout=180)
     subprocess.run(["swiftc", "-O", "-o", "sim_screen", ".github/swiftbridge/sim_screen.swift"],
                    check=True, timeout=180)
     Path("helper.done").touch()

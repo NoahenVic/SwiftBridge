@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Compiler,
     [Parameter(Mandatory)][string[]]$Options,
     [Parameter(Mandatory)][string]$Bin,
-    [Parameter(Mandatory)][string]$Version
+    [Parameter(Mandatory)][string]$Version,
+    [string]$UpgradeFrom
 )
 $ErrorActionPreference = 'Stop'
 $Id = 'SwiftBridge-Test-' + [Guid]::NewGuid().ToString('N')
@@ -39,11 +40,38 @@ function Assert-PathValue($Expected, $Kind = 'ExpandString') {
 New-Item -ItemType Directory -Path $Work | Out-Null
 $EnvKey = $User.CreateSubKey("$Key\Environment")
 try {
+    $Original = '%SystemRoot%\System32;C:\Tools With Spaces;C:\SwiftBridge-Other'
+    $EnvKey.SetValue('Path', $Original, 'ExpandString')
+    if ($UpgradeFrom) {
+        # Use the previous release binaries with the same isolated AppId,
+        # shortcut, install folder and PATH as the upgrade under test.
+        if ($UpgradeFrom -notmatch '^\d+\.\d+\.\d+\z' -or
+            [version]$UpgradeFrom -ge [version]($Version.Split('-')[0])) {
+            throw 'Choose an earlier release for the installer upgrade test.'
+        }
+        $Previous = Join-Path (Split-Path -Parent $Bin) "v$UpgradeFrom"
+        foreach ($Name in 'sb', 'swiftbridge') {
+            if (-not (Test-Path -LiteralPath "$Previous\$Name.exe" -PathType Leaf)) {
+                throw "Extract the verified v$UpgradeFrom Windows zip to $Previous first."
+            }
+        }
+        & $Compiler --quiet --no-ide-signtools "--define=Profile=v$UpgradeFrom" `
+            "--define=Version=$UpgradeFrom" "--define=Number=$UpgradeFrom" `
+            "--define=TestId=$Id" "--output-dir=$Work" (Join-Path $PSScriptRoot 'SwiftBridge.iss')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not compile the earlier test installer.' }
+        Invoke-Setup $Setup
+        Assert-PathValue "$Original;$App"
+        foreach ($Name in 'sb', 'swiftbridge') {
+            $Said = & "$App\$Name.exe" --version
+            if ($LASTEXITCODE -ne 0 -or $Said -ne "swiftbridge $UpgradeFrom") {
+                throw "Unexpected starting version for $Name."
+            }
+        }
+    }
+
     & $Compiler @Options "--define=TestId=$Id" "--output-dir=$Work" (Join-Path $PSScriptRoot 'SwiftBridge.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the test installer.' }
 
-    $Original = '%SystemRoot%\System32;C:\Tools With Spaces;C:\SwiftBridge-Other'
-    $EnvKey.SetValue('Path', $Original, 'ExpandString')
     Invoke-Setup $Setup
     Assert-PathValue "$Original;$App"
     if (Test-Path -LiteralPath "$App\swiftbridge-sideload.exe") { throw 'Setup installed the optional helper.' }
@@ -65,6 +93,7 @@ try {
         }
     }
     finally { $env:Path = $OldPath }
+    if ($UpgradeFrom) { Write-Host "Both commands upgraded from $UpgradeFrom to $Version." }
 
     Invoke-Setup $Setup
     Assert-PathValue "$Original;$App"

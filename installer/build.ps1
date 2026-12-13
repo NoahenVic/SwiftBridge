@@ -4,10 +4,13 @@ param(
     [ValidateSet('release', 'debug')]
     [string]$Profile = 'release',
     [switch]$Test,
+    [ValidatePattern('^\d+\.\d+\.\d+\z')]
+    [string]$UpgradeFrom,
     [string]$SigningThumbprint = $env:SWIFTBRIDGE_SIGNING_THUMBPRINT
 )
 
 $ErrorActionPreference = 'Stop'
+if ($UpgradeFrom -and -not $Test) { throw 'Use -UpgradeFrom with -Test.' }
 $Root = Split-Path -Parent $PSScriptRoot
 $Tools = Join-Path $Root 'target\installer'
 $Inno = Join-Path $Tools 'inno-7.1.1'
@@ -87,5 +90,5 @@ if ($SigningThumbprint) {
 Write-Host "Built $Bin\SwiftBridge-Setup.exe"
 
 if ($Test) {
-    & (Join-Path $PSScriptRoot 'test.ps1') -Compiler $Compiler -Options $Options -Bin $Bin -Version $Version
+    & (Join-Path $PSScriptRoot 'test.ps1') -Compiler $Compiler -Options $Options -Bin $Bin -Version $Version -UpgradeFrom $UpgradeFrom
 }

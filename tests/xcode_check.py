@@ -68,12 +68,29 @@ def run(template, name, timeout=300):
     for line in env.read_text().splitlines():
         key, value = line.split("=", 1)
         os.environ[key] = value
+    paths = Path(os.environ["GITHUB_PATH"])
+    if paths.exists():
+        os.environ["PATH"] = paths.read_text().strip() + os.pathsep + os.environ["PATH"]
+        paths.unlink()
     print("::endgroup::")
 
 
 def check_input():
     import sim_agent
 
+    if os.environ["SCREEN_ROUTE"] != "window":
+        # Show only simulator host windows from this disposable runner.
+        subprocess.run(["swift", "-e", """
+            import AppKit
+            let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String:Any]] ?? []
+            for entry in list {
+                guard let owner = entry["kCGWindowOwnerName"] as? String,
+                      owner.contains("Device") || owner.contains("Simulator"),
+                      let pid = entry["kCGWindowOwnerPID"] as? Int32 else { continue }
+                let app = NSRunningApplication(processIdentifier: pid)
+                print(owner, app?.bundleIdentifier ?? "?", entry["kCGWindowName"] ?? "")
+            }
+        """], timeout=60)
     assert os.environ["SCREEN_ROUTE"] == "window" and os.environ["SCREEN_HOST"] == "hub"
     device = sim_agent.Window()
     device.start()
@@ -98,29 +115,30 @@ def check_input():
 
 def check(work):
     os.environ.update(RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(work),
-                      GITHUB_ENV=str(work / "env"), GITHUB_OUTPUT=str(work / "output"),
+                      GITHUB_ENV=str(work / "env"), GITHUB_OUTPUT=str(work / "output"), GITHUB_PATH=str(work / "paths"),
                       SCHEME=NAME, PROJECT_BUNDLE=BUNDLE, BUNDLE=BUNDLE, BUILD="12",
                       TEAM="TEAM000001", CONFIGURATION="Debug", DEVICE="", VERSION="1.0.0")
     demo()
     run("publish.yml", "Check the iOS SDK")
     run("publish.yml", "Generate the Xcode project")
+    run("workflow.yml", "Pick a simulator")
+    subprocess.run(["swiftc", "-O", "-o", "sim_screen", ".github/swiftbridge/sim_screen.swift"],
+                   check=True, timeout=180)
+    Path("helper.done").touch()
+    run("workflow.yml", "Compile", 600)
+    run("workflow.yml", "Boot simulator")
+    run("sim.yml", "Install and launch", 180)
+    os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))
+    run("workflow.yml", "Capture screenshot")
+    print(json.loads(Path("out/build.json").read_text()))
+    assert Path("out/screenshot.png").read_bytes().startswith(b"\x89PNG")
+    run("sim.yml", "Open the Simulator window", 360)
+    check_input()
+    subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=60, check=True)
     run("publish.yml", "Archive for iOS", 600)
     Path("incoming").mkdir()
     shutil.move("archive.zip", "incoming/archive.zip")
     run("publish.yml", "Verify the archived app")
-    run("workflow.yml", "Pick a simulator")
-    run("workflow.yml", "Compile", 600)
-    subprocess.run(["swiftc", "-O", "-o", "sim_screen", ".github/swiftbridge/sim_screen.swift"],
-                   check=True, timeout=180)
-    Path("helper.done").touch()
-    run("workflow.yml", "Boot simulator")
-    run("workflow.yml", "Install and launch")
-    run("workflow.yml", "Capture screenshot")
-    print(json.loads(Path("out/build.json").read_text()))
-    assert Path("out/screenshot.png").read_bytes().startswith(b"\x89PNG")
-    run("sim.yml", "Install and launch")
-    run("sim.yml", "Open the Simulator window", 360)
-    check_input()
 
 
 if __name__ == "__main__":

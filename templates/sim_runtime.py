@@ -26,9 +26,9 @@ def command(args, timeout, **kwargs):
     return result.stdout.strip()
 
 
-def inventory():
+def inventory(timeout=60):
     try:
-        data = json.loads(command(["xcrun", "simctl", "list", "-j"], 30))
+        data = json.loads(command(["xcrun", "simctl", "list", "-j"], timeout))
     except ValueError as exc:
         raise SimulatorError("simctl returned an unreadable device list") from exc
     return available(data)
@@ -56,16 +56,21 @@ def available(data):
 
 def select(devices, want):
     if want:
+        if want.lower() == "iphone duo":
+            want = "iPhone Duo"
         for device, runtime in devices:
             if device["name"] == want:
                 return device, runtime
         if want == "iPhone Duo":
             raise SimulatorError("iPhone Duo is unavailable. Use an xcode-27 runner with the iOS 27.1 or later simulator.")
         print("Requested simulator unavailable. Choosing another iPhone.")
-    for pattern in (r"iPhone [0-9]+ Pro", r"iPhone.*"):
-        for device, runtime in devices:
-            if re.fullmatch(pattern, device["name"]):
-                return device, runtime
+    phones = [pair for pair in devices if pair[0]["name"].startswith("iPhone")]
+    pros = [pair for pair in phones if re.fullmatch(r"iPhone [0-9]+ Pro", pair[0]["name"])]
+    if pros:
+        latest = [pair for pair in pros if pair[1] == pros[0][1]]
+        return max(latest, key=lambda pair: int(pair[0]["name"].split()[1]))
+    if phones:
+        return phones[0]
     raise SimulatorError("no iPhone simulator is available on this runner.")
 
 
@@ -87,7 +92,7 @@ def pick():
 
 
 def check_device(udid, *, booted=True):
-    for device, runtime in inventory():
+    for device, runtime in inventory(timeout=45):
         if device["udid"] == udid:
             if booted and device.get("state") != "Booted":
                 raise SimulatorError(f"{runtime} simulator stopped. Start a new session on a fresh runner.")
@@ -96,11 +101,18 @@ def check_device(udid, *, booted=True):
 
 
 def boot(udid):
-    check_device(udid, booted=False)
-    # -b also starts a shut-down device. One deadline covers both operations.
-    command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180)
-    check_device(udid)
-    print("Simulator is ready.")
+    # Pick already verified the runtime. Avoid listing the entire inventory
+    # while the device is starting, when CoreSimulator can be very busy.
+    print("Waiting up to 180 seconds for the simulator to finish booting.", flush=True)
+    try:
+        command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180)
+    except SimulatorError as error:
+        try:
+            check_device(udid, booted=False)
+        except SimulatorError as reason:
+            raise SimulatorError(f"{error}. {reason}") from error
+        raise SimulatorError(f"{error}. Retry on a fresh runner.") from error
+    print("Simulator is ready.", flush=True)
 
 
 def host(developer, udid):
@@ -153,6 +165,12 @@ def main(action):
         pick()
     elif action == "boot":
         boot(os.environ["SIM_UDID"])
+    elif action == "status-bar":
+        try:
+            command(["xcrun", "simctl", "status_bar", os.environ["SIM_UDID"], "override",
+                     "--time", "9:41", "--batteryState", "charged", "--batteryLevel", "100"], 20)
+        except SimulatorError as error:
+            print(f"Leaving the status bar unchanged ({error}).")
     elif action == "window":
         window(sys.argv[2], os.environ["SIM_UDID"])
     else:

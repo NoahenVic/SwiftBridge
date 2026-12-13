@@ -55,7 +55,22 @@ jobs:
       - name: Generate Xcode project
         run: |
           if [ -f project.yml ]; then
-            command -v xcodegen >/dev/null || brew install xcodegen
+            # Pin the generator and verify it before running any code from the archive.
+            version=2.49.1
+            digest=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+            if [[ -f .xcodegen-version ]]; then
+              read -r version digest < .xcodegen-version || [[ -n "$digest" ]]
+              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || {
+                echo "error: Put the XcodeGen version and xcodegen.zip SHA-256 in .xcodegen-version."
+                exit 1
+              }
+            fi
+            zip="$RUNNER_TEMP/xcodegen.zip"
+            curl -fsSL --retry 2 --max-time 60 "https://github.com/yonaskolb/XcodeGen/releases/download/$version/xcodegen.zip" -o "$zip"
+            echo "$digest  $zip" | shasum -a 256 -c -
+            ditto -x -k "$zip" "$RUNNER_TEMP"
+            export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
             xcodegen --version
             xcodegen generate
           fi
@@ -87,8 +102,7 @@ jobs:
         timeout-minutes: 5
         run: |
           python3 .github/swiftbridge/sim_runtime.py boot
-          xcrun simctl status_bar "$SIM_UDID" override \
-            --time "9:41" --batteryState charged --batteryLevel 100 || true
+          python3 .github/swiftbridge/sim_runtime.py status-bar
 
       - name: Install and launch
         timeout-minutes: 3

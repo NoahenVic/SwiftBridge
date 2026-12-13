@@ -82,7 +82,7 @@ enum Rebuild {
     Running { since: Instant, doing: String },
     /// Done, with what the app left behind when it stopped right after it
     /// was started.
-    Done(Rebuilt, Option<AppLog>),
+    Done(Rebuilt, Option<Box<AppLog>>),
     Failed(String),
 }
 
@@ -354,7 +354,7 @@ impl Session {
                 stopped = screen.stopped_after_start(&going);
             }
             *lock(&session.rebuild) = match result {
-                Ok(Some(rebuilt)) => Rebuild::Done(rebuilt, stopped),
+                Ok(Some(rebuilt)) => Rebuild::Done(rebuilt, stopped.map(Box::new)),
                 Ok(None) => Rebuild::Failed("the session ended before the rebuild was done".to_string()),
                 Err(err) => Rebuild::Failed(ui::plain(&err)),
             };

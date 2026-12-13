@@ -420,10 +420,7 @@ fn noreply_address() -> Option<String> {
 /// What to do about a push refused for a private email address. The commit
 /// that was just made carries that address too, so it is made again.
 fn private_email_advice(noreply: Option<&str>) -> String {
-    let address = match noreply {
-        Some(address) => address,
-        None => "<the noreply address shown at https://github.com/settings/emails>",
-    };
+    let address = noreply.unwrap_or("<the noreply address shown at https://github.com/settings/emails>");
     format!(
         "Git puts an address on your commits that your GitHub account does not show to others.\n\
          To commit to this project with the address GitHub gives you for that, run in its folder:\n\

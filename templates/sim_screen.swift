@@ -157,7 +157,7 @@ func annexB(_ sample: CMSampleBuffer) -> Data {
 
 @available(macOS 14.0, *)
 final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
-    let queue = DispatchQueue(label: "SwiftBridge.video")
+    let queue = DispatchQueue(label: "SwiftBridge.video", qos: .userInitiated)
     let rate: Int
     let edge: Int
     // Capture callbacks, geometry changes and compressed output all use queue.
@@ -213,10 +213,11 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
         guard VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary) == noErr
         else { fail("could not configure live H.264") }
         encoder = session
-        // A still screen needs no heartbeat. Only time the first frame from
-        // a new encoder, so a failed resize can fall back to ffmpeg.
+        // The agent times initial capture, including starting ScreenCaptureKit.
+        // Only watch subsequent resizes here. A still screen has no heartbeat.
+        guard sent > 0 else { return }
         let before = sent
-        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
             if let self, self.encoder === session, self.sent == before {
                 fail("no frame from the new window encoder")
             }
@@ -321,12 +322,15 @@ var known: (process: pid_t, at: Date)?
 /// Makes the Simulator the app in front, which it must be for the mouse and
 /// keyboard to reach it.
 func bringForward() {
+    let front = NSWorkspace.shared.frontmostApplication
+    // On a busy Mac, enumerating every window can take seconds. Device
+    // Hub normally stays in front for the whole session.
+    if deviceHub, front?.bundleIdentifier == "com.apple.dt.Devices" { return }
     if known == nil || Date().timeIntervalSince(known!.at) > 2 {
         guard let window = deviceWindow() else { return }
         known = (window.process, Date())
     }
-    guard let process = known?.process,
-          NSWorkspace.shared.frontmostApplication?.processIdentifier != process
+    guard let process = known?.process, front?.processIdentifier != process
     else { return }
     NSRunningApplication(processIdentifier: process)?.activate(options: [.activateAllWindows])
     usleep(150_000)
@@ -789,6 +793,7 @@ case "stream":
     }
     dispatchMain()
 case "serve":
+    if deviceHub { bringForward() }
     while let line = readLine() {
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)

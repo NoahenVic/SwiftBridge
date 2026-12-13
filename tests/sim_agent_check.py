@@ -99,6 +99,17 @@ for model, rate in [("iPhone 17 Pro", "60"), ("iPad", "30"), ("iPhone Duo", "30"
         recorder.send("down 120 90")
         assert start.call_count == 1 and start.call_args.args[0] == [agent.HELPER, "serve"]
         helper.stdin.write.assert_called_once_with("down 120 90\n")
+    recorder.id = 7
+    with patch.object(agent.subprocess, "run") as capture:
+        with tempfile.TemporaryDirectory() as work:
+            target = os.path.join(work, "frame.jpg")
+            with open(target, "wb") as file:
+                file.write(b"picture")
+            assert recorder.picture(target) == b"picture"
+        args = capture.call_args.args[0]
+        assert ("-R" in args) == (rate == "60")
+        if rate != "60":
+            assert "-o" in args and args[args.index("-l") + 1] == "7"
     with patch.object(recorder, "look", return_value=(7, 250, 216, 1100, 800)), \
             patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
             patch.object(agent, "publish_stream"):
@@ -114,13 +125,13 @@ for model, rate in [("iPhone 17 Pro", "60"), ("iPad", "30"), ("iPhone Duo", "30"
 pad = agent.Window()
 pad.left, pad.top, pad.width, pad.height = 534, 225, 536, 778
 with patch.object(agent, "VIDEO", video):
-    pad.read_frame(io.BytesIO(f"250 216 1100 800 {len(key)}\n".encode() + key))
+    assert pad.read_frame(io.BytesIO(f"250 216 1100 800 {len(key)}\n".encode() + key))
     rotated, changed, message = video.after(recent, 0)
     assert changed[0] > same[0] and changed[1] == same[1] and message[0] == 1
     with patch.object(pad, "send") as send:
         pad.mouse("down", 1, 0.5)
         send.assert_called_once_with("down 1349.0 615.5")
-    pad.read_frame(io.BytesIO(b"240 210 1100 800 0\n"))
+    assert not pad.read_frame(io.BytesIO(b"240 210 1100 800 0\n"))
     assert (pad.left, pad.top) == (240, 210) and video.after(rotated, 0) is None
     for bad in [b"0 0 100 200 11\nshort", b"0 0 100 200 999999999\n", b"0 0 0 200 0\n"]:
         try:

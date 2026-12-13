@@ -945,13 +945,16 @@ class Window:
         log(f"starting window capture at up to {rate} fps and {self.edge} pixels")
         with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(self.edge)],
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as helper:
-            # A runner may allow screen recording but lack a usable encoder.
-            timeout = threading.Timer(15, helper.kill)
+            # ScreenCaptureKit may need several seconds just to open Device
+            # Hub after a cold boot. JPEGs remain available during startup.
+            timeout = threading.Timer(45, helper.kill)
             timeout.start()
             try:
+                while not self.read_frame(helper.stdout):
+                    pass  # A window move can arrive before any video.
+                timeout.cancel()
                 while True:
                     self.read_frame(helper.stdout)
-                    timeout.cancel()
             finally:
                 timeout.cancel()
                 helper.kill()
@@ -972,6 +975,7 @@ class Window:
         self.left, self.top, self.width, self.height = left, top, width, height
         if data:
             VIDEO.publish(data)
+        return bool(data)
 
     def record(self):
         """Records the window as video until the recording ends or the
@@ -1054,8 +1058,11 @@ class Window:
     def picture(self, target):
         """One picture of the window, written to `target` and handed back."""
         area = f"{self.left},{self.top},{self.width},{self.height}"
+        # Match the independent window stream even if another Mac window
+        # overlaps it or the device moves during the screenshot.
+        source = ["-o", "-l", str(self.id)] if self.edge else ["-R", area]
         subprocess.run(
-            ["screencapture", "-x", "-R", area, "-t", "jpg", target],
+            ["screencapture", "-x", *source, "-t", "jpg", target],
             check=True, capture_output=True, timeout=15,
         )
         with open(target, "rb") as file:

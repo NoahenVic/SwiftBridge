@@ -259,7 +259,9 @@ def check_session():
         req = Request("http://127.0.0.1:8787/" + endpoint, data,
                       {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
         with urlopen(req, timeout=45) as response:
-            return response.read() if endpoint == "frame" else json.load(response)
+            if endpoint.startswith("frame?"):
+                return int(response.headers.get("X-Frame", 0)), response.read()
+            return json.load(response)
 
     last_frame = -1
 
@@ -280,6 +282,12 @@ def check_session():
             if rgb[channel] >= 60:
                 print(f"Confirmed {name} in the Device Hub window.")
                 return
+        # Only the disposable demo runs here. Include the visible controls
+        # so a dialog can be distinguished from an encoding failure.
+        snapshot = subprocess.check_output([os.environ["SCREEN_HELPER"], "elements"], timeout=60)
+        print("Visible controls", [(e["role"], e["label"] or e["title"])
+                                  for e in json.loads(snapshot)["elements"]
+                                  if e["label"] or e["title"]][:30])
         raise AssertionError(f"Device Hub did not show the expected color after {name}.")
 
     agent = subprocess.Popen([sys.executable, "-Bu", ".github/swiftbridge/sim_agent.py"],
@@ -295,22 +303,30 @@ def check_session():
                 continue
         else:
             raise AssertionError("The live H.264 stream did not start.")
-        # Check the fallback once, then observe the actual video stream.
-        # A request without an X-Frame cursor may return the last JPEG
-        # taken before a rebuild, even if the app has changed since.
-        for _ in range(15):
-            picture = request("frame")
-            if picture and counts(picture, "mjpeg")[0] >= 60:
-                print("Confirmed the fallback JPEG in the Device Hub window.")
-                break
-            time.sleep(2)
-        else:
-            raise AssertionError("The fallback JPEG did not show the demo.")
         expect("launch", 0)
         print("Decoded a live H.264 frame from the video WebSocket.")
         if DEVICE:
             rotation(token, request)
             expect("tap after rotation", 1, ("tap", {"x": .5, "y": .5}))
+        # Ask for fresh fallback pictures like the viewer, after the device
+        # is ready. Don't compete with H.264 capture during the measurement.
+        cursor = 0
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            number, picture = request(f"frame?after={cursor}")
+            if not picture:
+                continue
+            assert number > cursor
+            cursor = number
+            rgb = counts(picture, "mjpeg")
+            print("Fallback JPEG", cursor, rgb)
+            if rgb[1 if DEVICE else 0] >= 60:
+                print("Confirmed the fallback JPEG in the Device Hub window.")
+                break
+            time.sleep(2)
+        else:
+            raise AssertionError("The fallback JPEG did not show the demo.")
+        if DEVICE:
             return
         expect("tap", 1, ("tap", {"x": .5, "y": .5}))
         expect("swipe", 2, ("swipe", {"x1": .5, "y1": .6, "x2": .5, "y2": .4}))
@@ -356,7 +372,9 @@ def check(work):
     screenshot = Path("out/screenshot.png").read_bytes()
     assert screenshot.startswith(b"\x89PNG")
     if DEVICE == "iPhone Duo":
-        print("Duo primary display", counts(screenshot, "png_pipe"))
+        rgb = counts(screenshot, "png_pipe")
+        print("Duo primary display", rgb)
+        assert rgb[0] >= 60, "The Duo's outer display did not show the demo."
     run("sim.yml", "Open the Simulator window", 360)
     check_session()
     subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=180, check=True)

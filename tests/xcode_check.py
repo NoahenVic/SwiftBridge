@@ -23,16 +23,16 @@ import SwiftUI
 
 struct ContentView: View {
     private func record(_ event: String) {
-        try? "ok".write(to: URL.documentsDirectory.appending(path: event),
-                        atomically: true, encoding: .utf8)
+        FileHandle.standardOutput.write(Data(("BridgeDemo " + event + "\\n").utf8))
     }
 
     var body: some View {
         Color.blue.ignoresSafeArea()
             .overlay(Text("SwiftBridge demo"))
             .contentShape(Rectangle())
+            .onAppear { record("ready") }
             .onTapGesture { record("tap") }
-            .gesture(DragGesture().onEnded { _ in record("swipe") })
+            .simultaneousGesture(DragGesture().onEnded { _ in record("swipe") })
     }
 }
 """
@@ -94,19 +94,28 @@ def check_input():
     assert os.environ["SCREEN_ROUTE"] == "window" and os.environ["SCREEN_HOST"] == "hub"
     device = sim_agent.Window()
     device.start()
-    data = subprocess.check_output(["xcrun", "simctl", "get_app_container",
-                                   os.environ["SIM_UDID"], BUNDLE, "data"], text=True, timeout=30)
+    # Read the same launch log as the live viewer. A separate simctl query
+    # for the data container can block for a minute on a freshly booted Mac.
+    def received(event):
+        return "BridgeDemo " + event in Path(sim_agent.APP_OUT).read_text(errors="replace").splitlines()
+
+    for _ in range(30):
+        if received("ready"):
+            break
+        time.sleep(2)
+    assert received("ready"), "The app did not announce that the view had appeared."
+    assert device.picture("window.jpg").startswith(b"\xff\xd8")
+    print(f"Captured the window at {device.width} x {device.height}.")
     try:
         for name, gesture in [("tap", lambda: device.tap(.5, .5)),
                               ("swipe", lambda: device.swipe(.5, .6, .5, .4, 300))]:
-            marker = Path(data.strip()) / "Documents" / name
-            for _ in range(5):
+            for _ in range(8):
                 device.look()
                 gesture()
-                time.sleep(2)
-                if marker.is_file():
+                time.sleep(4)
+                if received(name):
                     break
-            assert marker.is_file(), f"The app did not receive the {name}."
+            assert received(name), f"The app did not receive the {name}."
             print(f"The demo received a {name} through Device Hub.")
     finally:
         if device.input:
@@ -127,14 +136,14 @@ def check(work):
     Path("helper.done").touch()
     run("workflow.yml", "Compile", 600)
     run("workflow.yml", "Boot simulator")
-    run("sim.yml", "Install and launch", 180)
+    run("sim.yml", "Install and launch", 240)
     os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))
-    run("workflow.yml", "Capture screenshot")
+    run("workflow.yml", "Capture screenshot", 180)
     print(json.loads(Path("out/build.json").read_text()))
     assert Path("out/screenshot.png").read_bytes().startswith(b"\x89PNG")
     run("sim.yml", "Open the Simulator window", 360)
     check_input()
-    subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=60, check=True)
+    subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=180, check=True)
     run("publish.yml", "Archive for iOS", 600)
     Path("incoming").mkdir()
     shutil.move("archive.zip", "incoming/archive.zip")

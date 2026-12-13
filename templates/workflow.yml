@@ -105,7 +105,7 @@ jobs:
           python3 .github/swiftbridge/sim_runtime.py status-bar
 
       - name: Install and launch
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: |
           APP=$(find "build/Build/Products/$CONFIGURATION-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP" ]; then
@@ -118,7 +118,7 @@ jobs:
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"
 
       - name: Capture screenshot
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
           sleep 8
           mkdir -p out

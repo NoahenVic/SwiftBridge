@@ -41,9 +41,10 @@ import threading
 import time
 import urllib.request
 
-import sim_runtime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+import sim_runtime
 
 PORT = 8787
 WDA = "http://127.0.0.1:8100"
@@ -1606,7 +1607,6 @@ class Rebuild:
     def build(self):
         if not (BRANCH and SCHEME and SIM_UDID):
             raise BuildFailed(["this session was not started in a way that can rebuild"])
-        self.check_simulator()
         self.step(
             "Fetching your changes",
             ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"],
@@ -1634,9 +1634,11 @@ class Rebuild:
             raise BuildFailed(["no Xcode project was found in the repository root"])
         try:
             self.compile(projects[0])
-        except BuildFailed:
-            # A runtime can unmount while Xcode is compiling the app.
-            self.check_simulator()
+        except BuildFailed as failure:
+            # A runtime can unmount while Xcode is compiling. Query it on
+            # failure only. A second inventory can stall a healthy session.
+            if not failure.mac and ".swift:" not in failure.output:
+                self.check_simulator()
             raise
         apps = sorted(glob.glob(os.path.join(
             WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
@@ -1644,8 +1646,8 @@ class Rebuild:
             raise BuildFailed(["the build produced no .app bundle"])
         with open(os.path.join(apps[0], "Info.plist"), "rb") as file:
             bundle = plistlib.load(file)["CFBundleIdentifier"]
-        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 120)
-        APP.launched(bundle, self.step("Launching", APP.launching(bundle), 60))
+        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 150)
+        APP.launched(bundle, self.step("Launching", APP.launching(bundle), 90))
         self.built, self.did = commit, "built"
 
     def compile(self, project):

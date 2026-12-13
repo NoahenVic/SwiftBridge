@@ -242,7 +242,7 @@ jobs:
           python3 .github/swiftbridge/sim_runtime.py boot
 
       - name: Install and launch
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: |
           APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP" ]; then
@@ -420,7 +420,7 @@ jobs:
           export STOP_FILE="$RUNNER_TEMP/swiftbridge-stop"
           echo "STOP_FILE=$STOP_FILE" >> "$GITHUB_ENV"
 
-          nohup python3 .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
+          nohup python3 -B .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
           for attempt in $(seq 1 90); do
             if grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
               break

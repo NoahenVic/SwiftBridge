@@ -23,7 +23,7 @@ pub(super) fn check(apple: &Apple, app: &str, version: &str) {
             ui::warn(format!(
                 "Check iPhone Duo screenshots for {locale}. Could not confirm the {missing}."
             ));
-            ui::hint("Use `sb build --device \"iPhone Duo\"` to capture the active display. Check each locale in App Store Connect.");
+            ui::hint("Use `sb build --device \"iPhone Duo\"` to capture the outer display. Check each locale in App Store Connect.");
         }
         Err(_) => ui::warn(
             "Could not verify iPhone Duo screenshots. Check the listing in App Store Connect.",

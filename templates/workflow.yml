@@ -124,7 +124,13 @@ jobs:
           # right after boot. Let the app start before changing the clock.
           python3 .github/swiftbridge/sim_runtime.py status-bar
           mkdir -p out
-          xcrun simctl io "$SIM_UDID" screenshot out/screenshot.png
+          # A fresh Duo has two LCDs. simctl needs an explicit port even
+          # for its primary (outer) display. Older runtimes reject the port.
+          if [ "$SIM_NAME" = "iPhone Duo" ]; then
+            xcrun simctl io "$SIM_UDID" screenshot --display=1 out/screenshot.png
+          else
+            xcrun simctl io "$SIM_UDID" screenshot out/screenshot.png
+          fi
           # A smaller copy as well, which is the one handed to an AI agent.
           sips -s format jpeg -s formatOptions 70 -Z 1400 out/screenshot.png \
             --out out/screenshot.jpg > /dev/null 2>&1 || true

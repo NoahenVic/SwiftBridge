@@ -28,8 +28,9 @@ const ARTIFACT: &str = "swiftbridge-output";
 const CURRENT_WORKFLOW: &str = include_str!("../../templates/workflow.yml");
 pub(super) const RUNTIME_FILE: &str = ".github/swiftbridge/sim_runtime.py";
 pub(super) const RUNTIME: &str = include_str!("../../templates/sim_runtime.py");
-// Only upgrade an exact copy of the previous generated build workflow.
+// Only upgrade exact copies of the previous release or the Xcode 27 preview.
 const V08_WORKFLOW: &str = "e03081063a0d847de24002761fad4c9bfa109ccb71080def45ae8bc4efe6cf95";
+const PREVIEW_WORKFLOW: &str = "3c1dfa65dcf44e8d56f15e0e92a3e839237645a7a71cd174d7018c5526cc9096";
 /// Where that workflow can be read, for copying a step out of it by hand.
 const WORKFLOW_ONLINE: &str =
     "https://github.com/NoahenVic/SwiftBridge/blob/main/templates/workflow.yml";
@@ -203,11 +204,12 @@ fn ensure_workflow(dir: &Path, ipa: bool) -> Result<()> {
         install_runtime(dir)?;
         return Ok(());
     }
-    if format!("{:x}", Sha256::digest(text.as_bytes())) == V08_WORKFLOW {
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    if digest == V08_WORKFLOW || digest == PREVIEW_WORKFLOW {
         check_generated_path(dir, &path)?;
         install_runtime(dir)?;
         fs::write(&path, CURRENT_WORKFLOW)?;
-        ui::info("Updated the generated build workflow to check simulator runtimes and limit boot time.");
+        ui::info("Updated the generated build workflow for simulator runtimes and iPhone Duo screenshots.");
         return Ok(());
     }
     if !ipa || packages_ipa(&text) {

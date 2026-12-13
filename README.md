@@ -420,6 +420,13 @@ for iPhone" step from [the template](templates/workflow.yml) instead.
    signing needed), boots a simulator, launches the app and takes a screenshot.
 4. The CLI shows each step as it completes and downloads the results.
 
+Keep signing files outside the project. Builds and live simulator sessions
+check files on disk, the Git index and the commits that would reach GitHub.
+They stop for `.key`, `.p12`, `.pfx`, `.p8`, `.mobileprovision` and PEM files
+containing private keys. Public PEM certificates are allowed. If SwiftBridge
+names a commit, review that commit before syncing. Deleting the file in a
+later commit leaves the earlier copy in Git history.
+
 ## Live simulator (prototype)
 
 `swiftbridge sim` builds your app, runs it in an iOS Simulator on the runner and

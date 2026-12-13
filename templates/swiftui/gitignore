@@ -5,6 +5,7 @@
 *.p12
 *.pfx
 *.p8
+*.key
 *.mobileprovision
 
 # Xcode (the project is generated from project.yml on the runner)

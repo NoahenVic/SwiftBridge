@@ -203,8 +203,8 @@ fn signing_files_stay_out_of_the_project_and_settings_are_per_app() {
     assert!(Settings::load(&entry).unwrap().unwrap().password.is_none());
 }
 
-#[test]
-fn signs_a_copy_with_a_local_identity_and_preserves_the_bundle_identifier() {
+#[tokio::test]
+async fn signs_a_copy_with_a_local_identity_and_preserves_the_bundle_identifier() {
     let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
     let pkcs8 = key.to_pkcs8_der().unwrap();
     let pair =
@@ -254,7 +254,20 @@ fn signs_a_copy_with_a_local_identity_and_preserves_the_bundle_identifier() {
     assert!(!contains(b"associated-domains"));
     let bundle = apple_codesign_quick::Bundle::open(&app.path).unwrap();
     assert_eq!(bundle.bundle_identifier().unwrap(), BUNDLE);
-    let package = app.package().unwrap();
+    let changed = send_signed(&app, PHONE, async || Ok("another-device".into()), async |_| {
+        panic!("must never upload to a different device")
+    }).await.unwrap_err();
+    assert!(changed.contains("iPhone changed"));
+    let failed = send_signed(&app, PHONE, async || Ok(PHONE.into()), async |_| {
+        Err("cable disconnected".into())
+    }).await.unwrap_err();
+    assert!(failed.contains("cable disconnected"));
+
+    let mut package = Vec::new();
+    send_signed(&app, PHONE, async || Ok("test-device".into()), async |bytes| {
+        package = bytes;
+        Ok(())
+    }).await.unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&package)).unwrap();
     let executable = archive.by_name("Payload/Demo.app/Demo").unwrap();
     assert_eq!(executable.unix_mode().unwrap() & 0o777, 0o755);

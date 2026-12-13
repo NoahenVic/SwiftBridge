@@ -380,8 +380,10 @@ This is for a single iOS app like the SwiftBridge templates, with the
 standard development entitlements. Extensions, Watch apps, App Clips and
 custom capabilities need separate signing work in Xcode. The helper checks
 the files for a match. iOS makes the final decision about their signatures
-and validity. This path has been tested with a sample app and a test
-certificate. It still needs a trial on a real iPhone.
+and validity. Just before transferring the signed app, the helper checks
+that the same phone is still connected. The automated test signs a sample
+app and checks the package with a simulated USB connection. This method
+still needs a trial on a real iPhone.
 
 ### Taking it away
 

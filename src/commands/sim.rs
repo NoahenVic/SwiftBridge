@@ -35,7 +35,8 @@ const SECRET: &str = "SWIFTBRIDGE_SESSION_TOKEN";
 const OPEN_STEP: &str = "Keep session open";
 
 /// Only replace an exact earlier template. The SHA-256 values are for LF
-/// copies from published releases, oldest first (v0.2.0 through v0.8.0).
+/// copies from published releases (v0.2.0 through v0.8.0) and the original
+/// Xcode 27 preview, before window streaming changed.
 const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
     (
         ".github/workflows/swiftbridge-sim.yml",
@@ -55,6 +56,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "1f06701856695fb22caec770db74989919f23963d196b51b69409d88b3173068",
             "c8036119d03682e44a5e030792819361f703d7a477af6e7b4bef8f885120c256",
             "9ab78e5dc3a70ee90b66cc7e37e91482c2a1ef0abc31749dcdc011eb2f430830",
+            "d5ed21bc1d7627d242d5586e136bb90fdab859284fc77cb5e6fc9ffa18f3b853",
         ],
     ),
     (
@@ -64,6 +66,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "cb9d01548e472a22aa51f53e48372f8d6d6cb6c61b7a75f3518da0d3f6647e43",
             "65bec6692b85c6e16d9f436bc2f2ceb88f924d166116272ecebb0ce9b2f045f9",
             "eb4d2b1674cf062298a594bd6803eae8b6f31d2e70f5889bb110db72cc152db7",
+            "66fa0077abdfcb635687650b7864edcb6b654e18c1577ddfd8c2d3dde5a41a95",
         ],
     ),
 ];

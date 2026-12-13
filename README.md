@@ -25,7 +25,8 @@ and brings a screenshot back to your terminal. No Mac required.
 </sub></p>
 
 It runs on your own GitHub account and repository. There is no SwiftBridge
-server, and your code and your GitHub sign-in go to GitHub and nowhere else.
+server. Your source stays on your PC and GitHub. If you choose to publish,
+Xcode sends the signed build to Apple.
 
 Putting an app [on your own iPhone](#on-your-own-iphone) is optional. Sign
 in with your Apple ID and choose a personal or paid team, or use a signing
@@ -37,7 +38,8 @@ and asks first. Automatic signing uses a third-party server during sign-in.
 > An AI agent can use both through the [MCP server](#for-ai-agents-mcp).
 > A build can also bring back an unsigned `.ipa`, and `swiftbridge install`
 > signs it and puts it [on your own iPhone](#on-your-own-iphone) over USB.
-> TestFlight and the App Store are not built yet.
+> [TestFlight and App Store publishing](#testflight-and-the-app-store) is a
+> preview in this checkout. The published v0.8.0 CLI does not include it.
 
 ## Install
 
@@ -152,6 +154,8 @@ The menu is short, and each line opens what belongs to it:
 - **Install on iPhone** lets you choose **Automatic signing** or **Manual
   signing**. It uses the newest `.ipa` a build brought back. If
   there is none, choosing a method starts a build for the iPhone first.
+- **Publish** checks your project, uploads to TestFlight and lets you choose
+  an existing build for App Store review. Public release is a separate choice.
 - **Manage apps** lists the apps you have worked on and any in the folders
   below the current one, so you can carry on with one from any folder. It is
   also where a new app is made: it asks where the app should go, with the
@@ -203,6 +207,13 @@ swiftbridge build
 | `swiftbridge install` | Asks how to sign the newest `.ipa` and puts it [on your own iPhone](#on-your-own-iphone) over USB |
 | `swiftbridge install App.ipa` | The same, for an `.ipa` you name |
 | `swiftbridge install --remove` | Takes the sideload helper away again |
+| `swiftbridge publish` | Opens the [TestFlight and App Store menu](#testflight-and-the-app-store) |
+| `swiftbridge publish check` | Checks the local project and icon offline |
+| `swiftbridge publish setup` | Reuses an iSideload or project ID, or registers a new ID and connects the app |
+| `swiftbridge publish testflight` | Archives, signs and uploads a new iOS build |
+| `swiftbridge publish status` | Shows recent builds and the review state for the current version |
+| `swiftbridge publish appstore` | Selects a build, prepares the version and asks before submitting it for review |
+| `swiftbridge publish release` | Asks Apple to release a version approved for manual release |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project, whether a newer version is out, and Apple's device service if you have the sideload helper |
 | `swiftbridge update` | Installs the newest version; see [Updating](#updating) |
 | `swiftbridge mcp` | Lets an AI agent build and drive the simulator; see [For AI agents](#for-ai-agents-mcp) |
@@ -216,9 +227,9 @@ there: every build and session reports it, and the CLI keeps the latest. The
 choice is saved as `device` in the app's `swiftbridge.toml`. If the Mac does
 not have the one you asked for, it runs its newest iPhone Pro and the CLI says
 so. What the CLI remembers between runs (your apps, where new ones go, the
-simulator list, and whether you agreed to the sideload helper's warnings) is
-one file, `%APPDATA%\SwiftBridge\memory.json`; deleting it only empties
-those lists, and has the warnings shown again.
+simulator list, publishing settings and whether you agreed to the sideload
+helper's warnings) is in `%APPDATA%\SwiftBridge\memory.json`. Deleting it
+clears these settings. It leaves keys in GitHub and on disk in place.
 
 ## The demo app
 
@@ -318,7 +329,8 @@ never retries on a different team.
 
 Automatic signing adds the team ID to the bundle ID. For example, a build
 of `com.example.Demo` on team `TEAM000001` installs as
-`com.example.Demo.TEAM000001`. Use the same team next time to update that
+`com.example.Demo.TEAM000001`. An IPA that already ends in that team's
+suffix keeps it once. Use the same team next time to update that
 copy. Switching teams or using the original ID with manual signing gives
 you a separate app with its own data.
 
@@ -437,6 +449,118 @@ They stop for `.key`, `.p12`, `.pfx`, `.p8`, `.mobileprovision` and PEM files
 containing private keys. Public PEM certificates are allowed. If SwiftBridge
 names a commit, review that commit before syncing. Deleting the file in a
 later commit leaves the earlier copy in Git history.
+
+## TestFlight and the App Store
+
+This preview supports one iOS app in a SwiftBridge `project.yml`. Extensions,
+Watch apps, App Clips and custom entitlements still need Xcode. Use your own
+terminal. Only `publish check` runs in scripts.
+
+In a live test, a developer ran `sb publish testflight` on Windows, then
+installed and tested the app through TestFlight. App Store review submission
+and release still need live testing. The automated tests use local stand-ins
+for Apple and Xcode.
+
+### Connect an app once
+
+1. In `project.yml`, check `PRODUCT_BUNDLE_IDENTIFIER`, `MARKETING_VERSION`
+   and `CURRENT_PROJECT_VERSION`. Leave the team suffix off the project ID.
+   The publishing workflow can use a separate ID for the archive.
+2. In `Sources/<name>/Assets.xcassets/AppIcon.appiconset`, put a 1024 × 1024
+   RGB PNG without transparency. Set `"filename": "AppIcon.png"` on the
+   matching default image in `Contents.json`. Run `sb publish check`.
+   Older projects may be missing upside-down portrait on iPad. If the check
+   flags this, copy the iPad setting it prints into `settings.base` in
+   `project.yml`. This keeps the iPhone orientations unchanged.
+3. Check that your paid team has accepted its agreements. Ask its
+   administrator for a dedicated
+   [App Store Connect team key](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api/)
+   with the permissions needed for your work. Xcode must be allowed to
+   [cloud sign for distribution](https://developer.apple.com/help/account/certificates/cloud-managed-certificates/).
+   Review submission requires App Manager, Admin or Account Holder access.
+   Keep the `AuthKey_….p8` file in a private folder outside the project.
+4. In your app folder, run `sb publish setup`. Enter the Team ID, Issuer ID
+   and path to that file. SwiftBridge reads the Key ID from the filename
+   when it can. Check that the key belongs to the team you entered.
+5. Choose the publishing ID. For example, if the project ID is `com.example.Sky`
+   and the team is `TEAM012345`, you can choose from these options.
+   - **Reuse iSideload ID** appears when Apple confirms that
+     `com.example.Sky.TEAM012345` exists. This keeps the same app identity
+     as the USB install. Choose a separate ID to keep both copies on the phone.
+   - **Use registered project ID** or **Register new project ID** uses
+     `com.example.Sky`. Setup checks whether your team already registered it.
+   - **Enter another bundle ID** checks the exact ID you type.
+6. To [register a new ID](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-bundleids),
+   type `register` followed by the full ID when prompted. Registration
+   requires permission to manage identifiers. The ID stays on the team
+   even if you stop setup. If your key can only read existing app records,
+   ask the team administrator to register the ID first.
+7. If the ID has no app record, [create it in App Store Connect](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
+   under **Apps → + → New App**. Choose **iOS** and the exact ID shown in
+   the terminal. Press Enter in setup to check again. Existing records skip
+   this step.
+8. Check the app, team and publishing ID before typing `setup`. SwiftBridge
+   saves the IDs and key file location locally and writes the selected ID
+   into `.github/workflows/swiftbridge-publish.yml`. Review that file before
+   committing it. Setup leaves customized workflows alone.
+
+Setup leaves `project.yml` and regular USB builds alone. Run `sb publish check`
+to see the saved publishing ID offline. Run setup again to switch IDs.
+After the [first upload](https://developer.apple.com/documentation/xcode/preparing-your-app-for-distribution),
+Apple locks that app record to its bundle ID. Switching to another ID means
+using a different app record.
+
+### Upload and test
+
+Run `sb publish testflight` on the default branch of your app's GitHub
+repository. Review the changes before typing `sync`, or commit and push them
+yourself. The CLI suggests a fresh build number and shows the commit and
+destination before you confirm the upload. It checks the repository ID,
+default branch and commit again before sending a key to GitHub.
+
+**Protect your team key.** Its role applies across the team's apps. Anyone
+able to change workflows on the permitted branch could use it. Use a trusted
+repository, protect the default branch and consider requiring a reviewer
+in [GitHub Environments](https://docs.github.com/en/actions/concepts/workflows-and-actions/deployment-environments).
+
+On the first upload, a separate prompt asks to store the key as an encrypted
+Actions secret, `SWIFTBRIDGE_ASC_<KEY_ID>`, in `swiftbridge-publish`. Creating
+the environment requires repository admin access and a GitHub plan that
+supports environments for this repository. SwiftBridge restricts a new
+environment to the default branch and stops if existing rules allow other
+refs. It passes the key to `gh secret set` over standard input. The secret
+stays in **Settings → Environments** until you remove it. Remove old keys
+there and revoke them in App Store Connect when you rotate them.
+
+The [workflow](templates/publish.yml) uses two GitHub-hosted Macs. The
+first archives the app without the key. GitHub keeps the archive as a
+workflow artifact for one day. The second checks the bundle ID, platform,
+version and build number, then uses Xcode to sign and upload. If the run
+needs approval, open the run link. Uploads use GitHub Actions minutes.
+
+`sb publish testflight --build 12 --group "Team"` requests build 12 and adds
+it to an existing internal group after processing. Both options are optional.
+Groups with automatic distribution may receive builds automatically.
+If processing takes over 15 minutes, check `sb publish status` before
+retrying. Handle export compliance, external invitations and any
+[TestFlight review](https://developer.apple.com/testflight/) in App Store Connect.
+
+### Submit an existing build and release it
+
+1. Run `sb publish appstore --build 12 --prepare-only` to create or update the
+   iOS version, select build 12 and set **Manual** release. Omit `--build`
+   to choose a processed, eligible build from the list. Internal-only builds
+   cannot go to App Review.
+2. Complete screenshots, store text, privacy, pricing, availability, export
+   compliance and review details in [App Store Connect](https://appstoreconnect.apple.com/apps).
+3. Run `sb publish appstore`. Check the build and type the requested
+   confirmation to submit it. SwiftBridge checks for unrelated items in the
+   review draft. A failed request can leave a draft, so inspect it before
+   retrying. This step uses the local key and costs no Mac build minutes.
+4. Check `sb publish status`. Once Apple says **Pending Developer Release**,
+   use `sb publish release` to request public availability. It asks for the
+   bundle ID, version and build number together and checks them again.
+   Submission and approval alone leave this version unreleased.
 
 ## Live simulator (prototype)
 

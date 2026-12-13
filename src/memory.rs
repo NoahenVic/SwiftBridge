@@ -49,6 +49,9 @@ pub struct Memory {
     pub sideload_notice: u32,
     /// Manual signing with local files has its own notice.
     pub developer_notice: u32,
+    /// Publishing settings by project folder. Never contains private key data.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub publishing: std::collections::BTreeMap<PathBuf, Value>,
     /// Whatever else the file holds: entries from a newer version of the
     /// program, kept so that this one does not drop them.
     #[serde(flatten)]

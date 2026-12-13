@@ -40,12 +40,51 @@ pub enum Command {
     Device(DeviceArgs),
     /// Put an app on your own iPhone, over USB (an optional part, asks first)
     Install(InstallArgs),
+    /// Upload to TestFlight or submit an existing build for App Store review
+    Publish(PublishArgs),
     /// Check that this machine is ready
     Doctor,
     /// Install the newest version of SwiftBridge
     Update(UpdateArgs),
     /// Let an AI agent build and drive the simulator (an MCP server)
     Mcp,
+}
+
+#[derive(Args, Default)]
+pub struct PublishArgs {
+    #[command(subcommand)]
+    pub action: Option<PublishAction>,
+}
+
+#[derive(Subcommand)]
+pub enum PublishAction {
+    /// Check the project and app icon offline without changing anything
+    Check,
+    /// Reuse an iSideload or project ID, or register a new ID and connect the app
+    Setup,
+    /// Show recent iOS builds and the App Store review state
+    Status,
+    /// Build a release on GitHub, sign it with Xcode and upload it to Apple
+    Testflight {
+        /// Override the suggested build number
+        #[arg(long, value_name = "NUMBER")]
+        build: Option<String>,
+        /// Add the processed build to an existing internal TestFlight group
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+    },
+    /// Choose an uploaded build and submit it for review with manual release
+    #[command(alias = "app-store")]
+    Appstore {
+        /// Select an existing build of this app version
+        #[arg(long, value_name = "NUMBER")]
+        build: Option<String>,
+        /// Attach the build and stop before sending anything to App Review
+        #[arg(long)]
+        prepare_only: bool,
+    },
+    /// Request public release of an approved iOS version after confirmation
+    Release,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

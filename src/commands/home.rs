@@ -8,7 +8,7 @@
 
 use crate::cli::{BuildArgs, CreateArgs, Signing, SimArgs, UpdateArgs};
 use crate::commands::update::{self, Version};
-use crate::commands::{build, create, device, doctor, install, sim};
+use crate::commands::{build, create, device, doctor, install, publish, sim};
 use crate::config::{self, Config};
 use crate::mascot::{self, Actor, Mood};
 use crate::memory::{self, KnownApp};
@@ -40,6 +40,7 @@ enum Action {
     /// Choose how to sign before starting a build or fetching the helper.
     InstallOptions,
     Install(Signing),
+    Publish,
     Screenshot(PathBuf),
     /// Opens the list for the simulator.
     Simulators,
@@ -150,6 +151,7 @@ pub fn run() -> Result<()> {
             })
             .map(|_| Mood::Calm),
             Action::Install(method) => install::from_menu(&dir, ipa.map(|(_, path)| path), method),
+            Action::Publish => publish::run(Default::default()).map(|_| Mood::Calm),
             Action::Screenshot(path) => {
                 build::open_file(&path);
                 println!();
@@ -245,6 +247,7 @@ fn main_menu(
             None => format!("Build {name} for your iPhone, then put it on over USB"),
         };
         items.push(item("Install on iPhone", about, Action::InstallOptions));
+        items.push(item("Publish", "TestFlight and App Store review", Action::Publish));
     }
     let apps = match (app.is_some(), others.is_empty()) {
         (true, true) => "Create another app, or open one from another folder".to_string(),
@@ -703,7 +706,7 @@ mod tests {
         let with_app = main_menu(Some(&app()), None, &[], None);
         assert_eq!(
             names(&with_app),
-            ["Build", "Simulator", "Install on iPhone", "Manage apps", "Check setup", "Quit"]
+            ["Build", "Simulator", "Install on iPhone", "Publish", "Manage apps", "Check setup", "Quit"]
         );
         assert!(!with_app.inner);
 

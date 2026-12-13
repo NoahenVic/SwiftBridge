@@ -1230,6 +1230,7 @@ dependencies = [
  "dialoguer",
  "getrandom 0.2.17",
  "indicatif",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1238,6 +1239,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

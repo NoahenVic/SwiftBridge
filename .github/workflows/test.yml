@@ -125,3 +125,6 @@ jobs:
       # The session's tries for a tunnel, against a stand-in that refuses.
       - name: Check the tunnel's tries
         run: python3 tests/tunnel_tries_check.py templates/sim.yml
+
+      - name: Check the publishing workflow with local stand-ins
+        run: python3 tests/publish_check.py templates/publish.yml

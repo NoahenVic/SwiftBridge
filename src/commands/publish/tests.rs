@@ -1,0 +1,621 @@
+//! Exercise the real HTTP client and request payloads with short-lived
+//! generated test keys. There is no runtime switch for the Apple hostname.
+use super::*;
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{self, EcdsaKeyPair, KeyPair},
+};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tiny_http::{Response, Server};
+
+struct Call {
+    method: String,
+    url: String,
+    body: Value,
+}
+
+fn account() -> Account {
+    Account {
+        app_id: "123".into(),
+        project_bundle: None,
+        bundle: "be.demo.App".into(),
+        team: "TEAM012345".into(),
+        issuer: "12345678-4321-1234-9876-123456789012".into(),
+        key_id: "KEY1234567".into(),
+        key_path: PathBuf::from("AuthKey_KEY1234567.p8"),
+    }
+}
+
+fn server(replies: Vec<(u16, Value)>) -> (Apple, std::thread::JoinHandle<Vec<Call>>) {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let rng = SystemRandom::new();
+    let algorithm = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+    let der = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(algorithm, der.as_ref(), &rng).unwrap();
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\r\n{}\r\n-----END PRIVATE KEY-----\r\n",
+        STANDARD.encode(der.as_ref())
+    );
+    let mut apple = Apple::new(&account(), &pem).unwrap();
+    apple.server = format!("http://{}", server.server_addr());
+    let worker = std::thread::spawn(move || {
+        let mut calls = Vec::new();
+        for (code, body) in replies {
+            let mut r = server
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .expect("expected an Apple API request");
+            let auth = r
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .unwrap()
+                .value
+                .to_string();
+            let token = auth.strip_prefix("Bearer ").unwrap();
+            let (message, sig) = token.rsplit_once('.').unwrap();
+            signature::UnparsedPublicKey::new(
+                &signature::ECDSA_P256_SHA256_FIXED,
+                key.public_key().as_ref(),
+            )
+            .verify(message.as_bytes(), &URL_SAFE_NO_PAD.decode(sig).unwrap())
+            .unwrap();
+            let decode = |s: &str| {
+                serde_json::from_slice::<Value>(&URL_SAFE_NO_PAD.decode(s).unwrap()).unwrap()
+            };
+            let (header, claims) = message.split_once('.').unwrap();
+            assert_eq!(
+                decode(header),
+                json!({"alg":"ES256","typ":"JWT","kid":account().key_id})
+            );
+            let claims = decode(claims);
+            assert_eq!(claims["aud"], "appstoreconnect-v1");
+            assert_eq!(claims["iss"], account().issuer);
+            assert_eq!(
+                claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(),
+                600
+            );
+            let mut raw = String::new();
+            r.as_reader().read_to_string(&mut raw).unwrap();
+            assert!(!raw.contains("PRIVATE KEY") && !raw.contains(token));
+            calls.push(Call {
+                method: r.method().to_string(),
+                url: r.url().to_owned(),
+                body: if raw.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&raw).unwrap()
+                },
+            });
+            let reply = if code == 204 {
+                String::new()
+            } else {
+                body.to_string()
+            };
+            r.respond(Response::from_string(reply).with_status_code(code))
+                .unwrap();
+        }
+        calls
+    });
+    (apple, worker)
+}
+
+fn selected() -> builds::Build {
+    builds::Build {
+        id: "b-7".into(),
+        number: "7".into(),
+        processing: "VALID".into(),
+        expired: false,
+        eligible: true,
+        beta: "READY_FOR_BETA_TESTING".into(),
+    }
+}
+
+fn version(build: &str) -> Value {
+    json!({"data":[{"type":"appStoreVersions","id":"v-1",
+        "attributes":{"versionString":"1.0","appVersionState":"PREPARE_FOR_SUBMISSION","platform":"IOS","releaseType":"MANUAL"},
+        "relationships":{"build":{"data":{"type":"builds","id":build}}}}]})
+}
+
+#[test]
+fn release_requires_approval_explicit_consent_and_an_unchanged_build() {
+    let project = Project {
+        name: "Demo".into(),
+        scheme: "Demo".into(),
+        bundle: account().bundle,
+        version: "1.0".into(),
+        build: "1".into(),
+    };
+    let mut approved = version("b-7");
+    approved["data"][0]["attributes"]["appVersionState"] = json!("PENDING_DEVELOPER_RELEASE");
+    approved["included"] = json!([{"type":"builds","id":"b-7","attributes":{"version":"7"}}]);
+    let (api, calls) = server(vec![(200, version("b-7"))]);
+    assert!(review::release(&api, &account(), &project, |_| panic!("not approved")).is_err());
+    assert_eq!(calls.join().unwrap().len(), 1);
+    let (api, calls) = server(vec![(200, approved.clone())]);
+    review::release(&api, &account(), &project, |_| Ok(false)).unwrap();
+    assert_eq!(calls.join().unwrap().len(), 1);
+    let (api, calls) = server(vec![(200, approved.clone()), (200, version("b-8"))]);
+    assert!(review::release(&api, &account(), &project, |_| Ok(true)).is_err());
+    assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+    let (api, calls) = server(vec![
+        (200, approved.clone()),
+        (200, approved),
+        (
+            201,
+            json!({"data":{"type":"appStoreVersionReleaseRequests","id":"rr-1"}}),
+        ),
+    ]);
+    review::release(&api, &account(), &project, |phrase| {
+        assert_eq!(phrase, "release be.demo.App 1.0 7");
+        Ok(true)
+    })
+    .unwrap();
+    let calls = calls.join().unwrap();
+    assert_eq!(calls[2].method, "POST");
+    assert_eq!(calls[2].url, "/v1/appStoreVersionReleaseRequests");
+    assert_eq!(
+        calls[2].body["data"]["relationships"]["appStoreVersion"]["data"]["id"],
+        "v-1"
+    );
+}
+
+fn draft() -> Value {
+    json!({"data":[{"type":"reviewSubmissions","id":"r-1","attributes":{"platform":"IOS","state":"READY_FOR_REVIEW"}}]})
+}
+
+fn items() -> Value {
+    json!({"data":[{"type":"reviewSubmissionItems","id":"i-1","attributes":{"state":"READY_FOR_REVIEW"},
+        "relationships":{"appStoreVersion":{"data":{"type":"appStoreVersions","id":"v-1"}}}}]})
+}
+
+fn registration(bundle: &str) -> Value {
+    json!({"type":"bundleIds", "id":"A1BCD12345",
+        "attributes":{"identifier":bundle,"platform":"UNIVERSAL"}})
+}
+
+fn app_record(bundle: &str) -> Value {
+    json!({"data":[{"type":"apps","id":"123","attributes":{"bundleId":bundle,"name":"Demo"}}]})
+}
+
+#[test]
+fn setup_offers_the_team_id_and_connects_without_registering_it_again() {
+    let usb = "be.demo.App.TEAM012345";
+    let a = account();
+    let (api, calls) = server(vec![
+        (200, json!({"data":[registration(usb)]})),
+        (200, app_record(usb)),
+    ]);
+    let options = identifiers::discover(&api, &a.bundle, &a.team, None).unwrap();
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].bundle, usb);
+    assert!(options[0].registered);
+    assert_eq!(options[1].bundle, a.bundle);
+    assert!(!options[1].registered);
+    let record = identifiers::connect(
+        &api,
+        &a,
+        &options[0],
+        "Demo",
+        |_| panic!("unexpected registration"),
+        || panic!("existing app"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(record, ("123".to_owned(), "Demo".to_owned()));
+    let calls = calls.join().unwrap();
+    assert!(calls.iter().all(|c| c.method == "GET"));
+    assert!(calls[0].url.starts_with("/v1/bundleIds?") && calls[0].url.contains(usb));
+    assert!(calls[1].url.starts_with("/v1/apps?") && calls[1].url.contains(usb));
+}
+
+#[test]
+fn existing_project_ids_and_already_suffixed_ids_are_never_duplicated() {
+    let usb = "be.demo.App.TEAM012345";
+    for bundle in ["be.demo.App", usb] {
+        let (api, calls) = server(vec![(200, json!({"data":[registration(bundle)]}))]);
+        let options = identifiers::discover(&api, bundle, "TEAM012345", Some(bundle)).unwrap();
+        assert_eq!(
+            options,
+            [identifiers::Choice {
+                bundle: bundle.into(),
+                registered: true
+            }]
+        );
+        assert!(!calls.join().unwrap()[0]
+            .url
+            .contains("TEAM012345.TEAM012345"));
+    }
+    for bad in [
+        "be.app.*",
+        "not.valid\ninput",
+        "be.demo.App.TEAM012345.TEAM012345",
+    ] {
+        assert!(identifiers::validate(bad, "TEAM012345").is_err());
+    }
+}
+
+#[test]
+fn setup_only_creates_the_chosen_id_once_and_waits_for_the_matching_app_record() {
+    let a = account();
+    let empty = json!({"data":[]});
+    let (api, calls) = server(vec![
+        (200, empty.clone()),
+        (200, empty.clone()),
+        (200, empty.clone()),
+        (201, json!({"data":registration(&a.bundle)})),
+        (200, empty),
+        (200, app_record(&a.bundle)),
+    ]);
+    let options = identifiers::discover(&api, &a.bundle, &a.team, None).unwrap();
+    assert_eq!(options.len(), 1);
+    assert!(!options[0].registered);
+    let mut retries = 0;
+    let record = identifiers::connect(
+        &api,
+        &a,
+        &options[0],
+        "Demo",
+        |phrase| {
+            assert_eq!(phrase, "register be.demo.App");
+            Ok(true)
+        },
+        || {
+            retries += 1;
+            Ok(true)
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(retries, 2);
+    assert_eq!(record.0, "123");
+    let calls = calls.join().unwrap();
+    let writes: Vec<_> = calls.iter().filter(|c| c.method != "GET").collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].method, "POST");
+    assert_eq!(writes[0].url, "/v1/bundleIds");
+    assert_eq!(
+        writes[0].body,
+        json!({"data":{"type":"bundleIds",
+        "attributes":{"name":"SwiftBridge Demo", "identifier":"be.demo.App", "platform":"IOS"}}})
+    );
+}
+
+#[test]
+fn cancelling_or_a_changed_registration_never_sends_a_write() {
+    let a = account();
+    let empty = json!({"data":[]});
+    let choice = identifiers::Choice {
+        bundle: a.bundle.clone(),
+        registered: false,
+    };
+    let (api, calls) = server(vec![(200, empty.clone())]);
+    let result =
+        identifiers::connect(&api, &a, &choice, "Demo", |_| Ok(false), || panic!()).unwrap();
+    assert!(result.is_none());
+    assert_eq!(calls.join().unwrap()[0].method, "GET");
+    let (api, calls) = server(vec![
+        (200, empty.clone()),
+        (200, json!({"data":[registration(&a.bundle)]})),
+    ]);
+    assert!(identifiers::connect(&api, &a, &choice, "Demo", |_| Ok(true), || panic!()).is_err());
+    assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+    let choice = identifiers::Choice {
+        registered: true,
+        ..choice
+    };
+    let (api, calls) = server(vec![(200, empty)]);
+    let stopped =
+        identifiers::connect(&api, &a, &choice, "Demo", |_| panic!(), || Ok(false)).unwrap();
+    assert!(stopped.is_none());
+    assert_eq!(calls.join().unwrap()[0].method, "GET");
+}
+
+#[test]
+fn malformed_results_and_a_registration_conflict_do_not_connect_a_different_app() {
+    let a = account();
+    let mut mac = registration(&a.bundle);
+    mac["attributes"]["platform"] = json!("MAC_OS");
+    for registry in [
+        json!({"data":[registration("be.demo.App.OTHER12345")]}),
+        json!({"data":[registration(&a.bundle),registration(&a.bundle)]}),
+        json!({"data":[mac]}),
+        json!({"data":[],"links":{"next":"more"}}),
+    ] {
+        let (api, calls) = server(vec![(200, registry)]);
+        assert!(identifiers::discover(&api, &a.bundle, &a.team, None).is_err());
+        assert_eq!(calls.join().unwrap().len(), 1);
+    }
+    let choice = identifiers::Choice {
+        bundle: a.bundle.clone(),
+        registered: false,
+    };
+    for response in [
+        (409, json!({"errors":[{"detail":"Unavailable"}]})),
+        (201, json!({"data":registration("be.other.App")})),
+    ] {
+        let (api, calls) = server(vec![
+            (200, json!({"data":[]})),
+            (200, json!({"data":[]})),
+            response,
+        ]);
+        assert!(
+            identifiers::connect(&api, &a, &choice, "Demo", |_| Ok(true), || panic!()).is_err()
+        );
+        assert_eq!(
+            calls
+                .join()
+                .unwrap()
+                .iter()
+                .filter(|c| c.method == "POST")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn limited_keys_can_connect_an_existing_app_without_registering_anything() {
+    let a = account();
+    let (api, calls) = server(vec![
+        (403, json!({"errors":[{"detail":"Denied"}]})),
+        (200, json!({"data":[]})),
+        (200, app_record(&a.bundle)),
+    ]);
+    let options = identifiers::discover(&api, &a.bundle, &a.team, None).unwrap();
+    assert_eq!(
+        options,
+        [identifiers::Choice {
+            bundle: a.bundle,
+            registered: true
+        }]
+    );
+    assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+}
+
+#[test]
+fn saved_publishing_id_reaches_the_archive_and_keeps_the_project_identity_guard() {
+    let mut a = account();
+    let mut project = Project {
+        name: "Demo".into(),
+        scheme: "Demo".into(),
+        bundle: a.bundle.clone(),
+        version: "1.0".into(),
+        build: "1".into(),
+    };
+    let old = serde_json::to_value(&a).unwrap();
+    assert!(old.get("project_bundle").is_none());
+    assert_eq!(
+        Account::restore(&old, &project).unwrap().bundle,
+        project.bundle
+    );
+    a.project_bundle = Some(project.bundle.clone());
+    a.bundle = "be.demo.App.TEAM012345".into();
+    let saved = serde_json::to_value(&a).unwrap();
+    let restored = Account::restore(&saved, &project).unwrap();
+    let inputs = github::upload_inputs(&project, &restored, "abc", "17");
+    assert!(inputs.contains(&"bundle_id=be.demo.App.TEAM012345".to_string()));
+    assert!(inputs.contains(&"project_bundle_id=be.demo.App".to_string()));
+    assert_eq!(project.bundle, "be.demo.App");
+    project.bundle = "be.other.App".into();
+    assert!(Account::restore(&saved, &project).is_err());
+    assert!(Account::restore(&old, &project).is_err());
+}
+
+#[test]
+fn matches_the_exact_app_and_shows_actionable_permission_errors() {
+    let (api, calls) = server(vec![
+        (
+            200,
+            json!({"data":[{"type":"apps","id":"123","attributes":{"name":"Demo","bundleId":"be.demo.App"}}]}),
+        ),
+        (
+            200,
+            json!({"data":[{"type":"apps","id":"123","attributes":{"bundleId":"be.demo.App.TEAM012345"}}]}),
+        ),
+        (403, json!({"errors":[{"detail":"Access denied"}]})),
+    ]);
+    assert_eq!(
+        api.app("be.demo.App").unwrap(),
+        ("123".into(), "Demo".into())
+    );
+    assert!(api.app("be.demo.App").is_err());
+    let msg = ui::plain(&api.app("be.demo.App").unwrap_err());
+    assert!(
+        msg.contains("403") && msg.contains("Access denied"),
+        "{msg}"
+    );
+    let calls = calls.join().unwrap();
+    assert!(calls.iter().all(|c| c.method == "GET"
+        && c.url.starts_with("/v1/apps?")
+        && c.url.contains("be.demo.App")));
+}
+
+#[test]
+fn filters_ios_builds_and_delivers_only_to_an_internal_group() {
+    let (api, calls) = server(vec![
+        (
+            200,
+            json!({"data":[{"type":"builds","id":"b-7","attributes":{"version":"7","expired":false,"processingState":"VALID","buildAudienceType":"APP_STORE_ELIGIBLE"},
+            "relationships":{"buildBetaDetail":{"data":{"type":"buildBetaDetails","id":"d-7"}}}}],
+            "included":[{"type":"buildBetaDetails","id":"d-7","attributes":{"internalBuildState":"READY_FOR_BETA_TESTING"}}]}),
+        ),
+        (
+            200,
+            json!({"data":[{"type":"betaGroups","id":"g-1","attributes":{"name":"Team","isInternalGroup":false}}]}),
+        ),
+        (
+            200,
+            json!({"data":[{"type":"betaGroups","id":"g-2","attributes":{"name":"Team","isInternalGroup":true}}]}),
+        ),
+        (204, Value::Null),
+    ]);
+    let builds = builds::list(&api, "123", "1.0", Some("7")).unwrap();
+    assert!(builds[0].reviewable());
+    assert!(builds::internal_group(&api, "123", "Team").is_err());
+    let (group, automatic) = builds::internal_group(&api, "123", "Team").unwrap();
+    assert!(!automatic);
+    builds::distribute(&api, &group, &builds[0]).unwrap();
+    let calls = calls.join().unwrap();
+    assert!(
+        calls[0].url.contains("IOS")
+            && calls[0].url.contains("1.0")
+            && calls[0].url.contains("123")
+    );
+    assert_eq!(calls[3].method, "POST");
+    assert_eq!(calls[3].url, "/v1/betaGroups/g-2/relationships/builds");
+    assert_eq!(
+        calls[3].body,
+        json!({"data":[{"type":"builds","id":"b-7"}]})
+    );
+}
+
+#[test]
+fn preparing_a_version_is_manual_and_separate_from_review() {
+    let saved = json!({"data":{"type":"appStoreVersions","id":"v-1"}});
+    let (api, calls) = server(vec![
+        (201, saved.clone()),
+        (200, version("b-6")),
+        (200, saved),
+    ]);
+    assert_eq!(
+        review::prepare(&api, "123", "1.0", &selected(), None).unwrap(),
+        "v-1"
+    );
+    let existing = review::version(&api, "123", "1.0").unwrap();
+    review::prepare(&api, "123", "1.0", &selected(), existing.as_ref()).unwrap();
+    let calls = calls.join().unwrap();
+    assert_eq!(calls[0].url, "/v1/appStoreVersions");
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(
+        calls[0].body["data"]["relationships"]["app"]["data"]["id"],
+        "123"
+    );
+    assert_eq!(calls[2].url, "/v1/appStoreVersions/v-1");
+    assert_eq!(calls[2].method, "PATCH");
+    for i in [0, 2] {
+        let data = &calls[i].body["data"];
+        assert_eq!(data["attributes"]["releaseType"], "MANUAL");
+        assert_eq!(data["relationships"]["build"]["data"]["id"], "b-7");
+    }
+}
+
+#[test]
+fn submits_only_the_selected_version_and_can_resume_a_matching_draft() {
+    for resume in [false, true] {
+        let mut replies = vec![(200, version("b-7"))];
+        if resume {
+            replies.extend([(200, draft()), (200, items())]);
+        } else {
+            replies.extend([
+                (200, json!({"data":[]})),
+                (201, json!({"data":{"type":"reviewSubmissions","id":"r-1"}})),
+                (
+                    201,
+                    json!({"data":{"type":"reviewSubmissionItems","id":"i-1"}}),
+                ),
+            ]);
+        }
+        replies.extend([
+            (200, version("b-7")),
+            (200, items()),
+            (
+                200,
+                json!({"data":{
+            "type":"reviewSubmissions","id":"r-1","attributes":{"state":"WAITING_FOR_REVIEW"}}}),
+            ),
+        ]);
+        let (api, calls) = server(replies);
+        assert_eq!(
+            review::submit(&api, "123", "1.0", "v-1", &selected()).unwrap(),
+            "WAITING_FOR_REVIEW"
+        );
+        let calls = calls.join().unwrap();
+        if resume {
+            assert!(!calls.iter().any(|c| c.method == "POST"));
+        } else {
+            assert_eq!(calls[2].url, "/v1/reviewSubmissions");
+            assert_eq!(calls[2].body["data"]["attributes"]["platform"], "IOS");
+            assert_eq!(calls[3].url, "/v1/reviewSubmissionItems");
+            assert_eq!(
+                calls[3].body["data"]["relationships"]["appStoreVersion"]["data"]["id"],
+                "v-1"
+            );
+        }
+        let last = calls.last().unwrap();
+        assert_eq!(last.method, "PATCH");
+        assert_eq!(last.url, "/v1/reviewSubmissions/r-1");
+        assert_eq!(last.body["data"]["attributes"], json!({"submitted":true}));
+    }
+}
+
+#[test]
+fn never_submits_unrelated_items_or_a_changed_build() {
+    let mut unrelated = items();
+    unrelated["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"reviewSubmissionItems","id":"other"}));
+    for replies in [
+        vec![(200, version("other"))],
+        vec![
+            (200, version("b-7")),
+            (200, draft()),
+            (200, unrelated.clone()),
+        ],
+        vec![
+            (200, version("b-7")),
+            (200, draft()),
+            (200, items()),
+            (200, version("other")),
+        ],
+        vec![
+            (200, version("b-7")),
+            (200, draft()),
+            (200, items()),
+            (200, version("b-7")),
+            (200, unrelated),
+        ],
+    ] {
+        let (api, calls) = server(replies);
+        assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
+        assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+    }
+}
+
+#[test]
+fn malformed_or_in_project_keys_are_refused_and_settings_hold_only_the_path() {
+    let dir = std::env::temp_dir().join(format!("sb-publish-key-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut account = account();
+    account.key_path = dir.join("AuthKey_KEY1234567.p8");
+    fs::write(&account.key_path, "dummy placeholder").unwrap();
+    assert!(account.key(&dir).is_err());
+    assert!(Apple::new(&account, "dummy placeholder").is_err());
+    let saved = serde_json::to_string(&account).unwrap();
+    assert!(!saved.contains("dummy placeholder"));
+    assert!(valid_issuer(&account.issuer) && valid_id(&account.key_id));
+    assert!(!valid_issuer("anything") && !valid_id("KEY1234\n67"));
+    assert!(!github::workflow_ready(&dir, &account.bundle).unwrap());
+    github::install_workflow(&dir, &account.bundle).unwrap();
+    assert!(github::workflow_ready(&dir, &account.bundle).unwrap());
+    let path = dir.join(".github/workflows/swiftbridge-publish.yml");
+    let updated = "be.demo.App.TEAM012345";
+    assert!(!github::workflow_ready(&dir, updated).unwrap());
+    github::install_workflow(&dir, updated).unwrap();
+    assert!(github::workflow_ready(&dir, updated).unwrap());
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains(&format!("EXPECTED_BUNDLE: \"{updated}\"")));
+    assert!(github::install_workflow(&dir, "bad\nbundle").is_err());
+    assert!(github::workflow_ready(&dir, updated).unwrap());
+    fs::write(&path, "user edits").unwrap();
+    assert!(github::install_workflow(&dir, &account.bundle).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "user edits");
+    fs::remove_dir_all(dir).unwrap();
+}

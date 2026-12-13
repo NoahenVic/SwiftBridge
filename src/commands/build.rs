@@ -839,7 +839,7 @@ pub(crate) fn open(target: &std::ffi::OsStr) {
 }
 
 /// Fetches the log of the steps that failed. Empty when it cannot be read.
-fn failed_log(slug: &str, run: &Run) -> String {
+pub(crate) fn failed_log(slug: &str, run: &Run) -> String {
     // The log can take a few seconds to become available after the job ends.
     for attempt in 0..4 {
         if attempt > 0 {

@@ -84,6 +84,7 @@ pub fn run() -> Result<()> {
         match Config::load(&dir) {
             Ok(cfg) => {
                 ui::ok(format!("{} is valid ({})", config::FILE, cfg.app.name));
+                super::build::check_runner(&cfg.build.runner);
 
                 if dir.join(".github/workflows/swiftbridge.yml").exists() {
                     ui::ok("Build workflow is in place");

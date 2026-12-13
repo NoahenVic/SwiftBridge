@@ -48,6 +48,12 @@ pub(crate) enum Watched {
     Reached,
 }
 
+pub(super) fn check_runner(runner: &str) {
+    if matches!(runner, "macos-15" | "macos-15-large" | "macos-15-xlarge" | "macos-15-intel") {
+        ui::warn(format!("GitHub plans to retire {runner}. For Xcode 27, set runner = \"xcode-27\" under [build] in swiftbridge.toml."));
+    }
+}
+
 pub fn run(args: BuildArgs) -> Result<()> {
     let dir = std::env::current_dir().context("cannot read the current folder")?;
     let cfg = Config::load(&dir)?;
@@ -68,6 +74,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
     };
     ui::title("build", &what);
     println!();
+    check_runner(&cfg.build.runner);
 
     if !dir.join(".github/workflows").join(WORKFLOW).exists() {
         return Err(ui::hinted(
@@ -152,21 +159,36 @@ fn packages_ipa(workflow: &str) -> bool {
     workflow.lines().any(|line| line.trim() == "ipa:")
 }
 
-fn install_runtime(dir: &Path) -> Result<()> {
-    let path = dir.join(RUNTIME_FILE);
-    let parent = path.parent().unwrap();
-    fs::create_dir_all(parent)?;
-    anyhow::ensure!(parent.canonicalize()?.starts_with(dir.canonicalize()?),
-        "Keep the simulator helper inside the project.");
-    if path.try_exists()? {
-        anyhow::ensure!(path.symlink_metadata()?.is_file()
-            && fs::read_to_string(&path)?.replace("\r\n", "\n") == RUNTIME,
-            "Review your changes to {RUNTIME_FILE} before updating the build workflow.");
-    } else {
-        use std::io::Write;
-        fs::OpenOptions::new().create_new(true).write(true).open(path)?.write_all(RUNTIME.as_bytes())?;
+// Check the nearest existing parent before creating a folder under .github.
+pub(super) fn check_generated_path(dir: &Path, path: &Path) -> Result<()> {
+    let root = dir.canonicalize()?;
+    for candidate in path.ancestors() {
+        match candidate.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            result => {
+                let meta = result?;
+                let expected = if candidate == path { meta.is_file() } else { meta.is_dir() };
+                anyhow::ensure!(expected && candidate.canonicalize()?.starts_with(&root),
+                    "Keep SwiftBridge workflow files inside the project. Check {}.", candidate.display());
+                return Ok(());
+            }
+        }
     }
-    Ok(())
+    bail!("Cannot find the project folder.")
+}
+
+pub(super) fn install_runtime(dir: &Path) -> Result<bool> {
+    use std::io::Write;
+    let path = dir.join(RUNTIME_FILE);
+    check_generated_path(dir, &path)?;
+    if path.try_exists()? {
+        anyhow::ensure!(fs::read_to_string(&path)?.replace("\r\n", "\n") == RUNTIME,
+            "Review your changes to {RUNTIME_FILE} before updating the build workflow.");
+        return Ok(false);
+    }
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::OpenOptions::new().create_new(true).write(true).open(path)?.write_all(RUNTIME.as_bytes())?;
+    Ok(true)
 }
 
 /// Refresh generated projects before showing the changes to sync. Customized
@@ -174,13 +196,15 @@ fn install_runtime(dir: &Path) -> Result<()> {
 fn ensure_workflow(dir: &Path, ipa: bool) -> Result<()> {
     use sha2::{Digest, Sha256};
     let path = dir.join(".github/workflows").join(WORKFLOW);
-    let text = fs::read_to_string(&path).context("cannot read the build workflow")?.replace("\r\n", "\n");
+    let text = fs::read_to_string(&path)
+        .context("cannot read the build workflow")?
+        .replace("\r\n", "\n");
     if text == CURRENT_WORKFLOW {
-        return install_runtime(dir);
+        install_runtime(dir)?;
+        return Ok(());
     }
     if format!("{:x}", Sha256::digest(text.as_bytes())) == V08_WORKFLOW {
-        anyhow::ensure!(path.symlink_metadata()?.is_file() && path.canonicalize()?.starts_with(dir.canonicalize()?),
-            "Keep the build workflow inside the project.");
+        check_generated_path(dir, &path)?;
         install_runtime(dir)?;
         fs::write(&path, CURRENT_WORKFLOW)?;
         ui::info("Updated the generated build workflow to check simulator runtimes and limit boot time.");
@@ -211,6 +235,7 @@ fn ensure_workflow(dir: &Path, ipa: bool) -> Result<()> {
     if choice != 0 {
         bail!("cancelled before changing the build workflow");
     }
+    check_generated_path(dir, &path)?;
     install_runtime(dir)?;
     // Shell on the runner needs Unix line endings.
     fs::write(&path, CURRENT_WORKFLOW.replace("\r\n", "\n"))
@@ -960,6 +985,22 @@ fn failure_report(log: &str) -> (Vec<String>, usize) {
         .filter(|line| !line.trim().is_empty())
         .collect();
 
+    // Xcode also prints "error:" for a destination it can no longer see.
+    // Keep that separate from the count of errors in the user's source.
+    if let Some(reason) = lines.iter().find(|line| {
+        line.starts_with("error: Simulator on the Mac:")
+            || line.starts_with("xcodebuild: error: Unable to find a device matching the provided destination")
+            || line.starts_with("xcodebuild: error: Unable to find a destination matching the provided destination")
+            || line.starts_with("xcodebuild: error: Timed out waiting for all destinations")
+    }) {
+        return (vec![
+            String::new(),
+            format!("  {}", style("Simulator on the Mac").bold()),
+            ui::fail_line(reason.trim_start_matches("error: Simulator on the Mac: ")),
+            "    Check the device and runtime on the runner, or retry on a fresh Mac.".into(),
+        ], 0);
+    }
+
     let mut errors: Vec<&str> = Vec::new();
     for line in &lines {
         let is_error = line.contains(": error: ") || line.starts_with("error: ");
@@ -1124,6 +1165,39 @@ mod tests {
         let over_midnight =
             seconds_between(Some("2026-12-31T23:59:50Z"), Some("2027-01-01T00:00:05Z"));
         assert_eq!(over_midnight, Some(15));
+    }
+
+    #[test]
+    fn runtime_failures_are_distinct_from_swift_errors() {
+        for line in [
+            "error: Simulator on the Mac: xcrun simctl bootstatus timed out after 180 seconds",
+            "xcodebuild: error: Unable to find a device matching the provided destination specifier:",
+            "xcodebuild: error: Timed out waiting for all destinations matching the provided destination specifier",
+        ] {
+            let (report, errors) = failure_report(&format!("job\tCompile\t2026-12-13T16:30:59.000Z {line}"));
+            assert_eq!(errors, 0);
+            assert!(report.join("\n").contains("Simulator on the Mac"));
+        }
+    }
+
+    #[test]
+    fn build_and_sim_preserve_edits_to_the_shared_runtime() {
+        let dir = std::env::temp_dir().join(format!("swiftbridge-runtime-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(".github/workflows/swiftbridge.yml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let customized = format!("# local edits\n{CURRENT_WORKFLOW}");
+        fs::write(&path, &customized).unwrap();
+        ensure_workflow(&dir, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), customized);
+        assert!(!dir.join(RUNTIME_FILE).exists());
+        fs::write(&path, CURRENT_WORKFLOW).unwrap();
+        ensure_workflow(&dir, false).unwrap();
+        assert!(!install_runtime(&dir).unwrap());
+        fs::write(dir.join(RUNTIME_FILE), "# edited").unwrap();
+        assert!(install_runtime(&dir).is_err());
+        assert_eq!(fs::read_to_string(dir.join(RUNTIME_FILE)).unwrap(), "# edited");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -100,6 +100,7 @@ pub fn run(args: SimArgs) -> Result<()> {
 
     ui::title("sim", &format!("{} · live simulator", cfg.app.name));
     println!();
+    build::check_runner(&cfg.build.runner);
 
     if !proc::exec("gh", &["auth", "status"], None)?.ok {
         return Err(ui::hinted(
@@ -628,11 +629,15 @@ pub(crate) fn forget_token(slug: &str) {
 /// Writes the session's workflow and agent into the project when they are
 /// missing or differ from this version. Returns how many were written.
 fn install_session_files(dir: &Path) -> Result<usize> {
-    let mut changed = 0;
+    let mut changed = usize::from(build::install_runtime(dir)?);
     for (path, contents) in SESSION_FILES {
+        if path == build::RUNTIME_FILE {
+            continue;
+        }
         // Shell and Python on the runner need Unix line endings.
         let wanted = contents.replace("\r\n", "\n");
         let target = dir.join(path);
+        build::check_generated_path(dir, &target)?;
         if fs::read_to_string(&target).ok().as_deref() == Some(wanted.as_str()) {
             continue;
         }

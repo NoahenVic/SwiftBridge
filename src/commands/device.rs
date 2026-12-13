@@ -17,6 +17,7 @@ use std::path::Path;
 
 /// What the Mac picks when no simulator is named.
 pub const AUTOMATIC: &str = "the newest iPhone Pro";
+const DUO: &str = "iPhone Duo";
 
 pub fn run(args: DeviceArgs) -> Result<()> {
     let dir = std::env::current_dir().context("cannot read the current folder")?;
@@ -90,6 +91,10 @@ pub fn choose(current: &str) -> Result<Option<String>> {
     if !current.is_empty() && !names.iter().any(|name| name == current) {
         names.insert(0, current.to_string());
     }
+    // Let a new project request Duo screenshots before its first build.
+    if !names.iter().any(|name| name == DUO) {
+        names.push(DUO.to_string());
+    }
 
     if memory.simulators.is_empty() {
         ui::hint("The Mac reports which simulators it has after a build or a live session.");
@@ -98,7 +103,13 @@ pub fn choose(current: &str) -> Result<Option<String>> {
     }
 
     let mut labels = vec![format!("Automatic  {}", style(AUTOMATIC).dim())];
-    labels.extend(names.iter().cloned());
+    labels.extend(names.iter().map(|name| {
+        if name == DUO {
+            format!("{DUO}  {}", style("requires iOS 27.1 or later").dim())
+        } else {
+            name.clone()
+        }
+    }));
     labels.push("Type a name…".to_string());
     let selected = names
         .iter()
@@ -229,7 +240,7 @@ pub fn learn(report: &Value) {
 /// ran another, or `None` when it ran the one asked for.
 pub fn mismatch(wanted: &str, used: Option<&str>) -> Option<String> {
     let used = used?;
-    if wanted.is_empty() || wanted == used {
+    if wanted.is_empty() || wanted.eq_ignore_ascii_case(used) {
         return None;
     }
     Some(format!("This Mac has no \"{wanted}\", so it ran {used}"))
@@ -238,8 +249,13 @@ pub fn mismatch(wanted: &str, used: Option<&str>) -> Option<String> {
 /// A line to show when the name is not one the Mac listed, or `None` when
 /// there is nothing to say: the Mac has not listed any yet, or it has this one.
 pub fn unknown_to_mac(device: &str, known: &[String]) -> Option<String> {
-    if device.is_empty() || known.is_empty() || known.iter().any(|name| name == device) {
+    if device.is_empty() || known.is_empty() || known.iter().any(|name| name.eq_ignore_ascii_case(device)) {
         return None;
+    }
+    if device.eq_ignore_ascii_case(DUO) {
+        return Some(format!(
+            "\"{device}\" was missing on the last Mac. Use xcode-27 with iOS 27.1 or later. A Duo build stops if that device is missing."
+        ));
     }
     Some(format!(
         "\"{device}\" was not in the last reported simulator list. If it is unavailable, the build may pick a different simulator."
@@ -294,6 +310,7 @@ mod tests {
     fn a_different_simulator_than_asked_for_is_pointed_out() {
         assert_eq!(mismatch("", Some("iPhone 17 Pro")), None);
         assert_eq!(mismatch("iPhone 17 Pro", Some("iPhone 17 Pro")), None);
+        assert_eq!(mismatch("iPhone duo", Some("iPhone Duo")), None);
         assert_eq!(mismatch("iPhone 17 Pro", None), None);
         assert!(mismatch("iPhone 12", Some("iPhone 17 Pro")).unwrap().contains("iPhone 12"));
     }
@@ -309,5 +326,7 @@ mod tests {
             .contains("iPhone duo"));
         // Nothing listed yet: there is nothing to check against.
         assert_eq!(unknown_to_mac("iPhone duo", &[]), None);
+        assert_eq!(unknown_to_mac("iPhone duo", &[DUO.to_owned()]), None);
+        assert!(unknown_to_mac(DUO, &known).unwrap().contains("xcode-27"));
     }
 }

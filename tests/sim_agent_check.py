@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 # The agent is loaded from the templates folder, which is to stay as it is.
 sys.dont_write_bytecode = True
@@ -779,4 +780,20 @@ with tempfile.TemporaryDirectory() as folder:
     assert agent.session_ends() == 1796574413.0
     assert len(ended) == 1 and 9400.0 + agent.IDLE_SECONDS < ended[0] <= 9400.0 + agent.IDLE_SECONDS + 6, ended
     agent.SESSION_ENDS_FILE = ""
+# A device that vanished between compiling and installing is a failure of
+# the Mac. The UI must not tell the user to fix their Swift code.
+with patch.object(agent.subprocess, "run", return_value=Ran(1, "failed")), \
+        patch.object(agent.sim_runtime, "inventory", return_value=[]):
+    try:
+        agent.Rebuild().step("Installing", ["xcrun", "simctl", "install"], 150)
+        raise AssertionError("an install on a missing device succeeded")
+    except agent.BuildFailed as failure:
+        assert failure.mac and "disappeared" in str(failure)
+
+with patch.object(agent.subprocess, "run", side_effect=agent.subprocess.TimeoutExpired("simctl", 90)):
+    try:
+        agent.Rebuild().step("Launching", ["xcrun", "simctl", "launch"], 90)
+        raise AssertionError("a timed out launch succeeded")
+    except agent.BuildFailed as failure:
+        assert failure.mac and "90 seconds" in str(failure)
 print("ok")

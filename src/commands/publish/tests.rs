@@ -408,6 +408,77 @@ fn saved_publishing_id_reaches_the_archive_and_keeps_the_project_identity_guard(
 }
 
 #[test]
+fn rating_checks_use_the_draft_and_accept_no_as_an_answer() {
+    let response = |answer: Value| {
+        json!({
+            "data": [
+                {"attributes":{"state":"READY_FOR_DISTRIBUTION"},"relationships":{"ageRatingDeclaration":{"data":{"type":"ageRatingDeclarations","id":"old"}}}},
+                {"attributes":{"state":"PREPARE_FOR_SUBMISSION"},"relationships":{"ageRatingDeclaration":{"data":{"type":"ageRatingDeclarations","id":"draft"}}}}
+            ],
+            "included": [
+                {"type":"ageRatingDeclarations","id":"old","attributes":{"sharedLocation":true,"datingAndRelationships":true}},
+                {"type":"ageRatingDeclarations","id":"draft","attributes":{"sharedLocation":false,"datingAndRelationships":answer}}
+            ]
+        })
+    };
+    let (api, calls) = server(vec![
+        (200, response(json!(false))),
+        (200, response(Value::Null)),
+        (
+            409,
+            json!({"errors":[{"source":{"pointer":"/data/attributes/sharedLocation"}}]}),
+        ),
+    ]);
+    assert!(listing::ratings(&api, "123").unwrap());
+    assert!(!listing::ratings(&api, "123").unwrap());
+    let err = api
+        .write("PATCH", "reviewSubmissions/draft", json!({}))
+        .unwrap_err();
+    assert!(ui::plain(&err).contains("Dating and Relationships"));
+    let calls = calls.join().unwrap();
+    assert!(calls[..2]
+        .iter()
+        .all(|c| c.method == "GET" && c.url.starts_with("/v1/apps/123/appInfos?")));
+}
+
+#[test]
+fn duo_checks_only_count_screenshots_attached_to_the_primary_locale() {
+    let placement = |image: &str, state: &str| {
+        json!({
+            "attributes":{"placementType":"APP_SCREENSHOT","state":state},
+            "relationships":{"image":{"data":{"type":"appAssetLibraryImages","id":image}}}
+        })
+    };
+    let mut replies = Vec::new();
+    for state in ["PARENT_READY_FOR_REVIEW", "FAILED"] {
+        replies.extend([
+            (200,json!({"data":{"attributes":{"primaryLocale":"nl-NL"}}})),
+            (200,json!({"data":[{"type":"appStoreVersionLocalizations","id":"local-1","attributes":{"locale":"nl-NL"}}]})),
+            (200,json!({"data":[placement("small","PARENT_READY_FOR_REVIEW"),placement("big",state)],"included":[
+                {"type":"appAssetLibraryImages","id":"small","attributes":{"imageAsset":{"width":1398,"height":2034}}},
+                {"type":"appAssetLibraryImages","id":"big","attributes":{"imageAsset":{"width":2853,"height":2007}}},
+                {"type":"appAssetLibraryImages","id":"other","attributes":{"imageAsset":{"width":2007,"height":2853}}}
+            ]})),
+        ]);
+    }
+    let (api, calls) = server(replies);
+    for inner in [true, false] {
+        assert_eq!(
+            listing::screenshots(&api, "123", "version-1").unwrap(),
+            ("nl-NL".into(), true, inner)
+        );
+    }
+    let calls = calls.join().unwrap();
+    assert!(calls.iter().all(|c| c.method == "GET"));
+    assert!(
+        calls[1].url.contains("nl-NL")
+            && calls[2]
+                .url
+                .starts_with("/v1/appStoreVersionLocalizations/local-1/placements?")
+    );
+}
+
+#[test]
 fn matches_the_exact_app_and_shows_actionable_permission_errors() {
     let (api, calls) = server(vec![
         (

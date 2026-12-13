@@ -126,6 +126,8 @@ impl Apple {
                 401 => "Check the team key, Key ID, Issuer ID and the clock on this PC.",
                 403 => "Check your key's role and the team's agreements in App Store Connect.",
                 429 => "Wait a few minutes before trying again.",
+                400 | 409 | 422 if rating_issue(&error) =>
+                    "In App Information → Age Ratings, answer “Shared Location” and “Dating and Relationships” before submitting.",
                 _ => "Review the app in App Store Connect before retrying.",
             };
             let details = error["errors"]
@@ -188,6 +190,18 @@ impl Apple {
             format!("No App Store Connect app matches {bundle}. Check your team's access or run `sb publish setup`.")
         })
     }
+}
+
+fn rating_issue(error: &Value) -> bool {
+    let text: String = error["errors"]
+        .to_string()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    ["agerating", "sharedlocation", "datingandrelationships"]
+        .iter()
+        .any(|key| text.contains(key))
 }
 
 pub(super) fn plain(s: &str) -> String {

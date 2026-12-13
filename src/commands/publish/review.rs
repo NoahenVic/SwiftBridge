@@ -373,6 +373,7 @@ pub(super) fn run(
         prepare(apple, &account.app_id, &p.version, build, current.as_ref())?
     };
     ui::ok(format!("Selected {label} · Manual release"));
+    super::listing::check(apple, &account.app_id, &version_id);
     ui::hint(format!(
         "Finish your store listing, screenshots, privacy, pricing, review contact and export compliance at {}/distribution",
         account.link()

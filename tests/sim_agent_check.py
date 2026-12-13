@@ -12,7 +12,7 @@ import json
 import os
 import sys
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # The agent is loaded from the templates folder, which is to stay as it is.
 sys.dont_write_bytecode = True
@@ -45,6 +45,40 @@ recent, same, message = video.after(first, 0)
 assert same == settings and recent > second + 1 and message[0] == 1
 assert video.after(0, 0)[0] == recent
 assert video.after(recent, 0)[2][9:] == delta
+
+# Block a socket while the encoder gets more than a full queue ahead,
+# then rotate. The same socket must resume at the newest keyframe and
+# announce the new decoder even if the H.264 profile hasn't changed.
+def check_slow_socket():
+    video = agent.Video()
+    video.publish(key)
+    packets = []
+
+    def write(packet):
+        packets.append(packet)
+        if len(packets) == 2:
+            for _ in range(10):
+                video.publish(key)
+                for _ in range(29):
+                    video.publish(delta)
+            video.publish(key + b"recent")
+        elif len(packets) == 3:
+            video.restart()
+            video.publish(key + b"rotated")
+        elif len(packets) == 5:
+            raise BrokenPipeError
+
+    with tempfile.TemporaryDirectory() as work, patch.object(agent, "VIDEO", video), \
+            patch.object(agent, "STOP_FILE", os.path.join(work, "stop")):
+        handler = Mock()
+        handler.upgrade.return_value = True
+        handler.wfile.write.side_effect = write
+        agent.Handler.stream_video(handler)
+    assert [packet[0] for packet in packets] == [0x81, 0x82, 0x82, 0x81, 0x82]
+    assert packets[2].endswith(key + b"recent") and packets[4].endswith(key + b"rotated")
+
+
+check_slow_socket()
 
 for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
     assert agent.window_profile(model, 3) == (30, 896)

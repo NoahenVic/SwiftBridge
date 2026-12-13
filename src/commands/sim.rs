@@ -34,21 +34,38 @@ const SECRET: &str = "SWIFTBRIDGE_SESSION_TOKEN";
 /// The workflow step during which the session is open.
 const OPEN_STEP: &str = "Keep session open";
 
-/// Files the session needs in the project, written if missing or out of date.
-const SESSION_FILES: [(&str, &str); 4] = [
+/// Only replace an exact earlier template. The SHA-256 values are for LF
+/// copies from published releases, oldest first (v0.2.0 through v0.8.0).
+const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
     (
         ".github/workflows/swiftbridge-sim.yml",
         include_str!("../../templates/sim.yml"),
+        &[
+            "9cca796ca7619c61d0165b9d5da3ced988aceacf97c999dd174b2f260c540638",
+            "015dc4de54389d3aa9db4c8f72ca0c8bdfbd9aa748c19cac5b45b0fe66c170cc",
+            "60a52805f819ade92620959c3d31d838ead3e94fa4a82d0bb6957e5446be16ea",
+            "3fcd467ccfc8bbc33dc820fa0e6bba5990b7abda65f94c7748ceda8d1b98c2eb",
+        ],
     ),
     (
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
+        &[
+            "be54fa66bb99e842b4f6623b75caadd482cd249f80369d52a2420c831a599149",
+            "1f06701856695fb22caec770db74989919f23963d196b51b69409d88b3173068",
+            "c8036119d03682e44a5e030792819361f703d7a477af6e7b4bef8f885120c256",
+            "9ab78e5dc3a70ee90b66cc7e37e91482c2a1ef0abc31749dcdc011eb2f430830",
+        ],
     ),
     (
         ".github/swiftbridge/sim_screen.swift",
         include_str!("../../templates/sim_screen.swift"),
+        &[
+            "cb9d01548e472a22aa51f53e48372f8d6d6cb6c61b7a75f3518da0d3f6647e43",
+            "65bec6692b85c6e16d9f436bc2f2ceb88f924d166116272ecebb0ce9b2f045f9",
+            "eb4d2b1674cf062298a594bd6803eae8b6f31d2e70f5889bb110db72cc152db7",
+        ],
     ),
-    (build::RUNTIME_FILE, build::RUNTIME),
 ];
 const VIEWER: &str = include_str!("../../templates/viewer.html");
 
@@ -626,26 +643,42 @@ pub(crate) fn forget_token(slug: &str) {
     let _ = proc::exec("gh", &["secret", "delete", SECRET, "--repo", slug], None);
 }
 
-/// Writes the session's workflow and agent into the project when they are
-/// missing or differ from this version. Returns how many were written.
+/// Check the whole set before writing anything. A customized helper must
+/// stop the upgrade even if the workflow that depends on it is missing.
 fn install_session_files(dir: &Path) -> Result<usize> {
-    let mut changed = usize::from(build::install_runtime(dir)?);
-    for (path, contents) in SESSION_FILES {
-        if path == build::RUNTIME_FILE {
-            continue;
-        }
-        // Shell and Python on the runner need Unix line endings.
-        let wanted = contents.replace("\r\n", "\n");
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let mut updates = Vec::new();
+    for (path, contents, previous) in SESSION_FILES {
         let target = dir.join(path);
         build::check_generated_path(dir, &target)?;
-        if fs::read_to_string(&target).ok().as_deref() == Some(wanted.as_str()) {
-            continue;
+        let exists = target.try_exists()?;
+        if exists {
+            let current = fs::read_to_string(&target)
+                .with_context(|| format!("Cannot read {path}. Check the file before starting a session."))?
+                .replace("\r\n", "\n");
+            if current == contents {
+                continue;
+            }
+            let digest = format!("{:x}", Sha256::digest(current.as_bytes()));
+            if !previous.contains(&digest.as_str()) {
+                bail!("Found local changes in {path}. Save a copy outside the project, then move the customized file aside before running the simulator. No session files were changed.");
+            }
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("cannot create {path}"))?;
+        updates.push((target, contents, exists));
+    }
+    let changed = usize::from(build::install_runtime(dir)?) + updates.len();
+    for (target, contents, exists) in updates {
+        fs::create_dir_all(target.parent().unwrap())?;
+        if exists {
+            fs::write(&target, contents)?;
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?
+                .write_all(contents.as_bytes())?;
         }
-        fs::write(&target, wanted).with_context(|| format!("cannot write {path}"))?;
-        changed += 1;
     }
     Ok(changed)
 }
@@ -1207,9 +1240,41 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_session_file_stops_the_whole_upgrade_before_any_write() {
+        let root = std::env::temp_dir().join(format!("sb-session-{}", random_hex(12).unwrap()));
+        fs::create_dir(&root).unwrap();
+        for path in SESSION_FILES
+            .iter()
+            .map(|file| file.0)
+            .chain([build::RUNTIME_FILE])
+        {
+            let target = root.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, "# my changes\r\n").unwrap();
+            let error = install_session_files(&root).unwrap_err();
+            assert!(error.to_string().contains(path), "{error}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "# my changes\r\n");
+            fs::remove_file(target).unwrap();
+            for (file, _, _) in SESSION_FILES {
+                assert!(!root.join(file).exists());
+            }
+            assert!(!root.join(build::RUNTIME_FILE).exists());
+        }
+        assert_eq!(install_session_files(&root).unwrap(), 4);
+        for (file, contents, _) in SESSION_FILES {
+            let target = root.join(file);
+            assert_eq!(fs::read_to_string(&target).unwrap(), contents);
+            fs::write(target, contents.replace('\n', "\r\n")).unwrap();
+        }
+        assert_eq!(install_session_files(&root).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_workflow_uses_every_session_file() {
         let workflow = SESSION_FILES[0].1;
-        for (path, _) in &SESSION_FILES[1..] {
+        assert!(workflow.contains(build::RUNTIME_FILE));
+        for (path, _, _) in &SESSION_FILES[1..] {
             assert!(workflow.contains(path), "the workflow never mentions {path}");
         }
     }

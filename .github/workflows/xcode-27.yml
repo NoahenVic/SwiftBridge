@@ -2,9 +2,6 @@ name: Xcode 27 demo
 
 on:
   workflow_dispatch:
-  push:
-    branches: [publishing]
-    paths: [tests/xcode_check.py]
 
 permissions:
   contents: read

@@ -1,0 +1,26 @@
+name: Xcode 27 demo
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [publishing]
+    paths:
+      - .github/workflows/xcode-27.yml
+      - tests/xcode_check.py
+      - templates/sim*
+      - templates/workflow.yml
+      - templates/publish.yml
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the simulator and an unsigned archive
+        run: python3 -Bu tests/xcode_check.py

@@ -28,6 +28,8 @@ jobs:
     runs-on: windows-latest
     env:
       TAG: ${{ github.ref_name }}
+      # Keep the optional helper off the nightly AVX-512 backend.
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - name: Check out source
         uses: actions/checkout@v4

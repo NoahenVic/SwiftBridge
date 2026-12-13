@@ -729,6 +729,20 @@ The result is `target\release\SwiftBridge-Setup.exe`. The optional `-Test`
 switch exercises installation, command lookup, a second install and removal
 with a temporary folder and registry keys, leaving your own PATH alone.
 
+Setup is unsigned by default. To sign Setup and its uninstaller, use the
+Windows SDK and a code signing certificate with a private key in the build
+user's Personal certificate store. Pass `-SigningThumbprint` to
+`installer\build.ps1` or set `SWIFTBRIDGE_SIGNING_THUMBPRINT` to the certificate's
+40-digit hexadecimal thumbprint. The build uses SignTool with SHA-256 and
+a timestamp, then verifies Setup's signature. If signing was requested and
+verification fails, packaging stops.
+
+For signed releases, set the repository variables `SWIFTBRIDGE_SIGNING_RUNNER`
+to the label of a dedicated Windows release runner with that certificate and
+`SWIFTBRIDGE_SIGNING_THUMBPRINT` to its thumbprint. Keep the signing key on
+the runner. Pull request tests use GitHub-hosted machines and unsigned test
+installers.
+
 The sideload helper is a crate of its own, in [sideload](sideload), with its
 own dependencies. Building SwiftBridge does not build it:
 

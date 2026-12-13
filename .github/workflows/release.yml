@@ -25,7 +25,7 @@ permissions:
 jobs:
   windows:
     name: Windows x64
-    runs-on: windows-latest
+    runs-on: ${{ vars.SWIFTBRIDGE_SIGNING_RUNNER || 'windows-latest' }}
     env:
       TAG: ${{ github.ref_name }}
       # Keep the optional helper off the nightly AVX-512 backend.
@@ -55,7 +55,14 @@ jobs:
         run: cargo build --release --locked
 
       - name: Build and test the Windows installer
-        run: .\installer\build.ps1 -Test
+        env:
+          SWIFTBRIDGE_SIGNING_THUMBPRINT: ${{ vars.SWIFTBRIDGE_SIGNING_THUMBPRINT }}
+          SWIFTBRIDGE_SIGNING_RUNNER: ${{ vars.SWIFTBRIDGE_SIGNING_RUNNER }}
+        run: |
+          if ($env:SWIFTBRIDGE_SIGNING_RUNNER -and -not $env:SWIFTBRIDGE_SIGNING_THUMBPRINT) {
+            throw 'Configure SWIFTBRIDGE_SIGNING_THUMBPRINT for the signing runner.'
+          }
+          .\installer\build.ps1 -Test
 
       # A crate of its own, with its own Cargo.lock and target folder.
       - name: Test the sideload helper

@@ -16,6 +16,10 @@ MinVersion=10.0
 PrivilegesRequired=lowest
 #ifndef TestId
 AppId=SwiftBridge
+#ifdef SignSetup
+SignTool=swiftbridge
+SignedUninstaller=yes
+#endif
 DefaultDirName={localappdata}\Programs\SwiftBridge
 ChangesEnvironment=yes
 #define EnvironmentKey "Environment"

@@ -157,7 +157,7 @@ func annexB(_ sample: CMSampleBuffer) -> Data {
 
 @available(macOS 14.0, *)
 final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
-    let queue = DispatchQueue(label: "SwiftBridge.video", qos: .userInitiated)
+    let queue = DispatchQueue(label: "SwiftBridge.video")
     let rate: Int
     let edge: Int
     // Capture callbacks, geometry changes and compressed output all use queue.
@@ -212,6 +212,10 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
         ]
         guard VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary) == noErr
         else { fail("could not configure live H.264") }
+        // Leave CPU time for input and the simulator. The software encoder
+        // on some virtual Macs doesn't offer this optional speed setting.
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                 value: kCFBooleanTrue)
         encoder = session
         // The agent times initial capture, including starting ScreenCaptureKit.
         // Only watch subsequent resizes here. A still screen has no heartbeat.

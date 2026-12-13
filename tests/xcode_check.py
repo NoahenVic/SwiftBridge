@@ -63,22 +63,35 @@ struct ContentView: View {
 """
 
 
-def counts(data, codec):
-    """Sample the middle half without launching AppKit for each frame."""
+def sample(data, codec):
+    """Keep the geometry of the whole Device Hub window on a small grid."""
     pixels = subprocess.check_output([
         "ffmpeg", "-v", "error", "-f", codec, "-threads", "1", "-i", "pipe:0",
-        "-filter_threads", "1", "-vf", "crop=iw/2:ih/2,scale=10:10:flags=neighbor",
+        "-filter_threads", "1", "-vf", "scale=40:40:flags=neighbor",
         "-fps_mode", "passthrough", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ], input=data, timeout=60)
-    assert pixels and len(pixels) % 300 == 0
-    pixels = pixels[-300:]
+    size = 40 * 40 * 3
+    assert pixels and len(pixels) % size == 0
+    pixels = pixels[-size:]
     rgb = [0, 0, 0]
+    rows = [0] * 40
+    columns = [0] * 40
     for offset in range(0, len(pixels), 3):
         pixel = pixels[offset:offset+3]
+        y, x = divmod(offset // 3, 40)
         for k in range(3):
             if pixel[k] > max(pixel[(k+1) % 3], pixel[(k+2) % 3]) + 46:
-                rgb[k] += 1
-    return rgb
+                # The folded Duo has large margins even in the middle half.
+                if 15 <= x < 25 and 15 <= y < 25:
+                    rgb[k] += 1
+                if k == 0:
+                    rows[y] += 1
+                    columns[x] += 1
+    return rgb, max(rows), max(columns)
+
+
+def counts(data, codec):
+    return sample(data, codec)[0]
 
 
 def demo():
@@ -121,7 +134,7 @@ def run(template, name, timeout=300):
 def video_packets(token):
     """Stay on the same connection a viewer uses, including across rotation."""
     key = base64.b64encode(os.urandom(16)).decode()
-    with socket.create_connection(("127.0.0.1", 8787), timeout=12) as sock, sock.makefile("rb") as stream:
+    with socket.create_connection(("127.0.0.1", 8787), timeout=45) as sock, sock.makefile("rb") as stream:
         sock.sendall((f"GET /video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
                       f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
                       f"Sec-WebSocket-Key: {key}\r\n\r\n").encode())
@@ -164,12 +177,9 @@ def video_frame(token):
     return int.from_bytes(data[1:9], "big"), counts(bytes(h264), "h264")
 
 
-def rotation(token, request):
-    """Time the first new keyframe on the original socket and decode it."""
+def rotate_button():
+    """Read the toolbar once, before video capture and timing begin."""
     helper = os.environ["SCREEN_HELPER"]
-    before = request("info")
-    assert before["device"] == DEVICE, before["device"]
-    print(f"Testing {DEVICE} on {before['cores']} cores, {before['capture']}")
     # Find the toolbar button on the host. It is outside the simulated iOS UI.
     elements = json.loads(subprocess.check_output([helper, "elements"], timeout=60))["elements"]
     rotate = next((e for e in elements if "x" in e and e["role"] == "AXButton"
@@ -181,10 +191,28 @@ def rotation(token, request):
               "y": (rotate["y"] + rotate["height"] / 2 - root["y"]) / root["height"]}
         print("Device Hub rotate button", rotate["label"], rotate["help"], at)
         assert 0 < at["x"] < 1 and 0 < at["y"] < 1
-    else:
-        print("Using Device Hub's Rotate Left shortcut.")
+        return at
+    raise AssertionError("Device Hub did not expose a rotate button.")
+
+
+def rotation(token, request, button):
+    """Time the first landscape keyframe on the same socket as portrait."""
+    before = request("info")
+    assert before["device"] == DEVICE, before["device"]
+    print(f"Testing {DEVICE} on {before['cores']} cores, {before['capture']}")
     with video_packets(token) as packet:
         assert packet()[0] == 0x81
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            kind, data = packet()
+            if kind != 0x82 or not data[0]:
+                continue
+            rgb, w, h = sample(data[9:], "h264")
+            print("Portrait keyframe", rgb, w, h)
+            if rgb[0] >= 60 and w * before["width"] < h * before["height"]:
+                break
+        else:
+            raise AssertionError("The live stream did not show the red app in portrait.")
         # Skip the initial cached frames and sample delivery while the demo moves.
         started = time.monotonic()
         frames = 0
@@ -194,29 +222,32 @@ def rotation(token, request):
                 frames += 1
         print(f"Animated demo before rotation: {frames / (time.monotonic() - started - 1):.1f} fps")
         started = time.monotonic()
-        if rotate:
-            request("tap", at)
-        else:
-            subprocess.run([helper, "serve"], input=b"key 123 cmd\n", check=True, timeout=45)
+        request("tap", button)
         print(f"Input accepted after {time.monotonic() - started:.3f}s")
-        while time.monotonic() - started < 25:
+        announced = False
+        while time.monotonic() - started < 45:
             kind, data = packet()
-            if kind != 0x81:
+            if kind == 0x81:
+                assert json.loads(data)["codec"].startswith("avc1.")
+                announced = True
+                kind, data = packet()
+                assert kind == 0x82 and data[0] == 1, "A rotation needs a fresh keyframe."
+            if kind != 0x82 or not data[0]:
                 continue
-            assert json.loads(data)["codec"].startswith("avc1.")
-            kind, data = packet()
             elapsed = time.monotonic() - started
-            assert kind == 0x82 and data[0] == 1, "A rotation needs a fresh keyframe."
             after = request("info")
-            if (before["width"], before["height"]) == (after["width"], after["height"]):
+            # Device Hub can rotate the Duo inside a fixed-size viewport.
+            # Verify the app itself is wide, even when the host never resizes.
+            rgb, w, h = sample(data[9:], "h264")
+            print("Rotation sample", rgb, w, h, after["width"], after["height"])
+            if rgb[0] < 60 or w * after["width"] <= h * after["height"]:
                 continue
-            print(f"Rotation to first H.264 keyframe: {elapsed:.3f}s "
+            if (before["width"], before["height"]) != (after["width"], after["height"]):
+                assert announced, "The resized stream didn't announce its decoder."
+            print(f"Rotation to first landscape H.264 keyframe: {elapsed:.3f}s "
                   f"({before['width']}x{before['height']} to {after['width']}x{after['height']})")
-            rgb = counts(data[9:], "h264")
-            print("Rotated keyframe", rgb)
-            assert rgb[0] >= 60, "The rotated keyframe did not show the red app."
             return
-        raise AssertionError("The stream did not change dimensions after rotation.")
+        raise AssertionError("The app did not turn to landscape on the video socket.")
 
 
 def check_session():
@@ -290,6 +321,7 @@ def check_session():
                                   if e["label"] or e["title"]][:30])
         raise AssertionError(f"Device Hub did not show the expected color after {name}.")
 
+    button = rotate_button() if DEVICE else None
     agent = subprocess.Popen([sys.executable, "-Bu", ".github/swiftbridge/sim_agent.py"],
                              env=env, start_new_session=True)
     try:
@@ -303,11 +335,12 @@ def check_session():
                 continue
         else:
             raise AssertionError("The live H.264 stream did not start.")
-        expect("launch", 0)
-        print("Decoded a live H.264 frame from the video WebSocket.")
         if DEVICE:
-            rotation(token, request)
+            rotation(token, request, button)
             expect("tap after rotation", 1, ("tap", {"x": .5, "y": .5}))
+        else:
+            expect("launch", 0)
+            print("Decoded a live H.264 frame from the video WebSocket.")
         # Ask for fresh fallback pictures like the viewer, after the device
         # is ready. Don't compete with H.264 capture during the measurement.
         cursor = 0

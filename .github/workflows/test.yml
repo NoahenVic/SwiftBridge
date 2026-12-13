@@ -40,6 +40,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Check viewer rotation and frame delivery
+        run: node tests/viewer_check.js
+
       # The same check the release makes of what it publishes: both programs
       # are built, start, and report the version in Cargo.toml.
       - name: Check that both programs start

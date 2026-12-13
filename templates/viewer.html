@@ -381,6 +381,8 @@
       label("device", name || "simulator", "live");
       if (info.mode === "window" && !windowMode) {
         windowMode = true;
+        if (videoLive) fitPicture(canvas.width, canvas.height);
+        else if (picture) fitPicture(screen.naturalWidth, screen.naturalHeight);
         element("device-frame").classList.add("window");
         element("hint").textContent = "This is the Simulator's own window: click, drag, scroll and type as you would on the Mac. Its buttons at the top work too.";
         openInput();

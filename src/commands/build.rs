@@ -169,7 +169,7 @@ fn ensure_packaging(dir: &Path) -> Result<()> {
     ui::info("This project's build workflow was written by an earlier SwiftBridge and cannot make an .ipa yet.");
     let choice = Select::with_theme(&ui::theme())
         .with_prompt(format!("Replace .github/workflows/{WORKFLOW} with the current one?"))
-        .items(&[
+        .items([
             "Replace it  (changes you made to that file go; git keeps the old one)",
             "Cancel",
         ])
@@ -280,7 +280,7 @@ fn choose_visibility(yes: bool) -> Result<Visibility> {
     ui::info("This project is not on GitHub yet, so SwiftBridge will create a repository for it.");
     let choice = Select::with_theme(&ui::theme())
         .with_prompt("Repository visibility")
-        .items(&[
+        .items([
             "Private  (builds use your GitHub Actions minutes)",
             "Public   (code is visible to everyone; macOS minutes are free)",
             "Cancel",

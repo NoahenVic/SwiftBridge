@@ -229,7 +229,7 @@ choice is saved as `device` in the app's `swiftbridge.toml`. If the requested
 model is missing, the Mac usually picks an available iPhone Pro and tells you.
 For `sb build --device "iPhone Duo"` it stops if the Duo is unavailable.
 That way a screenshot for the store always comes from the requested model.
-The command captures the active display. Check both displays before submission.
+The command captures the Duo's outer display. Check both displays before submission.
 
 What the CLI remembers between runs (your apps, where new ones go, the
 simulator list, publishing settings and whether you agreed to the sideload
@@ -625,7 +625,7 @@ device three minutes to boot and reports missing or stopped simulators
 separately from source errors. A busy runner can still take several minutes
 to compile, install and launch the app.
 
-What to expect, measured from Europe against GitHub's runners in the US:
+We measured the following on a regular iPhone simulator from Europe using GitHub's US runners.
 
 | | |
 | --- | --- |
@@ -634,13 +634,18 @@ What to expect, measured from Europe against GitHub's runners in the US:
 | A code change | rebuilt and running again in about 15 seconds on a quick runner, over a minute on a slow one |
 | Start-up | two minutes on a quick runner, up to ten on a slow one, most of it booting the simulator |
 
+On iPad and iPhone Duo, SwiftBridge captures just the device window. To
+leave room for the simulator, SwiftBridge targets up to 30 frames a second
+on a three-core Mac and 45 on larger Macs. The viewer counts the frames
+it draws each second. A busy runner or a still picture can lower that count.
+Rotation can take several seconds, even when video stays connected.
+
 GitHub hands out Macs of two sizes, with three cores or with five, and
 sometimes has none free for several minutes. If none turns up, the session is
 asked for again, up to three times. The CLI says which size you got. On the
-larger one the simulator is smooth throughout. On the smaller one a simulator
-that has just started keeps every core busy with its own background work for a
-long while: your app stays fluid, but iOS's big animations, such as going to
-the home screen or opening Control Center, drop to a few pictures a second.
+smaller one a simulator that has just started can keep every core busy with
+background work. Big animations, such as going to the home screen or
+opening Control Center, can drop to a few pictures a second.
 
 A session is built to hold up on the smaller Mac. It opens only once the video
 can start, so the first thing you see moves. A rebuild runs at low priority,
@@ -680,9 +685,13 @@ How it works on the runner:
 
 - SwiftBridge opens the booted device in [Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)
   on Xcode 27 or in Simulator.app on earlier versions. It looks inside the
-  selected Xcode installation and skips absent apps. The window is recorded
-  with ffmpeg and sent as H.264 over a WebSocket. The browser decodes it
-  with WebCodecs. Until the video starts, and
+  selected Xcode installation and skips absent apps. On iPad and iPhone Duo
+  it uses ScreenCaptureKit and VideoToolbox to keep recording through a
+  rotation. Other phones use ffmpeg, which also takes over if the Mac can't
+  start or keep the window stream running.
+- Video travels as H.264 over a WebSocket. A new key frame lets a slow
+  viewer skip older pictures. The browser decodes the video with WebCodecs
+  and fits the viewer to each new frame size. Until video starts, and
   in a browser without WebCodecs, the viewer shows single pictures instead.
 - Your clicks and keys travel the other way over a second WebSocket, and a
   small helper replays them as mouse and keyboard events on the Mac. Typing
@@ -959,6 +968,10 @@ check on a hosted Mac. It builds a temporary SwiftUI app, decodes video from
 the agent, checks taps, swipes and typing in Device Hub, rebuilds a source
 change in the same session and verifies an unsigned archive. The test uses
 macOS minutes. Its connection stays on the runner and needs no Apple key.
+Choose the rotation check to run a moving demo on an iPad Pro and an iPhone
+Duo. It times the first landscape keyframe on the same connection and
+verifies a tap and a JPEG after rotation. The timings exclude the tunnel
+and browser.
 
 ## Releasing a version
 

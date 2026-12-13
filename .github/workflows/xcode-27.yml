@@ -7,9 +7,6 @@ on:
         description: Test rotation on iPad Pro and iPhone Duo instead of the full phone demo
         type: boolean
         default: false
-  push:
-    branches: [publishing]
-    paths: [tests/xcode_check.py, templates/sim_screen.swift, templates/sim_agent.py]
 
 permissions:
   contents: read
@@ -19,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJSON((github.event_name == 'push' || inputs.rotation) && '["iPad Pro 13-inch (M5)", "iPhone Duo"]' || '[""]') }}
+        device: ${{ fromJSON(inputs.rotation && '["iPad Pro 13-inch (M5)", "iPhone Duo"]' || '[""]') }}
     runs-on: xcode-27
     timeout-minutes: 25
     steps:

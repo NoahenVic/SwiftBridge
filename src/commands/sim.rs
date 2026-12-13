@@ -1293,14 +1293,6 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_recording_has_no_bitrate_cap() {
-        // A cap on a recording of the screen makes every frame come out flat
-        // grey, because the encoder misjudges the frame rate.
-        let agent = SESSION_FILES[1].1;
-        assert!(agent.contains("encoder_command(source, WINDOW_RATE * 2),"));
-    }
-
-    #[test]
     fn only_cloudflare_tunnels_are_trusted_with_the_token() {
         assert!(is_tunnel_address("https://quiet-river-12.trycloudflare.com"));
         assert!(!is_tunnel_address("http://quiet-river-12.trycloudflare.com"));

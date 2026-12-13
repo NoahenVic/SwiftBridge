@@ -2,12 +2,24 @@ name: Xcode 27 demo
 
 on:
   workflow_dispatch:
+    inputs:
+      rotation:
+        description: Test rotation on iPad Pro and iPhone Duo instead of the full phone demo
+        type: boolean
+        default: false
+  push:
+    branches: [publishing]
+    paths: [tests/xcode_check.py, templates/sim_screen.swift, templates/sim_agent.py]
 
 permissions:
   contents: read
 
 jobs:
   demo:
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON((github.event_name == 'push' || inputs.rotation) && '["iPad Pro 13-inch (M5)", "iPhone Duo"]' || '[""]') }}
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
@@ -18,5 +30,7 @@ jobs:
         run: |
           command -v ffmpeg >/dev/null || brew install ffmpeg
           ffmpeg -version
-      - name: Test the live simulator and an unsigned archive
+      - name: Exercise Device Hub on the runner
+        env:
+          DEMO_DEVICE: ${{ matrix.device }}
         run: python3 -Bu tests/xcode_check.py

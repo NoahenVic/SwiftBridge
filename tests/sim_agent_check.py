@@ -51,6 +51,21 @@ for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
     assert agent.window_profile(model, 5) == (45, 1152)
 assert agent.window_profile("iPhone 17 Pro", 3) == (60, None)
 
+# AVFoundation's timestamps make a bitrate cap produce grey pictures.
+# Check the actual command, including the fallback used on a busy iPad.
+for model, rate in [("iPhone 17 Pro", "60"), ("iPad", "30"), ("iPhone Duo", "30")]:
+    with patch.dict(os.environ, SIM_NAME=model), patch.object(agent.os, "cpu_count", return_value=3):
+        recorder = agent.Window()
+    with patch.object(recorder, "look", return_value=(7, 250, 216, 1100, 800)), \
+            patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
+            patch.object(agent, "publish_stream"):
+        recorder.record()
+        args = start.call_args.args[0]
+        assert "avfoundation" in args and "-maxrate" not in args and "-bufsize" not in args
+        assert args[args.index("-framerate") + 1] == args[args.index("-g") + 1] == rate
+        crop = args[args.index("-vf") + 1]
+        assert crop.startswith("crop=1100:800:250:216") and ("scale=896:650" in crop) == (rate == "30")
+
 # The 896-pixel video budget never scales touch coordinates. A new encoder
 # with the same codec must still be announced before the first rotated IDR.
 pad = agent.Window()

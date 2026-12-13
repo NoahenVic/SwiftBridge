@@ -3,6 +3,7 @@
 The session stays on the runner. No tunnel, signing key or upload is needed.
 """
 import base64
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from publish_check import step
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 NAME = "BridgeDemo"
 BUNDLE = "org.example.BridgeDemo"
+DEVICE = os.environ.get("DEMO_DEVICE", "")
 
 # A tap in the middle must reach the app, not the Device Hub toolbar.
 VIEW = """
@@ -29,10 +31,19 @@ import SwiftUI
 struct ContentView: View {
     @State private var color = Color.red
     @State private var text = ""
+    @State private var moving = false
     @FocusState private var editing: Bool
     var body: some View {
         color.ignoresSafeArea()
             .contentShape(Rectangle())
+            .overlay(alignment: .bottom) {
+                Circle().fill(.white).frame(width: 24, height: 24)
+                    .offset(x: moving ? 120 : -120, y: -50)
+                    .allowsHitTesting(false)
+                    .onAppear {
+                        withAnimation(.linear(duration: 1).repeatForever()) { moving = true }
+                    }
+            }
             .onTapGesture { color = .green }
             .simultaneousGesture(DragGesture().onEnded { _ in
                 color = .blue
@@ -106,8 +117,9 @@ def run(template, name, timeout=300):
     print("::endgroup::")
 
 
-def video_frame(token):
-    """Read the viewer's codec announcement and a decodable H.264 keyframe."""
+@contextmanager
+def video_packets(token):
+    """Stay on the same connection a viewer uses, including across rotation."""
     key = base64.b64encode(os.urandom(16)).decode()
     with socket.create_connection(("127.0.0.1", 8787), timeout=12) as sock, sock.makefile("rb") as stream:
         sock.sendall((f"GET /video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
@@ -118,12 +130,20 @@ def video_frame(token):
             pass
 
         def packet():
-            kind, length = stream.read(2)
+            header = stream.read(2)
+            assert len(header) == 2, "The video socket closed."
+            kind, length = header
             if length in (126, 127):
                 length = int.from_bytes(stream.read(2 if length == 126 else 8), "big")
             assert length < 8 * 1024 * 1024
             return kind, stream.read(length)
 
+        yield packet
+
+
+def video_frame(token):
+    """Read the viewer's codec announcement and a decodable H.264 keyframe."""
+    with video_packets(token) as packet:
         kind, data = packet()
         assert kind == 0x81 and json.loads(data)["codec"].startswith("avc1.")
         kind, data = packet()
@@ -134,12 +154,64 @@ def video_frame(token):
         until = time.monotonic() + 0.3
         for _ in range(160):
             kind, following = packet()
+            if kind == 0x89:  # A still screen has no more pictures.
+                break
             assert kind == 0x82 and following[1:9] > data[1:9]
             data = following
             h264.extend(data[9:])
             if time.monotonic() >= until:
                 break
     return int.from_bytes(data[1:9], "big"), counts(bytes(h264), "h264")
+
+
+def rotation(token, request):
+    """Time the first new keyframe on the original socket and decode it."""
+    helper = os.environ["SCREEN_HELPER"]
+    before = request("info")
+    assert before["device"] == DEVICE, before["device"]
+    print(f"Testing {DEVICE} on {before['cores']} cores, {before['capture']}")
+    # Find the toolbar button on the host. It is outside the simulated iOS UI.
+    elements = json.loads(subprocess.check_output([helper, "elements"], timeout=35))["elements"]
+    rotate = next((e for e in elements if "x" in e and e["role"] == "AXButton"
+                   and "rotate" in " ".join(e[k] for k in ("title", "label", "help", "id")).lower()), None)
+    if rotate:
+        _, x, y, w, h, _, _ = map(int, subprocess.check_output([helper, "window"], timeout=10).split())
+        at = {"x": (rotate["x"] + rotate["width"] / 2 - x) / w,
+              "y": (rotate["y"] + rotate["height"] / 2 - y) / h}
+        print("Device Hub rotate button", at)
+    else:
+        print("Using Device Hub's Rotate Left shortcut.")
+    with video_packets(token) as packet:
+        assert packet()[0] == 0x81
+        # Skip the initial cached frames and sample delivery while the demo moves.
+        started = time.monotonic()
+        frames = 0
+        while time.monotonic() - started < 5:
+            kind, _ = packet()
+            if time.monotonic() - started >= 1 and kind == 0x82:
+                frames += 1
+        print(f"Animated demo before rotation: {frames / (time.monotonic() - started - 1):.1f} fps")
+        started = time.monotonic()
+        if rotate:
+            request("tap", at)
+        else:
+            subprocess.run([helper, "serve"], input=b"key 123 cmd\n", check=True, timeout=10)
+        while time.monotonic() - started < 25:
+            kind, data = packet()
+            if kind != 0x81:
+                continue
+            assert json.loads(data)["codec"].startswith("avc1.")
+            kind, data = packet()
+            elapsed = time.monotonic() - started
+            assert kind == 0x82 and data[0] == 1, "A rotation needs a fresh keyframe."
+            after = request("info")
+            if (before["width"], before["height"]) == (after["width"], after["height"]):
+                continue
+            print(f"Rotation to first H.264 keyframe: {elapsed:.3f}s "
+                  f"({before['width']}x{before['height']} to {after['width']}x{after['height']})")
+            assert counts(data[9:], "h264")[0] >= 60, "The rotated keyframe did not show the red app."
+            return
+        raise AssertionError("The stream did not change dimensions after rotation.")
 
 
 def check_session():
@@ -231,6 +303,10 @@ def check_session():
             raise AssertionError("The fallback JPEG did not show the demo.")
         expect("launch", 0)
         print("Decoded a live H.264 frame from the video WebSocket.")
+        if DEVICE:
+            rotation(token, request)
+            expect("tap after rotation", 1, ("tap", {"x": .5, "y": .5}))
+            return
         expect("tap", 1, ("tap", {"x": .5, "y": .5}))
         expect("swipe", 2, ("swipe", {"x1": .5, "y1": .6, "x2": .5, "y2": .4}))
         expect("keyboard input", 0, ("type", {"text": "bridge"}))
@@ -256,11 +332,13 @@ def check(work):
     os.environ.update(RUNNER_TEMP=str(work), GITHUB_WORKSPACE=str(work),
                       GITHUB_ENV=str(work / "env"), GITHUB_OUTPUT=str(work / "output"), GITHUB_PATH=str(work / "paths"),
                       SCHEME=NAME, PROJECT_BUNDLE=BUNDLE, BUNDLE=BUNDLE, BUILD="12",
-                      TEAM="TEAM000001", CONFIGURATION="Debug", DEVICE="", VERSION="1.0.0")
+                      TEAM="TEAM000001", CONFIGURATION="Debug", DEVICE=DEVICE, VERSION="1.0.0")
     demo()
     run("publish.yml", "Check the iOS SDK")
     run("publish.yml", "Generate the Xcode project")
     run("workflow.yml", "Pick a simulator")
+    if DEVICE:
+        assert os.environ["SIM_NAME"] == DEVICE, "The requested model is missing."
     subprocess.run(["swiftc", "-O", "-o", "sim_screen", ".github/swiftbridge/sim_screen.swift"],
                    check=True, timeout=180)
     Path("helper.done").touch()
@@ -274,6 +352,8 @@ def check(work):
     run("sim.yml", "Open the Simulator window", 360)
     check_session()
     subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=180, check=True)
+    if DEVICE:
+        return
     run("publish.yml", "Archive for iOS", 600)
     Path("incoming").mkdir()
     shutil.move("archive.zip", "incoming/archive.zip")

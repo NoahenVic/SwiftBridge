@@ -41,23 +41,37 @@ and asks first. Automatic signing uses a third-party server during sign-in.
 
 ## Install
 
-SwiftBridge runs on Windows 10 and 11, on x64. In PowerShell:
+SwiftBridge runs on Windows 10 and 11, on x64. You don't need administrator
+rights or Rust.
+
+1. Download `SwiftBridge-Setup.exe` from the
+   [latest release](https://github.com/NoahenVic/SwiftBridge/releases/latest).
+   For a release without Setup, use the PowerShell command below.
+2. Double-click it, leave **Add SwiftBridge to my PATH** checked and click
+   **Install**. Setup works offline and adds a Start menu shortcut.
+3. Close and reopen your terminal. Type `sb` or `swiftbridge` in any folder
+   to open the menu. Run `sb doctor` to check Git and the GitHub CLI.
+
+To uninstall a copy installed by Setup, find **SwiftBridge** in Windows
+Settings under **Apps** and choose **Uninstall**. Setup removes the PATH
+entry it added and leaves your projects and settings alone.
+
+### Install from PowerShell
 
 ```powershell
 irm https://raw.githubusercontent.com/NoahenVic/SwiftBridge/main/install.ps1 | iex
 ```
 
-That downloads the newest published version, checks it against the release's
-SHA-256 list, puts `swiftbridge.exe` and `sb.exe` in
-`%LOCALAPPDATA%\Programs\SwiftBridge` and adds that folder to your PATH. It
-needs no administrator rights and no Rust. Open a new terminal afterwards, so
-that it knows the new PATH, and run `swiftbridge doctor`.
+The script downloads the newest published version and checks it against
+the release's SHA-256 list. Like Setup, it puts `swiftbridge.exe` and
+`sb.exe` in `%LOCALAPPDATA%\Programs\SwiftBridge` and adds that folder to
+your PATH. Open a new terminal afterwards and run `sb doctor`.
 
 To see what it does first, or to install somewhere else, save
 [install.ps1](install.ps1) and run it with `-To`, `-NoPath` or `-Beta`. The
 programs and their SHA-256 list are also on the
 [releases page](https://github.com/NoahenVic/SwiftBridge/releases), to
-download by hand.
+download by hand. The two individual executables run the CLI directly.
 
 ### Updating
 
@@ -82,7 +96,7 @@ as they are.
 
 If you have the optional [sideload helper](#on-your-own-iphone), an update
 brings it to the same version in the same way. If you do not have it, an
-update does not add it, and neither does `install.ps1`.
+update does not add it. Both Setup and `install.ps1` leave it out.
 
 An update that is cut off, by a closed terminal or a power cut, leaves you
 with programs that run: each one is the old version or the new one, never
@@ -684,6 +698,19 @@ cargo build --release
 The binary is `target\release\swiftbridge.exe`. A copy built this way is
 updated by building it again; `swiftbridge update` leaves it alone.
 
+To package the two Windows programs after the release build, run this from
+PowerShell at the repository root:
+
+```powershell
+.\installer\build.ps1 -Test
+```
+
+The script downloads a pinned copy of Inno Setup on first use, checks its
+SHA-256 digest and unpacks it in portable mode under `target\installer`.
+The result is `target\release\SwiftBridge-Setup.exe`. The optional `-Test`
+switch exercises installation, command lookup, a second install and removal
+with a temporary folder and registry keys, leaving your own PATH alone.
+
 The sideload helper is a crate of its own, in [sideload](sideload), with its
 own dependencies. Building SwiftBridge does not build it:
 
@@ -721,14 +748,15 @@ git push origin v0.3.0
 ```
 
 The [release workflow](.github/workflows/release.yml) tests and builds that
-commit on a Windows runner and publishes the programs with their SHA-256 list.
+commit on a Windows runner and publishes `SwiftBridge-Setup.exe`, the zip
+and the individual programs with their SHA-256 list.
 A tag with a hyphen, such as `v0.3.0-beta.1`, becomes a pre-release. If the
 tag and the version in `Cargo.toml` differ, nothing is published.
 
 The sideload helper is built in the same run and published as a file of its
 own, `swiftbridge-sideload-windows-x64.exe`, with its licence notices and the
-source of its LGPL library beside it. It is in the SHA-256 list and not in
-the zip. When a dependency of the helper changes, run
+source of its LGPL library beside it. The SHA-256 list covers the helper.
+The installer and zip leave it out. When a dependency of the helper changes, run
 `cargo run --example notices` in the `sideload` folder to write
 `sideload/NOTICES.md` again; a test fails until that is done.
 

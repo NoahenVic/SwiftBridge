@@ -10,6 +10,7 @@
 //   sim_screen display WIDTH HEIGHT  switches the Mac's display to that size
 //   sim_screen window                prints "id x y width height" of the device
 //                                    window, then the display's width and height
+//   sim_screen stream ID RATE EDGE   sends H.264 frames of that window
 //   sim_screen serve                 takes input commands, one per line
 //   sim_screen elements              prints what is in the device window, as
 //                                    macOS accessibility describes it, in JSON
@@ -23,6 +24,8 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ScreenCaptureKit
+import VideoToolbox
 
 func note(_ message: String) {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
@@ -97,6 +100,215 @@ func setDisplay(width: Int, height: Int) -> Bool {
     guard CGBeginDisplayConfiguration(&change) == .success else { return false }
     CGConfigureDisplayWithDisplayMode(change, display, mode, nil)
     return CGCompleteDisplayConfiguration(change, .forSession) == .success
+}
+
+// MARK: - Window video
+
+// VideoToolbox writes length-prefixed NAL units. The viewer expects Annex B,
+// with the parameter sets repeated on each independently decodable frame.
+func annexB(_ sample: CMSampleBuffer) -> Data {
+    guard let block = sample.dataBuffer, let format = sample.formatDescription else {
+        fail("missing H.264 data")
+    }
+    let start: [UInt8] = [0, 0, 0, 1]
+    var data = Data()
+    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+        as? [[CFString: Any]]
+    if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
+        var count = 0
+        var length: Int32 = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+            parameterSetCountOut: &count, nalUnitHeaderLengthOut: &length
+        ) == noErr, length == 4 else { fail("unexpected H.264 format") }
+        for index in 0..<count {
+            var bytes: UnsafePointer<UInt8>?
+            var size = 0
+            guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format, parameterSetIndex: index, parameterSetPointerOut: &bytes,
+                parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+            ) == noErr, let bytes else { fail("missing H.264 parameter set") }
+            data.append(contentsOf: start)
+            data.append(bytes, count: size)
+        }
+    }
+    let offset = data.count
+    let size = CMBlockBufferGetDataLength(block)
+    data.count += size
+    data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+        guard let base = bytes.baseAddress,
+              CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size,
+                                         destination: base.advanced(by: offset)) == noErr
+        else { fail("could not read H.264 frame") }
+        var at = offset
+        while at < bytes.count {
+            guard at + 4 <= bytes.count else { fail("short H.264 header") }
+            let length = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: at, as: UInt32.self)))
+            guard length > 0, at + 4 + length <= bytes.count else { fail("short H.264 unit") }
+            bytes[at] = 0
+            bytes[at + 1] = 0
+            bytes[at + 2] = 0
+            bytes[at + 3] = 1
+            at += 4 + length
+        }
+    }
+    return data
+}
+
+@available(macOS 14.0, *)
+final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
+    let queue = DispatchQueue(label: "SwiftBridge.video")
+    let rate: Int
+    let edge: Int
+    // Capture callbacks, geometry changes and compressed output all use queue.
+    private var frame = CGRect.zero
+    private var width = 0
+    private var height = 0
+    private var encoder: VTCompressionSession?
+    private var pending = 0
+    private var latest: CMSampleBuffer?
+
+    init(rate: Int, edge: Int) {
+        self.rate = rate
+        self.edge = edge
+    }
+
+    func configuration(_ rect: CGRect) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        let scale = min(1, CGFloat(edge) / max(rect.width, rect.height))
+        config.width = Int(rect.width * scale) / 2 * 2
+        config.height = Int(rect.height * scale) / 2 * 2
+        config.minimumFrameInterval = CMTime(value: 1, timescale: Int32(rate))
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.queueDepth = 3
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.scalesToFit = true
+        return config
+    }
+
+    func configure(_ rect: CGRect, _ config: SCStreamConfiguration) {
+        frame = rect
+        width = config.width
+        height = config.height
+        latest = nil
+        pending = 0
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: Int32(config.width), height: Int32(config.height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
+            refcon: nil, compressionSessionOut: &session)
+        guard status == noErr, let session else { fail("H.264 encoder unavailable (\(status))") }
+        let properties: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: true,
+            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: rate,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 1,
+            kVTCompressionPropertyKey_ExpectedFrameRate: rate,
+            kVTCompressionPropertyKey_AverageBitRate: min(4_000_000, config.width * config.height * 5)
+        ]
+        guard VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary) == noErr
+        else { fail("could not configure live H.264") }
+        encoder = session
+        // A still screen needs no heartbeat. Only time the first frame from
+        // a new encoder, so a failed resize can fall back to ffmpeg.
+        let before = sent
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            if let self, self.encoder === session, self.sent == before {
+                fail("no frame from the new window encoder")
+            }
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        fail("window capture stopped: \(error.localizedDescription)")
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .screen, sample.isValid, let image = sample.imageBuffer,
+              let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                  as? [[SCStreamFrameInfo: Any]])?.first,
+              info[.status] as? Int == SCFrameStatus.complete.rawValue
+        else { return }
+        // A final old frame can arrive while the stream changes dimensions.
+        guard CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height
+        else { return }
+        latest = sample
+        encodeLatest()
+    }
+
+    private var sent = 0
+
+    func writeFrame(_ data: Data) {
+        let header = "\(Int(frame.minX)) \(Int(frame.minY)) \(Int(frame.width)) \(Int(frame.height)) \(data.count)\n"
+        FileHandle.standardOutput.write(Data(header.utf8))
+        if !data.isEmpty {
+            FileHandle.standardOutput.write(data)
+            sent += 1
+        }
+    }
+
+    func encodeLatest() {
+        guard pending < 2, let sample = latest, let image = sample.imageBuffer,
+              let session = encoder else { return }
+        latest = nil
+        pending += 1
+        let result = VTCompressionSessionEncodeFrame(
+            session, imageBuffer: image, presentationTimeStamp: sample.presentationTimeStamp,
+            duration: .invalid, frameProperties: nil, infoFlagsOut: nil
+        ) { [weak self] status, flags, encoded in
+            guard let self else { return }
+            self.queue.async {
+                guard self.encoder === session else { return }
+                self.pending -= 1
+                guard status == noErr else { fail("H.264 encoding failed (\(status))") }
+                if let encoded { self.writeFrame(annexB(encoded)) }
+                self.encodeLatest()
+            }
+        }
+        if result != noErr { fail("could not encode the window (\(result))") }
+    }
+
+    func record(_ id: Int) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let window = content.windows.first(where: { $0.windowID == CGWindowID(id) }),
+              let selected = deviceWindow(), selected.id == id else { fail("device window changed") }
+        var rect = selected.frame
+        let config = configuration(rect)
+        queue.sync { configure(rect, config) }
+        let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window),
+                              configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await stream.startCapture()
+        // Leave capture running when Device Hub rotates or unfolds. Wait for
+        // two equal sizes so an animated resize doesn't create many encoders.
+        var previous = rect
+        while getppid() != 1 {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID) as? [[String: Any]]
+            guard let raw = info?.first?[kCGWindowBounds as String],
+                  let next = CGRect(dictionaryRepresentation: raw as! CFDictionary),
+                  next.width >= 64, next.height >= 64 else { fail("device window disappeared") }
+            defer { previous = next }
+            guard next != rect, next.size == previous.size else { continue }
+            if next.size != rect.size {
+                let updated = configuration(next)
+                queue.sync { configure(next, updated) }
+                try await stream.updateConfiguration(updated)
+            } else {
+                // Moving a window need not change its pixels.
+                queue.sync {
+                    frame = next
+                    writeFrame(Data())
+                }
+            }
+            rect = next
+        }
+    }
 }
 
 // MARK: - Input
@@ -567,6 +779,15 @@ case "window":
         "\(window.id) \(Int(frame.minX)) \(Int(frame.minY)) \(Int(frame.width)) \(Int(frame.height))",
         "\(CGDisplayPixelsWide(display)) \(CGDisplayPixelsHigh(display))"
     )
+case "stream":
+    guard #available(macOS 14.0, *), numbers.count == 3 else { fail("window capture unavailable") }
+    Task {
+        do {
+            try await WindowVideo(rate: Int(numbers[1]), edge: Int(numbers[2])).record(Int(numbers[0]))
+            exit(0)
+        } catch { fail(error.localizedDescription) }
+    }
+    dispatchMain()
 case "serve":
     while let line = readLine() {
         print(perform(line) ? "ok" : "bad")

@@ -360,6 +360,15 @@
     if (build.state === "failed") errors.textContent = (build.errors || []).join("\n");
   }
 
+  // Follow the picture on screen. An /info request sent before the device
+  // turned can arrive after the first frame in the new orientation.
+  function fitPicture(width, height) {
+    if (width && height) document.documentElement.style.setProperty("--shape", String(width / height));
+  }
+  screen.onload = () => {
+    if (windowMode && !videoLive) fitPicture(screen.naturalWidth, screen.naturalHeight);
+  };
+
   async function loadInfo() {
     try {
       const reply = await fetch(base + "info", { cache: "no-store" });
@@ -367,9 +376,7 @@
       if (!reply.ok) return;
       info = await reply.json();
       secondsLeft = info.seconds_left;
-      if (info.width && info.height) {
-        document.documentElement.style.setProperty("--shape", String(info.width / info.height));
-      }
+      if (info.mode !== "window" || (!videoLive && !picture)) fitPicture(info.width, info.height);
       const name = [info.device, info.runtime].filter(Boolean).join(" · ");
       label("device", name || "simulator", "live");
       if (info.mode === "window" && !windowMode) {
@@ -439,7 +446,7 @@
 
   // Video: H.264 pushed over a WebSocket and decoded by the browser. Each
   // message is one frame: a byte that is 1 for a key frame, eight bytes of
-  // time, then the data. A text message first names the codec.
+  // time, then the data. A text message names each new encoder's codec.
   function watchVideo() {
     if (ended || !("VideoDecoder" in window)) return;
     const address = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base + "video";
@@ -447,47 +454,68 @@
     socket.binaryType = "arraybuffer";
     const paint = canvas.getContext("2d");
     let decoder = null;
-    let needKey = true;   // decoding can only start, or resume, at a key frame
+    let needKey = true;
+    let config;
+    let pending = null;
+    let redraw = null;
 
-    const stop = () => {
-      videoLive = false;
-      canvas.hidden = true;
+    function discard() {
+      if (redraw !== null) cancelAnimationFrame(redraw);
+      redraw = null;
+      if (pending) pending.close();
+      pending = null;
       if (decoder && decoder.state !== "closed") decoder.close();
       decoder = null;
-    };
+    }
+
+    // Decode the entire dependency chain, but draw only the newest frame
+    // for each browser repaint. This also handles a burst on a slow link.
+    function display(image) {
+      if (pending) pending.close();
+      pending = image;
+      if (redraw !== null) return;
+      redraw = requestAnimationFrame(() => {
+        redraw = null;
+        const next = pending;
+        pending = null;
+        try {
+          if (ended) return;
+          if (!videoLive || canvas.width !== next.displayWidth || canvas.height !== next.displayHeight) {
+            canvas.width = next.displayWidth;
+            canvas.height = next.displayHeight;
+            if (windowMode) fitPicture(canvas.width, canvas.height);
+          }
+          paint.drawImage(next, 0, 0);
+          shown += 1;
+          if (!videoLive) {
+            videoLive = true;
+            canvas.hidden = false;
+            element("veil").hidden = true;
+          }
+        } finally {
+          next.close();
+        }
+      });
+    }
 
     socket.onmessage = (event) => {
       if (typeof event.data === "string") {
-        if (decoder && decoder.state !== "closed") decoder.close();
-        decoder = new VideoDecoder({
-          output: (image) => {
-            if (canvas.width !== image.displayWidth || canvas.height !== image.displayHeight) {
-              canvas.width = image.displayWidth;
-              canvas.height = image.displayHeight;
-            }
-            paint.drawImage(image, 0, 0);
-            image.close();
-            shown += 1;
-            if (!videoLive && !ended) {
-              videoLive = true;
-              canvas.hidden = false;
-              element("veil").hidden = true;
-            }
-          },
-          error: () => socket.close(),
-        });
-        decoder.configure({ codec: JSON.parse(event.data).codec, optimizeForLatency: true });
+        discard();
+        config = { codec: JSON.parse(event.data).codec, optimizeForLatency: true };
+        decoder = new VideoDecoder({ output: display, error: () => socket.close() });
+        decoder.configure(config);
         needKey = true;
         return;
       }
       if (!decoder || decoder.state !== "configured") return;
       const key = new DataView(event.data).getUint8(0) === 1;
-      // If the decoder is seconds behind, drop frames until the next key
-      // frame rather than showing the simulator later and later. A short
-      // queue is normal: a viewer that joins is sent a burst to catch up
-      // with, and the decoder works through that faster than it arrives.
-      if (decoder.decodeQueueSize > 120) needKey = true;
       if (needKey && !key) return;
+      // Only a key frame can replace unfinished decode work. In particular,
+      // keep the last delta before a screen goes still.
+      if (key && decoder.decodeQueueSize > 6) {
+        decoder.reset();
+        decoder.configure(config);
+      }
       needKey = false;
       decoder.decode(new EncodedVideoChunk({
         type: key ? "key" : "delta",
@@ -496,11 +524,11 @@
       }));
     };
     socket.onclose = () => {
-      // Video that was playing is restarted at once: it stops like this when
-      // the device is rotated. Video that never started is not ready yet.
       const wasLive = videoLive;
-      stop();
-      if (!ended) setTimeout(watchVideo, wasLive ? 700 : 3000);
+      videoLive = false;
+      canvas.hidden = true;
+      discard();
+      if (!ended) setTimeout(watchVideo, wasLive ? 250 : 1500);
     };
     socket.onerror = () => socket.close();
   }

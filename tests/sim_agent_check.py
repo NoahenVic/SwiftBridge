@@ -7,6 +7,7 @@ describing its screen is waited for.
 Prints "ok" when everything holds. `cargo test` runs it (tests/agent.rs).
 """
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -20,6 +21,55 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
 spec = importlib.util.spec_from_file_location("sim_agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
+
+# A slow socket must jump to a complete group, even during rotation. A
+# second socket that kept up must see every dependent frame in order.
+key = b"\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x65\x88"
+delta = b"\x00\x00\x01\x41\x01"
+video = agent.Video()
+video.publish(delta)
+assert video.after(0, 0) is None
+video.publish(key)
+first, settings, message = video.after(0, 0)
+assert settings[1] == "avc1.42001f" and message[0] == 1 and message[9:] == key
+video.publish(delta)
+second, same, message = video.after(first, 0)
+assert same == settings and message[0] == 0 and message[9:] == delta
+assert video.after(second, 0) is None
+for _ in range(300):
+    video.publish(delta)
+assert len(video.group) <= agent.MAX_GROUP
+video.publish(key)
+video.publish(delta)
+recent, same, message = video.after(first, 0)
+assert same == settings and recent > second + 1 and message[0] == 1
+assert video.after(0, 0)[0] == recent
+assert video.after(recent, 0)[2][9:] == delta
+
+for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
+    assert agent.window_profile(model, 3) == (30, 896)
+    assert agent.window_profile(model, 5) == (45, 1152)
+assert agent.window_profile("iPhone 17 Pro", 3) == (60, None)
+
+# The 896-pixel video budget never scales touch coordinates. A new encoder
+# with the same codec must still be announced before the first rotated IDR.
+pad = agent.Window()
+pad.left, pad.top, pad.width, pad.height = 534, 225, 536, 778
+with patch.object(agent, "VIDEO", video):
+    pad.read_frame(io.BytesIO(f"250 216 1100 800 {len(key)}\n".encode() + key))
+    rotated, changed, message = video.after(recent, 0)
+    assert changed[0] > same[0] and changed[1] == same[1] and message[0] == 1
+    with patch.object(pad, "send") as send:
+        pad.mouse("down", 1, 0.5)
+        send.assert_called_once_with("down 1349.0 615.5")
+    pad.read_frame(io.BytesIO(b"240 210 1100 800 0\n"))
+    assert (pad.left, pad.top) == (240, 210) and video.after(rotated, 0) is None
+    for bad in [b"0 0 100 200 11\nshort", b"0 0 100 200 999999999\n", b"0 0 0 200 0\n"]:
+        try:
+            pad.read_frame(io.BytesIO(bad))
+            raise AssertionError("an invalid frame changed the window")
+        except ValueError:
+            assert (pad.width, pad.height) == (1100, 800)
 
 assert agent.kind_of("AXStaticText") == "text"
 assert agent.kind_of("XCUIElementTypeStaticText") == "text"

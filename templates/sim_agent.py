@@ -137,8 +137,9 @@ CAPTURE = {"rate": 30, "scale": 50, "quality": 45}
 # every 20 seconds or so. Full size gave a steady 20-27, and the encoder
 # shrinks the pictures instead.
 VIDEO_CAPTURE = {"rate": 30, "scale": 100, "quality": 45}
-# Video frames a viewer may fall behind before it is cut off to reconnect.
-VIEWER_BACKLOG = 240
+# The encoders send a key frame at least once per second. Bound the cache
+# even if an encoder stops doing so.
+MAX_GROUP = WINDOW_RATE * 2
 # The shortest a press may last. A press and release in the same instant,
 # as a script or a very quick click makes, goes unnoticed by iOS.
 SHORTEST_PRESS = 0.05
@@ -290,89 +291,69 @@ class Rate:
         return round(len(recent) / self.WINDOW, 1)
 
 
-class Viewer:
-    """One connection that is watching the video."""
-
-    def __init__(self):
-        self.waiting = queue.Queue(maxsize=VIEWER_BACKLOG)
-        self.dropped = False
-
-
 class Video:
-    """The H.264 stream, and who is watching it.
+    """Keep only the current independently decodable group of H.264 frames.
 
-    H.264 frames build on the frames before them, back to the last key frame.
-    So the frames since that key frame are kept, and a viewer that joins is
-    first sent those, which lets it start decoding straight away.
+    Each viewer has a cursor. When a socket falls behind, the next key
+    frame replaces its backlog. Never skip just part of a chain of deltas.
     """
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.changed = threading.Condition()
         self.group = []
         self.codec = None
-        self.viewers = set()
-        self.began = time.time()
-        # Whether a first key frame has been seen since the stream began.
-        self.live = False
+        self.number = 0
+        self.generation = 0
+        self.began = time.monotonic()
 
     def restart(self):
-        """Forgets the stream so far, for when a new one begins with another
-        size. Whoever is watching is cut off and connects again."""
-        with self.lock:
-            self.group = []
+        """A new encoder needs a new decoder, even for the same codec.
+        Keep the WebSocket open while the first key frame is on its way."""
+        with self.changed:
+            self.group.clear()
             self.codec = None
-            self.live = False
-            for viewer in self.viewers:
-                viewer.dropped = True
-            self.viewers = set()
+            self.generation += 1
+            self.changed.notify_all()
 
     def publish(self, frame):
         """Takes one encoded frame and passes it to every viewer."""
         key = False
+        codec = None
         for unit in UNIT_START.finditer(frame):
             kind = unit.group(1)[0] & 0x1F
             if kind == 7:
                 # The stream's settings: profile, constraints and level. The
                 # browser's decoder is configured with exactly these.
                 at = unit.end()
-                self.codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
+                if at + 3 <= len(frame):
+                    codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
             elif kind == 5:
                 key = True
 
         ENCODED.tick()
-        microseconds = int((time.time() - self.began) * 1_000_000)
+        microseconds = int((time.monotonic() - self.began) * 1_000_000)
         message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
-        with self.lock:
+        with self.changed:
             if key:
-                if not self.live:
-                    self.live = True
+                if not codec:
+                    return
+                if not self.codec:
                     log("video is live")
-                self.group = []
-            elif not self.group:
-                return  # Nothing can be decoded before the first key frame.
+                self.codec = codec
+                self.group.clear()
+            elif not self.group or len(self.group) >= MAX_GROUP:
+                return
             self.group.append(message)
-            for viewer in list(self.viewers):
-                try:
-                    viewer.waiting.put_nowait(message)
-                except queue.Full:
-                    viewer.dropped = True
-                    self.viewers.discard(viewer)
+            self.number += 1
+            self.changed.notify_all()
 
-    def join(self):
-        viewer = Viewer()
-        with self.lock:
-            for message in self.group:
-                viewer.waiting.put_nowait(message)
-            self.viewers.add(viewer)
-        return viewer
-
-    def leave(self, viewer):
-        with self.lock:
-            self.viewers.discard(viewer)
-
-    def watched(self):
-        with self.lock:
-            return bool(self.viewers)
+    def after(self, number, wait):
+        with self.changed:
+            if not self.changed.wait_for(lambda: self.group and self.number > number, wait):
+                return None
+            first = self.number - len(self.group) + 1
+            next_number = max(first, number + 1)
+            return next_number, (self.generation, self.codec), self.group[next_number - first]
 
 
 def split_frames(stream):
@@ -859,6 +840,14 @@ def device_part(everything):
     raise RuntimeError("the Simulator's window shows no device")
 
 
+def window_profile(name, cores):
+    """Keep enough CPU for Device Hub to draw the large simulator displays.
+    Width and height used for input always stay in the Mac's coordinates."""
+    if name.startswith("iPad") or name == "iPhone Duo":
+        return (30, 896) if cores <= 3 else (45, 1152)
+    return WINDOW_RATE, None
+
+
 class Window:
     """The simulator as its own window on the Mac's screen.
 
@@ -877,7 +866,8 @@ class Window:
         self.top = 0
         self.width = 0
         self.height = 0
-        self.capture = {"rate": WINDOW_RATE}
+        rate, self.edge = window_profile(os.environ.get("SIM_NAME", ""), os.cpu_count() or 1)
+        self.capture = {"rate": rate}
         self.input = None
         self.pressed_at = 0.0
         # One reading of the screen's elements at a time.
@@ -926,32 +916,84 @@ class Window:
     # Seeing
 
     def record_forever(self):
+        if self.edge:
+            try:
+                self.stream()
+            except Exception as error:
+                log(f"window stream stopped: {error}. Trying ffmpeg.")
+                VIDEO.restart()
         wait_for_ffmpeg()
         while True:
             try:
-                self.record()
+                if self.record():
+                    continue  # The geometry changed. Start the new crop now.
             except Exception as error:
                 log(f"recording stopped: {error}")
             time.sleep(1)
+
+    def stream(self):
+        """Read complete H.264 frames directly from the window helper.
+
+        The first frame at a new size carries the new mouse coordinates.
+        There is no need to probe for frame boundaries or restart capture.
+        """
+        rate = self.capture["rate"]
+        log(f"starting window capture at up to {rate} fps and {self.edge} pixels")
+        with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(self.edge)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as helper:
+            # A runner may allow screen recording but lack a usable encoder.
+            timeout = threading.Timer(15, helper.kill)
+            timeout.start()
+            try:
+                while True:
+                    self.read_frame(helper.stdout)
+                    timeout.cancel()
+            finally:
+                timeout.cancel()
+                helper.kill()
+
+    def read_frame(self, pipe):
+        header = pipe.readline(128)
+        if not header:
+            raise RuntimeError("the screen helper exited")
+        left, top, width, height, size = map(int, header.split())
+        if not header.endswith(b"\n") or min(width, height) < 64 or not 0 <= size <= 8 * 1024 * 1024:
+            raise ValueError("invalid window frame header")
+        data = pipe.read(size)
+        if len(data) != size:
+            raise ValueError("short window frame")
+        if (width, height) != (self.width, self.height):
+            VIDEO.restart()
+            log(f"window resized to {width}x{height}")
+        self.left, self.top, self.width, self.height = left, top, width, height
+        if data:
+            VIDEO.publish(data)
 
     def record(self):
         """Records the window as video until the recording ends or the
         window moves or changes size, as it does when the device is rotated."""
         recording = self.look()
         _, left, top, width, height = recording
+        rate = self.capture["rate"]
+        crop = f"crop={width}:{height}:{left}:{top}"
+        if self.edge and max(width, height) > self.edge:
+            scale = self.edge / max(width, height)
+            crop += f",scale={int(width * scale) // 2 * 2}:{int(height * scale) // 2 * 2}:flags=fast_bilinear"
         source = [
-            "-f", "avfoundation", "-framerate", str(WINDOW_RATE), "-capture_cursor", "0",
+            "-probesize", "32", "-fpsprobesize", "0",
+            "-f", "avfoundation", "-framerate", str(rate), "-capture_cursor", "0",
             "-pixel_format", "nv12", "-i", "Capture screen 0:none",
             # Only the part of the screen where the window is.
-            "-vf", f"crop={width}:{height}:{left}:{top}",
+            "-vf", crop,
         ]
         encoder = subprocess.Popen(
-            encoder_command(source, WINDOW_RATE * 2),
+            encoder_command(source, rate),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
         VIDEO.restart()
         log(f"recording the window: {width}x{height} at {left},{top}")
-        threading.Thread(target=self.watch_window, args=(encoder, recording), daemon=True).start()
+        resized = threading.Event()
+        threading.Thread(target=self.watch_window, args=(encoder, recording, resized), daemon=True).start()
         threading.Thread(target=self.pass_on_complaints, args=(encoder,), daemon=True).start()
         try:
             publish_stream(encoder.stdout)
@@ -961,6 +1003,8 @@ class Window:
             except OSError:
                 pass
             log(f"the recording ended with code {encoder.wait()}")
+            VIDEO.restart()
+        return resized.is_set()
 
     def pass_on_complaints(self, encoder):
         """Logs what ffmpeg says, leaving out what it repeats about the
@@ -972,15 +1016,16 @@ class Window:
                 seen.add(text)
                 log(f"ffmpeg: {text[:200]}")
 
-    def watch_window(self, encoder, recording):
+    def watch_window(self, encoder, recording, resized):
         while encoder.poll() is None:
             time.sleep(1)
             try:
                 now = self.find()
             except Exception:
                 continue
-            if now != recording:
+            if now != recording and encoder.poll() is None:
                 log("the window changed, recording it again")
+                resized.set()
                 try:
                     encoder.kill()
                 except OSError:
@@ -1815,7 +1860,7 @@ def encode_pictures():
         # A fixed size, whatever comes in.
         "-vf", f"scale={width}:{height}:flags=fast_bilinear",
     ]
-    command = encoder_command(source, FRAME_RATE * 2, 2500)
+    command = encoder_command(source, FRAME_RATE, 2500)
     while True:
         encoder = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
@@ -2000,9 +2045,9 @@ class Handler(BaseHTTPRequestHandler):
     def stream_video(self):
         """Upgrades to a WebSocket and pushes video frames down it.
 
-        The first message is text and names the codec. Every message after it
-        is one frame: a byte that is 1 for a key frame, eight bytes of time in
-        microseconds, then the H.264 data.
+        A text message names the codec at startup and after each resize.
+        Each binary message is one frame: a byte that is 1 for a key frame,
+        eight bytes of time in microseconds, then the H.264 data.
         """
         global last_seen
         if VIDEO.codec is None:
@@ -2010,26 +2055,26 @@ class Handler(BaseHTTPRequestHandler):
         if not self.upgrade():
             return
 
-        viewer = VIDEO.join()
+        number = 0
         named = None
         try:
-            while not viewer.dropped and not os.path.exists(STOP_FILE):
-                if VIDEO.codec != named and VIDEO.codec is not None:
-                    named = VIDEO.codec
-                    announcement = json.dumps({"codec": named}).encode()
-                    self.wfile.write(websocket_frame(1, announcement))
-                try:
-                    message = viewer.waiting.get(timeout=5)
-                except queue.Empty:
+            while not os.path.exists(STOP_FILE):
+                item = VIDEO.after(number, 2)
+                if item is None:
+                    if VIDEO.codec is None:
+                        break  # Let the viewer show JPEGs if capture failed.
                     self.wfile.write(websocket_frame(9, b""))
                     last_seen = time.time()
                     continue
+                number, settings, message = item
+                if settings != named:
+                    named = settings
+                    announcement = json.dumps({"codec": named[1]}).encode()
+                    self.wfile.write(websocket_frame(1, announcement))
                 self.wfile.write(websocket_frame(2, message))
                 last_seen = time.time()
         except OSError:
             pass  # The viewer went away.
-        finally:
-            VIDEO.leave(viewer)
 
     def take_input(self):
         """Upgrades to a WebSocket and acts on the touches and keys that come

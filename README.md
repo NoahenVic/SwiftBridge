@@ -88,11 +88,9 @@ swiftbridge update
 
 An update is downloaded over HTTPS from this repository's releases and from
 nowhere else. Each program is checked against the release's SHA-256 list
-before anything installed is touched. The new program is then started once to
-see that it runs; if it does not, or if replacing fails halfway, the version
-you had is put back. Only the two programs are replaced: your apps, your
-settings and what the CLI remembers are not part of the installation and stay
-as they are.
+before anything installed is touched. SwiftBridge starts each replacement
+to check its version. If any check or replacement fails, SwiftBridge rolls
+back the whole update. Your apps and settings stay in place.
 
 If you have the optional [sideload helper](#on-your-own-iphone), an update
 brings it to the same version in the same way. If you do not have it, an
@@ -291,6 +289,11 @@ it beside `swiftbridge.exe`. This is a separate download of about 13 MB and
 includes a [library under the LGPL](#license). If the warnings change, you
 are asked again. Without a terminal nothing is downloaded or installed.
 There is no MCP tool for either method.
+
+SwiftBridge checks that the helper matches its version and understands
+both signing methods. If a replacement download fails, signing stops.
+Reconnect and try `sb install` again. For a build from source, point
+`SWIFTBRIDGE_SIDELOAD` at a helper built from the same checkout.
 
 ### Automatic signing
 

@@ -106,6 +106,12 @@ jobs:
             "$LGPL-$LGPL_VERSION-source.tar.gz" > SHA256SUMS
           cat SHA256SUMS
           ./swiftbridge-windows-x64.exe --version
+          ./sb-windows-x64.exe --version
+          PROTOCOL=$(./swiftbridge-sideload-windows-x64.exe --signing-protocol)
+          if [ "$PROTOCOL" != "swiftbridge-sideload signing-v1 ${TAG#v}" ]; then
+            echo "error: this helper does not match SwiftBridge's signing protocol"
+            exit 1
+          fi
           SAID=$(./swiftbridge-sideload-windows-x64.exe --version)
           echo "$SAID"
           if [ "$SAID" != "swiftbridge-sideload ${TAG#v}" ]; then

@@ -568,7 +568,7 @@ fn install(
     }
 
     pause("verifying");
-    if let Err(err) = works(&swaps[0].file) {
+    if let Err(err) = swaps.iter().try_for_each(|swap| works(&swap.file)) {
         put_back(&swaps);
         return Err(err.context("the new version did not start; the previous version was put back"));
     }
@@ -646,20 +646,6 @@ pub(crate) fn add(
     }
     let _ = fs::remove_file(&swap.aside);
     Ok(swap.file)
-}
-
-/// The version a program reports when asked, or `None` when it does not
-/// start or says something else.
-pub(crate) fn reports(file: &Path) -> Option<Version> {
-    let mut command = Command::new(file);
-    command.arg("--version").stdin(Stdio::null());
-    crate::proc::quiet(&mut command);
-    let out = command.output().ok()?;
-    let said = String::from_utf8_lossy(&out.stdout);
-    out.status
-        .success()
-        .then(|| Version::parse(said.split_whitespace().last().unwrap_or_default()))
-        .flatten()
 }
 
 /// Checks that a newly installed program starts and is the version expected.
@@ -1153,6 +1139,23 @@ pub(crate) mod tests {
 
         let empty = stand(|_| HashMap::new());
         assert!(newest(&empty.source, false, WAIT).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_bad_helper_rolls_back_both_commands_too() {
+        let github = stand(|base| published_with_helper(base, &["v0.8.0"]));
+        let release = newest(&github.source, false, WAIT).unwrap().unwrap();
+        let dir = installed("helper-rollback");
+        let helper = dir.join(PLATFORM.file(HELPER));
+        fs::write(&helper, "swiftbridge-sideload v0.7.0").unwrap();
+        let before = contents(&dir);
+        let error = install(&github.source, &release, &PLATFORM, &dir, |file| {
+            if file == helper { bail!("helper version mismatch"); }
+            Ok(())
+        }).unwrap_err();
+        assert!(format!("{error:#}").contains("helper version mismatch"));
+        assert_eq!(contents(&dir), before);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

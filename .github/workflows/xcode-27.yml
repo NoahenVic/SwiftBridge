@@ -2,6 +2,9 @@ name: Xcode 27 demo
 
 on:
   workflow_dispatch:
+  push:
+    branches: [publishing]
+    paths: [tests/xcode_check.py]
 
 permissions:
   contents: read
@@ -14,5 +17,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test the simulator and an unsigned archive
+      - name: Check the video encoder
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -version
+      - name: Test the live simulator and an unsigned archive
         run: python3 -Bu tests/xcode_check.py

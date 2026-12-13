@@ -1,15 +1,20 @@
 """Exercise the actual workflow commands on a fresh GitHub-hosted Mac.
 
-No remote session, signing credentials, app repository or upload is needed.
+The session stays on the runner. No tunnel, signing key or upload is needed.
 """
+import base64
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.request import Request, urlopen
 
 from publish_check import step
 
@@ -23,12 +28,25 @@ import SwiftUI
 
 struct ContentView: View {
     @State private var color = Color.red
+    @State private var text = ""
+    @FocusState private var editing: Bool
     var body: some View {
         color.ignoresSafeArea()
-            .overlay(Text("SwiftBridge demo"))
             .contentShape(Rectangle())
             .onTapGesture { color = .green }
-            .simultaneousGesture(DragGesture().onEnded { _ in color = .blue })
+            .simultaneousGesture(DragGesture().onEnded { _ in
+                color = .blue
+                editing = true
+            })
+            .overlay(alignment: .top) {
+                TextField("SwiftBridge demo", text: $text)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($editing)
+                    .onChange(of: text) {
+                        if text.contains("bridge") { color = .red; editing = false }
+                    }
+                    .padding()
+            }
     }
 }
 """
@@ -74,7 +92,6 @@ def demo():
     helpers.mkdir(parents=True)
     for name in ("sim_screen.swift", "sim_runtime.py", "sim_agent.py"):
         shutil.copy(TEMPLATES / name, helpers)
-    sys.path.insert(0, str(helpers.resolve()))
 
 
 def run(template, name, timeout=300):
@@ -94,9 +111,37 @@ def run(template, name, timeout=300):
     print("::endgroup::")
 
 
-def check_input():
-    import sim_agent
+def video_frame(token):
+    """Read the viewer's codec announcement and a decodable H.264 keyframe."""
+    key = base64.b64encode(os.urandom(16)).decode()
+    with socket.create_connection(("127.0.0.1", 8787), timeout=12) as sock, sock.makefile("rb") as stream:
+        sock.sendall((f"GET /video HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                      f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\n\r\n").encode())
+        assert b" 101 " in stream.readline()
+        while stream.readline() not in (b"\r\n", b""):
+            pass
 
+        def packet():
+            kind, length = stream.read(2)
+            if length in (126, 127):
+                length = int.from_bytes(stream.read(2 if length == 126 else 8), "big")
+            assert length < 8 * 1024 * 1024
+            return kind, stream.read(length)
+
+        kind, data = packet()
+        assert kind == 0x81 and json.loads(data)["codec"].startswith("avc1.")
+        kind, data = packet()
+        assert kind == 0x82 and data[0] == 1
+        h264 = data[9:]
+        # A cached keyframe alone does not prove that the stream is moving.
+        kind, following = packet()
+        assert kind == 0x82 and following[1:9] > data[1:9]
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "h264", "-i", "pipe:0",
+                    "-frames:v", "1", "-y", "video.png"], input=h264, check=True, timeout=30)
+
+
+def check_session():
     if os.environ["SCREEN_ROUTE"] != "window":
         # Show only simulator host windows from this disposable runner.
         subprocess.run(["swift", "-e", """
@@ -111,36 +156,93 @@ def check_input():
             }
         """], timeout=60)
     assert os.environ["SCREEN_ROUTE"] == "window" and os.environ["SCREEN_HOST"] == "hub"
-    device = sim_agent.Window()
-    device.start()
+    # The remote for the agent's real fetch/build/install loop is a second
+    # disposable folder on this Mac. Nothing is pushed to GitHub.
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=SwiftBridge Demo",
+                        "-c", "user.email=demo@example.invalid",
+                        *args], check=True, timeout=30)
+
+    git("init", "-q", "-b", "demo")
+    git("add", "Sources", "project.yml", ".github/swiftbridge")
+    git("commit", "-qm", "Start the demo in red")
+    git("clone", "-q", "--local", ".", "editor")
+    git("remote", "add", "origin", str(Path("editor").resolve()))
+    source = Path("editor/Sources") / NAME / "ContentView.swift"
+    source.write_text(VIEW.replace("color = Color.red", "color = Color.green"))
+    git("-C", "editor", "commit", "-qam", "Start the demo in green")
+
+    token = secrets.token_hex(32)
+    env = dict(os.environ, SESSION_TOKEN=token, GITHUB_REF_NAME="demo",
+               STOP_FILE=str(Path("stop").resolve()))
+
+    def request(endpoint, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = Request("http://127.0.0.1:8787/" + endpoint, data,
+                      {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        with urlopen(req, timeout=20) as response:
+            return response.read() if endpoint == "frame" else json.load(response)
 
     def counts(image):
         rgb = subprocess.check_output(["./probe", image], text=True, timeout=20)
         return list(map(int, rgb.split()))
 
-    print("Simulator screenshot RGB counts", counts("out/screenshot.png"))
+    def expect(name, channel, gesture=None):
+        for attempt in range(15):
+            if gesture and attempt % 4 == 0:
+                request(*gesture)
+            time.sleep(2)
+            picture = request("frame")
+            if not picture:
+                continue
+            Path("window.jpg").write_bytes(picture)
+            rgb = counts("window.jpg")
+            print(name, rgb)
+            if rgb[channel] >= 60:
+                print(f"Confirmed {name} in the Device Hub window.")
+                return
+        raise AssertionError(f"Device Hub did not show the expected color after {name}.")
+
+    agent = subprocess.Popen([sys.executable, "-Bu", ".github/swiftbridge/sim_agent.py"],
+                             env=env, start_new_session=True)
     try:
-        actions = [("launch", None), ("tap", lambda: device.tap(.5, .5)),
-                   ("swipe", lambda: device.swipe(.5, .6, .5, .4, 350))]
-        for channel, (name, gesture) in enumerate(actions):
-            for attempt in range(12):
-                device.look()
-                if gesture and attempt % 3 == 0:
-                    gesture()
-                time.sleep(3)
-                device.picture("window.jpg")
-                rgb = counts("window.jpg")
-                print(name, device.width, device.height, rgb)
-                if rgb[channel] >= 60:
+        for _ in range(60):
+            assert agent.poll() is None, "The session agent exited."
+            time.sleep(2)
+            try:
+                if request("info")["video"]:
                     break
-            else:
-                print("App running:", sim_agent.APP.running())
-                print("Device bounds:", device.look())
-                raise AssertionError(f"Device Hub did not show the expected color after {name}.")
-            print(f"Confirmed {name} in the Device Hub window.")
+            except OSError:
+                continue
+        else:
+            raise AssertionError("The live H.264 stream did not start.")
+        expect("launch", 0)
+        for _ in range(8):
+            video_frame(token)
+            if counts("video.png")[0] >= 60:
+                print("Decoded a live H.264 frame from the video WebSocket.")
+                break
+            time.sleep(2)
+        else:
+            raise AssertionError("The live video did not show the demo.")
+        expect("tap", 1, ("tap", {"x": .5, "y": .5}))
+        expect("swipe", 2, ("swipe", {"x1": .5, "y1": .6, "x2": .5, "y2": .4}))
+        expect("keyboard input", 0, ("type", {"text": "bridge"}))
+        asked = request("reload", {})["build"]
+        deadline = time.monotonic() + 420
+        while time.monotonic() < deadline:
+            result = request("info")["build"]
+            if result["finished"] >= asked:
+                assert result["state"] == "ok" and result["did"] == "built", result
+                break
+            time.sleep(3)
+        else:
+            raise AssertionError("The live rebuild did not finish in seven minutes.")
+        expect("live rebuild", 1)
     finally:
-        if device.input:
-            device.input.communicate(timeout=10)
+        if agent.poll() is None:
+            os.killpg(agent.pid, signal.SIGTERM)
+        agent.wait(timeout=15)
 
 
 def check(work):
@@ -165,7 +267,7 @@ def check(work):
     print(json.loads(Path("out/build.json").read_text()))
     assert Path("out/screenshot.png").read_bytes().startswith(b"\x89PNG")
     run("sim.yml", "Open the Simulator window", 360)
-    check_input()
+    check_session()
     subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=180, check=True)
     run("publish.yml", "Archive for iOS", 600)
     Path("incoming").mkdir()

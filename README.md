@@ -52,6 +52,12 @@ rights or Rust.
 3. Close and reopen your terminal. Type `sb` or `swiftbridge` in any folder
    to open the menu. Run `sb doctor` to check Git and the GitHub CLI.
 
+If another folder on your user PATH already has either command, Setup
+puts SwiftBridge first when it adds the folder. It leaves existing programs
+and your system PATH alone. If Windows still finds another copy first, run
+`where.exe sb` and `where.exe swiftbridge` in a new terminal to see which
+folder takes priority. The Start menu shortcut opens the installed copy.
+
 To uninstall a copy installed by Setup, find **SwiftBridge** in Windows
 Settings under **Apps** and choose **Uninstall**. Setup removes the PATH
 entry it added and leaves your projects and settings alone.

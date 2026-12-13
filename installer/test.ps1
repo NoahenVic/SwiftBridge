@@ -8,7 +8,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Id = 'SwiftBridge-Test-' + [Guid]::NewGuid().ToString('N')
-$TempRoot = (Resolve-Path -LiteralPath $env:TEMP).Path
+# Setup expands short names such as RUNNER~1 in the path to its own EXE.
+$TempRoot = [IO.Path]::GetFullPath($env:TEMP)
 $Work = Join-Path $TempRoot $Id
 $App = Join-Path $Work 'Installed app'
 $Setup = Join-Path $Work 'SwiftBridge-Setup.exe'

@@ -169,7 +169,12 @@ begin
         Entry := Copy(Expanded, 1, Size - 1);
     end;
   end;
-  Result := CompareText(RemoveBackslashUnlessRoot(Entry), Folder) = 0;
+  Entry := RemoveBackslashUnlessRoot(Entry);
+  Result := CompareText(Entry, Folder) = 0;
+  { An environment variable can use a short name for just part of the path. }
+  if not Result and (Pos('~', Entry) > 0) and
+    (CompareText(ExtractFileDrive(Entry), ExtractFileDrive(Folder)) = 0) then
+    Result := CompareText(GetShortName(Entry), GetShortName(Folder)) = 0;
 end;
 
 function NeedsPath: Boolean;

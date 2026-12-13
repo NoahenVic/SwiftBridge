@@ -587,7 +587,12 @@ retrying. Handle export compliance, external invitations and any
 1. Run `sb publish appstore --build 12 --prepare-only` to create or update the
    iOS version, select build 12 and set **Manual** release. Omit `--build`
    to choose a processed, eligible build from the list. Internal-only builds
-   cannot go to App Review. If the project uses `1.0.0` and Apple already
+   cannot go to App Review. With [Missing Compliance](https://developer.apple.com/help/app-store-connect/manage-builds/choose-a-build-to-submit/),
+   you can still save the draft. Open **Manage** beside that build in App
+   Store Connect and answer the export questions before submitting. Use
+   `sb publish status` to see which build needs attention.
+
+   If the project uses `1.0.0` and Apple already
    has an editable `1.0` draft, SwiftBridge asks before changing that draft
    to `1.0.0`. It stops on ambiguous matches or a different draft. After
    saving, it reads back the version, selected build and release setting.

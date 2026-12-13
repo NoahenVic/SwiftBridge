@@ -19,20 +19,51 @@ pub(super) struct Build {
     pub id: String,
     pub number: String,
     pub processing: String,
-    pub expired: bool,
-    pub eligible: bool,
+    pub expired: Option<bool>,
+    pub audience: String,
     pub beta: String,
 }
 
 impl Build {
-    pub fn reviewable(&self) -> bool {
-        self.eligible
-            && !self.expired
-            && self.processing == "VALID"
-            && !matches!(
-                self.beta.as_str(),
-                "MISSING_EXPORT_COMPLIANCE" | "IN_EXPORT_COMPLIANCE_REVIEW"
-            )
+    pub fn draft_issue(&self) -> Option<&'static str> {
+        match self.processing.as_str() {
+            "VALID" => {}
+            "PROCESSING" => return Some("Wait for Apple to finish processing this build."),
+            _ => return Some("Check the processing result in App Store Connect."),
+        }
+        if self.expired == Some(true) || self.beta == "EXPIRED" {
+            return Some("This build expired. Choose another build.");
+        }
+        if self.expired.is_none() {
+            return Some("Apple did not report whether this build has expired.");
+        }
+        match self.audience.as_str() {
+            "APP_STORE_ELIGIBLE" => None,
+            "INTERNAL_ONLY" => {
+                Some("This build is for internal testing only. Choose an App Store build.")
+            }
+            _ => Some(
+                "Apple did not confirm the build audience. Check the build in App Store Connect.",
+            ),
+        }
+    }
+
+    // Apple lets the owner select a build with Missing Compliance, then
+    // answer the encryption questions before submitting the version.
+    pub fn review_issue(&self) -> Option<&'static str> {
+        self.draft_issue().or(match self.beta.as_str() {
+            "READY_FOR_BETA_TESTING" | "IN_BETA_TESTING" => None,
+            "MISSING_EXPORT_COMPLIANCE" => Some("Answer the export compliance questions for this build in App Store Connect before submitting for review."),
+            "IN_EXPORT_COMPLIANCE_REVIEW" => Some("Wait for Apple to finish its export compliance review."),
+            _ => Some("Check the TestFlight status and export compliance before submitting for review."),
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "Build {} · {} · {} · {}",
+            self.number, self.processing, self.audience, self.beta
+        )
     }
 }
 
@@ -47,6 +78,11 @@ pub(super) fn list(
         ("filter[preReleaseVersion.platform]", "IOS"),
         ("filter[preReleaseVersion.version]", version),
         ("include", "buildBetaDetail"),
+        (
+            "fields[builds]",
+            "version,processingState,expired,buildAudienceType,buildBetaDetail",
+        ),
+        ("fields[buildBetaDetails]", "internalBuildState"),
         ("limit", "200"),
         ("sort", "-uploadedDate"),
     ];
@@ -71,13 +107,13 @@ pub(super) fn list(
             .flatten()
             .find(|v| !detail.is_null() && &v["id"] == detail && v["type"] == "buildBetaDetails")
             .and_then(|v| v["attributes"]["internalBuildState"].as_str())
-            .unwrap_or_default();
+            .unwrap_or("UNKNOWN");
         builds.push(Build {
             id: id(row, "builds")?.to_owned(),
             number: num.to_owned(),
             processing: plain(attr["processingState"].as_str().unwrap_or("UNKNOWN")),
-            expired: attr["expired"].as_bool().unwrap_or(true),
-            eligible: attr["buildAudienceType"] == "APP_STORE_ELIGIBLE",
+            expired: attr["expired"].as_bool(),
+            audience: plain(attr["buildAudienceType"].as_str().unwrap_or("UNKNOWN")),
             beta: plain(beta),
         });
     }
@@ -94,17 +130,10 @@ pub(super) fn status(apple: &Apple, account: &Account, p: &Project) -> Result<()
         ui::info(format!("No builds yet for iOS {}.", p.version));
     }
     for b in builds.iter().take(20) {
-        let state = if b.expired {
-            "Expired"
-        } else if b.reviewable() {
-            "App Store eligible"
-        } else {
-            "Check in App Store Connect"
-        };
-        ui::info(format!(
-            "Build {} · {} {} · {state}",
-            b.number, b.processing, b.beta
-        ));
+        ui::info(b.summary());
+        if let Some(reason) = b.review_issue() {
+            ui::hint(reason);
+        }
     }
     ui::hint(format!("{}/testflight", account.link()));
     Ok(())
@@ -159,7 +188,7 @@ pub(super) fn internal_group(apple: &Apple, app: &str, name: &str) -> Result<(St
 
 pub(super) fn distribute(apple: &Apple, group: &str, build: &Build) -> Result<()> {
     ensure!(
-        !build.expired
+        build.expired == Some(false)
             && build.processing == "VALID"
             && matches!(build.beta.as_str(), "READY_FOR_BETA_TESTING" | "IN_BETA_TESTING"),
         "Apple processed the build but has not cleared it for testing. Check export compliance in TestFlight and add the group there.");
@@ -214,9 +243,7 @@ pub(super) fn upload(
             match build.processing.as_str() {
                 "VALID" => {
                     ui::ok(format!("Apple processed build {number}."));
-                    if !build.beta.is_empty() {
-                        ui::info(format!("Internal TestFlight state · {}", build.beta));
-                    }
+                    ui::info(format!("Internal TestFlight state · {}", build.beta));
                     if let Some((group, all)) = target {
                         if !all {
                             distribute(apple, &group, build).context(
@@ -253,12 +280,12 @@ mod tests {
         let mut b = Build {
             id: "1".into(),
             number: "12.3".into(),
-            expired: false,
-            eligible: true,
+            expired: Some(false),
+            audience: "APP_STORE_ELIGIBLE".into(),
             processing: "VALID".into(),
-            beta: String::new(),
+            beta: "READY_FOR_BETA_TESTING".into(),
         };
-        assert!(b.reviewable());
+        assert!(b.review_issue().is_none());
         assert_eq!(
             next_number("2", std::slice::from_ref(&b), None).unwrap(),
             "13"
@@ -268,16 +295,18 @@ mod tests {
             "15"
         );
         assert!(next_number("1", std::slice::from_ref(&b), Some("12.3")).is_err());
-        b.expired = true;
-        assert!(!b.reviewable());
-        b.expired = false;
-        b.eligible = false;
-        assert!(!b.reviewable());
-        b.eligible = true;
+        b.expired = Some(true);
+        assert!(b.draft_issue().is_some());
+        b.expired = Some(false);
+        b.audience = "INTERNAL_ONLY".into();
+        assert!(b.draft_issue().is_some());
+        b.audience = "APP_STORE_ELIGIBLE".into();
         b.beta = "MISSING_EXPORT_COMPLIANCE".into();
-        assert!(!b.reviewable());
+        assert!(b.draft_issue().is_none());
+        assert!(b.review_issue().is_some());
         b.beta.clear();
+        assert!(b.review_issue().is_some());
         b.processing = "PROCESSING".into();
-        assert!(!b.reviewable());
+        assert!(b.draft_issue().is_some());
     }
 }

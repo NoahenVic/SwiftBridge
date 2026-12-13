@@ -198,7 +198,9 @@ pub(super) fn prepare(
     build: &Build,
     prior: Option<&Version>,
 ) -> Result<String> {
-    ensure!(build.reviewable(), "Choose an eligible build first.");
+    if let Some(reason) = build.draft_issue() {
+        bail!("{} · {reason}", build.summary());
+    }
     let mut data = json!({"type":"appStoreVersions","attributes":{"releaseType":"MANUAL"},
         "relationships":{"build":{"data":{"type":"builds","id":build.id}}}});
     let response = if let Some(current) = prior {
@@ -318,7 +320,9 @@ pub(super) fn submit(
             "The release setting, build or version changed. Check the selection in App Store Connect.");
         Ok(())
     };
-    ensure!(build.reviewable(), "Choose an App Store eligible build.");
+    if let Some(reason) = build.review_issue() {
+        bail!("{} · {reason}", build.summary());
+    }
     check_version()?;
     let (review, attached) = match draft(apple, app)? {
         Some(existing) => {
@@ -394,21 +398,51 @@ pub(super) fn run_with_confirmation(
     mut ask: impl FnMut(&str) -> Result<bool>,
 ) -> Result<()> {
     let builds = builds::list(apple, &account.app_id, &p.version, requested)?;
-    let choices: Vec<_> = builds.iter().filter(|b| b.reviewable()).collect();
-    ensure!(
-        !choices.is_empty(),
-        "No eligible iOS build for {}. Check processing, expiry and export compliance in TestFlight. Internal-only builds cannot go to App Review.",
-        p.version
-    );
+    if builds.is_empty() {
+        let target = requested
+            .map(|n| format!("build {n}"))
+            .unwrap_or_else(|| "builds".into());
+        bail!("Apple returned no {target} for iOS {}. Check the version and build number in TestFlight at {}/testflight.", p.version, account.link());
+    }
+    let issue = if prepare_only {
+        Build::draft_issue
+    } else {
+        Build::review_issue
+    };
+    let choices: Vec<_> = builds.iter().filter(|b| issue(b).is_none()).collect();
+    if choices.is_empty() {
+        let reasons = builds
+            .iter()
+            .take(5)
+            .map(|b| {
+                let hint = if !prepare_only && b.draft_issue().is_none() {
+                    " You can still save a draft with --prepare-only."
+                } else {
+                    ""
+                };
+                format!("{} · {}{hint}", b.summary(), issue(b).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "No eligible iOS build for {}.\n{reasons}\n{}/testflight",
+            p.version,
+            account.link()
+        );
+    }
     let build = if requested.is_some() {
         choices[0]
     } else {
         let labels = choices
             .iter()
-            .map(|b| format!("{} · build {}", p.version, b.number))
+            .map(|b| format!("{} · build {} · {}", p.version, b.number, b.beta))
             .collect::<Vec<_>>();
         let Some(index) = Select::with_theme(&ui::theme())
-            .with_prompt("Which iOS build should Apple review?")
+            .with_prompt(if prepare_only {
+                "Which iOS build should the draft use?"
+            } else {
+                "Which iOS build should Apple review?"
+            })
             .items(&labels)
             .default(0)
             .interact_opt()?
@@ -417,6 +451,9 @@ pub(super) fn run_with_confirmation(
         };
         choices[index]
     };
+    if let Some(reason) = build.review_issue() {
+        ui::warn(format!("{} · {reason}", build.summary()));
+    }
     let current = version(apple, &account.app_id, &p.version)?;
     if let Some(v) = &current {
         if !(v.editable() || v.state == "READY_FOR_REVIEW" && v.prepared(&p.version, build)) {

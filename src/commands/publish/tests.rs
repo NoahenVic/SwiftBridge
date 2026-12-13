@@ -110,8 +110,8 @@ fn selected() -> builds::Build {
         id: "b-7".into(),
         number: "7".into(),
         processing: "VALID".into(),
-        expired: false,
-        eligible: true,
+        expired: Some(false),
+        audience: "APP_STORE_ELIGIBLE".into(),
         beta: "READY_FOR_BETA_TESTING".into(),
     }
 }
@@ -527,7 +527,7 @@ fn filters_ios_builds_and_delivers_only_to_an_internal_group() {
         (204, Value::Null),
     ]);
     let builds = builds::list(&api, "123", "1.0", Some("7")).unwrap();
-    assert!(builds[0].reviewable());
+    assert!(builds[0].review_issue().is_none());
     assert!(builds::internal_group(&api, "123", "Team").is_err());
     let (group, automatic) = builds::internal_group(&api, "123", "Team").unwrap();
     assert!(!automatic);
@@ -580,25 +580,104 @@ fn preparing_a_version_is_manual_and_separate_from_review() {
     }
 }
 
-#[test]
-fn prepare_only_reuses_a_shorter_draft_and_never_submits_or_releases_it() {
-    let project = Project {
+fn demo_project() -> Project {
+    Project {
         name: "Demo".into(),
         scheme: "Demo".into(),
         bundle: account().bundle,
         version: "1.0.0".into(),
         build: "1".into(),
-    };
-    let builds = json!({"data":[{"type":"builds","id":"b-7","attributes":{
+    }
+}
+
+fn build_reply(state: &str) -> Value {
+    json!({"data":[{"type":"builds","id":"b-7","attributes":{
         "version":"7","expired":false,"processingState":"VALID","buildAudienceType":"APP_STORE_ELIGIBLE"
-    }}]});
+    },"relationships":{"buildBetaDetail":{"data":{"type":"buildBetaDetails","id":"d-7"}}}}],
+    "included":[{"type":"buildBetaDetails","id":"d-7","attributes":{"internalBuildState":state}}]})
+}
+
+#[test]
+fn missing_compliance_allows_draft_selection_but_blocks_review_before_any_writes() {
+    for state in ["MISSING_EXPORT_COMPLIANCE", "IN_EXPORT_COMPLIANCE_REVIEW"] {
+        let (api, calls) = server(vec![(200, build_reply(state))]);
+        let error = review::run_with_confirmation(
+            &api,
+            &account(),
+            &demo_project(),
+            Some("7"),
+            false,
+            |_| panic!("must not ask to submit"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(state) && error.contains("Build 7") && error.contains("--prepare-only")
+        );
+        let calls = calls.join().unwrap();
+        assert_eq!(calls[0].method, "GET");
+        assert!(calls[0].url.contains("buildAudienceType"));
+        let mut build = selected();
+        build.beta = state.into();
+        assert!(build.draft_issue().is_none());
+        assert!(review::submit(&api, "123", "1.0", "v-1", &build)
+            .unwrap_err()
+            .to_string()
+            .contains(state));
+    }
+}
+
+#[test]
+fn prepare_only_explains_which_build_it_cannot_select_without_mutating_the_draft() {
+    let response = |key: &str, value: Value| {
+        let mut reply = build_reply("MISSING_EXPORT_COMPLIANCE");
+        reply["data"][0]["attributes"][key] = value;
+        reply
+    };
+    for (reply, reason) in [
+        (json!({"data":[]}), "no build 7"),
+        (
+            response("buildAudienceType", json!("INTERNAL_ONLY")),
+            "internal testing only",
+        ),
+        (
+            response("buildAudienceType", Value::Null),
+            "did not confirm the build audience",
+        ),
+        (
+            response("processingState", json!("PROCESSING")),
+            "finish processing",
+        ),
+        (response("processingState", json!("INVALID")), "INVALID"),
+        (response("expired", json!(true)), "expired"),
+        (response("expired", Value::Null), "did not report"),
+    ] {
+        let (api, calls) = server(vec![(200, reply)]);
+        let error = review::run_with_confirmation(
+            &api,
+            &account(),
+            &demo_project(),
+            Some("7"),
+            true,
+            |_| panic!("must not ask to save"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(reason) && error.contains("1.0.0"), "{error}");
+        assert_eq!(calls.join().unwrap()[0].method, "GET");
+    }
+}
+
+#[test]
+fn prepare_only_reuses_a_shorter_draft_and_never_submits_or_releases_it() {
+    let project = demo_project();
     let mut old = version("b-6");
     old["data"][0]["relationships"]["build"]["data"] = Value::Null;
     old["data"][0]["attributes"]["releaseType"] = json!("AFTER_APPROVAL");
     let mut ready = version("b-7");
     ready["data"][0]["attributes"]["versionString"] = json!("1.0.0");
     for already_prepared in [false, true] {
-        let mut replies = vec![(200, builds.clone())];
+        let mut replies = vec![(200, build_reply("MISSING_EXPORT_COMPLIANCE"))];
         if !already_prepared {
             replies.extend([
                 (200, old.clone()),

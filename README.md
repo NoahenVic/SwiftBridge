@@ -224,9 +224,13 @@ simulator and toolchain. With `--ipa` the `.ipa` is there as well.
 
 Which simulators exist depends on the Xcode on the Mac, so the list comes from
 there: every build and session reports it, and the CLI keeps the latest. The
-choice is saved as `device` in the app's `swiftbridge.toml`. If the Mac does
-not have the one you asked for, it runs its newest iPhone Pro and the CLI says
-so. What the CLI remembers between runs (your apps, where new ones go, the
+choice is saved as `device` in the app's `swiftbridge.toml`. If the requested
+model is missing, the Mac usually picks an available iPhone Pro and tells you.
+For `sb build --device "iPhone Duo"` it stops if the Duo is unavailable.
+That way a screenshot for the store always comes from the requested model.
+The command captures the active display. Check both displays before submission.
+
+What the CLI remembers between runs (your apps, where new ones go, the
 simulator list, publishing settings and whether you agreed to the sideload
 helper's warnings) is in `%APPDATA%\SwiftBridge\memory.json`. Deleting it
 clears these settings. It leaves keys in GitHub and on disk in place.
@@ -428,8 +432,8 @@ The 7 days and the limits of a free Apple ID are Apple's and apply there too.
 ### The build's side
 
 `--ipa` goes with either configuration. Release is the one to keep on a phone;
-Debug is larger and slower. A project made with a version before this one has
-build workflow that cannot package an `.ipa`. `swiftbridge build --ipa`
+Debug is larger and slower. Some older projects have a build
+workflow that cannot package an `.ipa`. `swiftbridge build --ipa`
 says so and offers to replace `.github/workflows/swiftbridge.yml` with the
 current one; if you changed that file, copy the `ipa` input and the "Package
 for iPhone" step from [the template](templates/workflow.yml) instead.
@@ -442,6 +446,26 @@ for iPhone" step from [the template](templates/workflow.yml) instead.
 3. The runner generates the Xcode project, compiles for the simulator (no
    signing needed), boots a simulator, launches the app and takes a screenshot.
 4. The CLI shows each step as it completes and downloads the results.
+
+### Xcode 27 in the 0.9.0 preview
+
+New projects use GitHub's [`xcode-27` runner](https://github.blog/changelog/2026-10-15-xcode-27-runner-image-generally-available/).
+Existing projects keep their runner choice. To switch, set `runner = "xcode-27"`
+under `[build]` in `swiftbridge.toml`. Change only the runner line if you
+already have that section. `sb doctor` warns about
+[retiring macOS 15 images](https://github.com/actions/runner-images/issues/15456).
+
+On the next `sb build`, SwiftBridge updates an unmodified v0.8.0 workflow
+and adds `.github/swiftbridge/sim_runtime.py`. If you edited the workflow,
+compare it with [the build template](templates/workflow.yml) and copy
+[the runtime helper](templates/sim_runtime.py) with it. `sb sim` refreshes
+the live session files. Review the changes before syncing.
+
+The workflows log the selected Xcode and XcodeGen versions. They verify the
+SHA-256 of [XcodeGen 2.49.1](https://github.com/yonaskolb/XcodeGen/releases/tag/2.49.1)
+before running it. To pin another release, put the version number and the
+64-character lowercase SHA-256 of its official `xcodegen.zip` on a single
+line in `.xcodegen-version` at the project root, separated by a space.
 
 Keep signing files outside the project. Builds and live simulator sessions
 check files on disk, the Git index and the commits that would reach GitHub.
@@ -532,11 +556,19 @@ refs. It passes the key to `gh secret set` over standard input. The secret
 stays in **Settings → Environments** until you remove it. Remove old keys
 there and revoke them in App Store Connect when you rotate them.
 
-The [workflow](templates/publish.yml) uses two GitHub-hosted Macs. The
-first archives the app without the key. GitHub keeps the archive as a
+The [workflow](templates/publish.yml) uses two GitHub-hosted `xcode-27` Macs
+regardless of your simulator runner. The first checks the iOS SDK and
+archives the app without the key. GitHub keeps the archive as a
 workflow artifact for one day. The second checks the bundle ID, platform,
-version and build number, then uses Xcode to sign and upload. If the run
-needs approval, open the run link. Uploads use GitHub Actions minutes.
+version, build number, SDK and deployment target before signing and uploading.
+This preview already checks for iOS SDK 27 or later and a deployment target of
+iOS 15 or later, ahead of [Apple's April 2027 requirements](https://developer.apple.com/app-store/submitting/).
+If the run needs approval, open the run link. Uploads use GitHub Actions minutes.
+
+An existing connection with the previous generated Xcode 26 workflow can
+keep its publishing ID. Run `sb publish check`, then `sb publish testflight`
+when ready to upload. It asks before upgrading a matching workflow.
+Resolve any custom edits yourself before uploading.
 
 `sb publish testflight --build 12 --group "Team"` requests build 12 and adds
 it to an existing internal group after processing. Both options are optional.
@@ -553,6 +585,10 @@ retrying. Handle export compliance, external invitations and any
    cannot go to App Review.
 2. Complete screenshots, store text, privacy, pricing, availability, export
    compliance and review details in [App Store Connect](https://appstoreconnect.apple.com/apps).
+   SwiftBridge reads the draft to check Apple's [two age rating questions](https://developer.apple.com/news/?id=yxkh08us)
+   and looks for [iPhone Duo screenshots](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/)
+   in the primary language. It reports what it could verify and leaves the
+   answers and images to you. Review the other languages as well.
 3. Run `sb publish appstore`. Check the build and type the requested
    confirmation to submit it. SwiftBridge checks for unrelated items in the
    review draft. A failed request can leave a draft, so inspect it before
@@ -564,11 +600,15 @@ retrying. Handle export compliance, external invitations and any
 
 ## Live simulator (prototype)
 
-`swiftbridge sim` builds your app, runs it in an iOS Simulator on the runner and
-opens a viewer in your browser. What you see is the Simulator's own window, so
-you use it the way you would on a Mac: click to tap, drag to swipe, scroll with
-the wheel, type on your keyboard, and use the Home, screenshot and rotate
-buttons in its title bar.
+`swiftbridge sim` builds your app, starts an iOS simulator on the Mac and
+opens a viewer in your browser. Click to tap, drag to swipe, scroll with
+the wheel or type on your keyboard. The controls around the device depend
+on the Xcode version.
+
+SwiftBridge checks the available runtimes before building. It gives the
+device three minutes to boot and reports missing or stopped simulators
+separately from source errors. A busy runner can still take several minutes
+to compile, install and launch the app.
 
 What to expect, measured from Europe against GitHub's runners in the US:
 
@@ -623,15 +663,17 @@ up in the terminal and in the viewer. Pass `--no-watch` to turn this off.
 
 How it works on the runner:
 
-- The Simulator's window is recorded with ffmpeg and sent as H.264 over a
-  WebSocket; the browser decodes it with WebCodecs. Until the video starts, and
+- SwiftBridge opens the booted device in [Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)
+  on Xcode 27 or in Simulator.app on earlier versions. It looks inside the
+  selected Xcode installation and skips absent apps. The window is recorded
+  with ffmpeg and sent as H.264 over a WebSocket. The browser decodes it
+  with WebCodecs. Until the video starts, and
   in a browser without WebCodecs, the viewer shows single pictures instead.
 - Your clicks and keys travel the other way over a second WebSocket, and a
   small helper replays them as mouse and keyboard events on the Mac. Typing
   uses the keys of a US keyboard; characters that have no key there are
   skipped.
-- Both use only public macOS tools and APIs, so an Xcode update should not
-  break them. If macOS does not allow recording or input on a runner, the
+- If a device window is unavailable or macOS refuses recording or input, the
   session falls back to [WebDriverAgent](https://github.com/appium/WebDriverAgent),
   which is slower to start and to respond.
 
@@ -892,6 +934,11 @@ run with `cargo test` in the `sideload` folder; none of them signs in
 anywhere or needs an iPhone. All of them also run on GitHub, on a Windows
 runner, for every push to `main` and every pull request
 ([test workflow](.github/workflows/test.yml)).
+
+The [Xcode 27 demo](.github/workflows/xcode-27.yml) is a separate manual
+check on a hosted Mac. It builds a temporary SwiftUI app, checks the
+screenshot and Device Hub input, then verifies an unsigned archive.
+It uses macOS minutes and needs no Apple key.
 
 ## Releasing a version
 

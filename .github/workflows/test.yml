@@ -110,7 +110,7 @@ jobs:
   # minutes into somebody's session.
   mac:
     name: Session files on macOS
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -121,6 +121,9 @@ jobs:
 
       - name: Check the agent
         run: SESSION_TOKEN=x python3 tests/sim_agent_check.py templates/sim_agent.py
+
+      - name: Check runtime selection, boot deadlines and window selection
+        run: python3 tests/sim_runtime_check.py
 
       # The session's tries for a tunnel, against a stand-in that refuses.
       - name: Check the tunnel's tries

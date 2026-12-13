@@ -38,8 +38,9 @@ and asks first. Automatic signing uses a third-party server during sign-in.
 > An AI agent can use both through the [MCP server](#for-ai-agents-mcp).
 > A build can also bring back an unsigned `.ipa`, and `swiftbridge install`
 > signs it and puts it [on your own iPhone](#on-your-own-iphone) over USB.
-> [TestFlight and App Store publishing](#testflight-and-the-app-store) is a
-> preview in this checkout. The published v0.8.0 CLI does not include it.
+> [Publishing](#testflight-and-the-app-store) requires version 0.9.0 or a
+> checkout with the publishing commands. TestFlight uploads have been tested
+> with Xcode 27. App Review submission and manual release are in preview.
 
 ## Install
 
@@ -447,7 +448,7 @@ for iPhone" step from [the template](templates/workflow.yml) instead.
    signing needed), boots a simulator, launches the app and takes a screenshot.
 4. The CLI shows each step as it completes and downloads the results.
 
-### Xcode 27 in the 0.9.0 preview
+### Xcode 27 and upgrading from 0.8.0
 
 New projects use GitHub's [`xcode-27` runner](https://github.blog/changelog/2026-10-15-xcode-27-runner-image-generally-available/).
 Existing projects keep their runner choice. To switch, set `runner = "xcode-27"`
@@ -459,7 +460,10 @@ On the next `sb build`, SwiftBridge updates an unmodified v0.8.0 workflow
 and adds `.github/swiftbridge/sim_runtime.py`. If you edited the workflow,
 compare it with [the build template](templates/workflow.yml) and copy
 [the runtime helper](templates/sim_runtime.py) with it. `sb sim` refreshes
-the live session files. Review the changes before syncing.
+the generated session files. It checks all four files before writing or
+syncing. If it finds local edits, save the customized files outside the
+project and move them aside before starting a new session. Compare your
+edits with the new files before applying them again.
 
 The workflows log the selected Xcode and XcodeGen versions. They verify the
 SHA-256 of [XcodeGen 2.49.1](https://github.com/yonaskolb/XcodeGen/releases/tag/2.49.1)
@@ -476,13 +480,14 @@ later commit leaves the earlier copy in Git history.
 
 ## TestFlight and the App Store
 
-This preview supports one iOS app in a SwiftBridge `project.yml`. Extensions,
+Publishing supports one iOS app in a SwiftBridge `project.yml`. Extensions,
 Watch apps, App Clips and custom entitlements still need Xcode. Use your own
 terminal. Only `publish check` runs in scripts.
 
-In a live test, a developer ran `sb publish testflight` on Windows, then
-installed and tested the app through TestFlight. App Store review submission
-and release still need live testing. The automated tests use local stand-ins
+A developer installed and tested an app through TestFlight after uploading
+it from Windows. A follow-up upload succeeded with Xcode 27.1 and iOS SDK
+27.1, keeping iOS 17 as the app's minimum. App Review submission and public
+release still need live testing. The automated tests use local stand-ins
 for Apple and Xcode.
 
 ### Connect an app once
@@ -561,7 +566,7 @@ regardless of your simulator runner. The first checks the iOS SDK and
 archives the app without the key. GitHub keeps the archive as a
 workflow artifact for one day. The second checks the bundle ID, platform,
 version, build number, SDK and deployment target before signing and uploading.
-This preview already checks for iOS SDK 27 or later and a deployment target of
+The workflow checks for iOS SDK 27 or later and a deployment target of
 iOS 15 or later, ahead of [Apple's April 2027 requirements](https://developer.apple.com/app-store/submitting/).
 If the run needs approval, open the run link. Uploads use GitHub Actions minutes.
 
@@ -577,12 +582,17 @@ If processing takes over 15 minutes, check `sb publish status` before
 retrying. Handle export compliance, external invitations and any
 [TestFlight review](https://developer.apple.com/testflight/) in App Store Connect.
 
-### Submit an existing build and release it
+### Prepare a draft, submit for review and release manually (preview)
 
 1. Run `sb publish appstore --build 12 --prepare-only` to create or update the
    iOS version, select build 12 and set **Manual** release. Omit `--build`
    to choose a processed, eligible build from the list. Internal-only builds
-   cannot go to App Review.
+   cannot go to App Review. If the project uses `1.0.0` and Apple already
+   has an editable `1.0` draft, SwiftBridge asks before changing that draft
+   to `1.0.0`. It stops on ambiguous matches or a different draft. After
+   saving, it reads back the version, selected build and release setting.
+   **Prepare only** changes the draft in App Store Connect. It does not
+   submit the app for review or release it to customers.
 2. Complete screenshots, store text, privacy, pricing, availability, export
    compliance and review details in [App Store Connect](https://appstoreconnect.apple.com/apps).
    SwiftBridge reads the draft to check Apple's [two age rating questions](https://developer.apple.com/news/?id=yxkh08us)
@@ -894,6 +904,10 @@ SHA-256 digest and unpacks it in portable mode under `target\installer`.
 The result is `target\release\SwiftBridge-Setup.exe`. The optional `-Test`
 switch exercises installation, command lookup, a second install and removal
 with a temporary folder and registry keys, leaving your own PATH alone.
+To test an upgrade, verify the earlier Windows zip against its published
+SHA-256 list and extract its two programs to `target\v0.8.0`. With a newer
+build, run `.\installer\build.ps1 -Test -UpgradeFrom 0.8.0` to install those
+programs in the test folder before upgrading both commands.
 
 Setup is unsigned by default. To sign Setup and its uninstaller, use the
 Windows SDK and a code signing certificate with a private key in the build
@@ -936,19 +950,27 @@ runner, for every push to `main` and every pull request
 ([test workflow](.github/workflows/test.yml)).
 
 The [Xcode 27 demo](.github/workflows/xcode-27.yml) is a separate manual
-check on a hosted Mac. It builds a temporary SwiftUI app, checks the
-screenshot and Device Hub input, then verifies an unsigned archive.
-It uses macOS minutes and needs no Apple key.
+check on a hosted Mac. It builds a temporary SwiftUI app, decodes video from
+the agent, checks taps, swipes and typing in Device Hub, rebuilds a source
+change in the same session and verifies an unsigned archive. The test uses
+macOS minutes. Its connection stays on the runner and needs no Apple key.
 
 ## Releasing a version
 
-Set the version in `Cargo.toml` and the same one in `sideload/Cargo.toml`,
-commit, and push a tag with the same number:
+Set the same version in both Cargo manifests and their package entries in
+both lockfiles. Regenerate the helper notices, which include the lockfile
+checksum, then test both crates.
 
 ```powershell
-git tag v0.3.0
-git push origin v0.3.0
+cargo run -j 2 --locked --manifest-path sideload/Cargo.toml --example notices
+cargo test -j 2 --locked
+cargo test -j 2 --locked --manifest-path sideload/Cargo.toml
 ```
+
+Commit the version change on `main` after merging the feature branch.
+Wait for the tests on that commit to pass. Pushing a matching version tag
+publishes immediately. Include user-facing changes in `docs/releases/vX.Y.Z.md`
+to show them above GitHub's generated notes.
 
 The [release workflow](.github/workflows/release.yml) tests and builds that
 commit on a Windows runner and publishes `SwiftBridge-Setup.exe`, the zip
@@ -959,9 +981,7 @@ tag and the version in `Cargo.toml` differ, nothing is published.
 The sideload helper is built in the same run and published as a file of its
 own, `swiftbridge-sideload-windows-x64.exe`, with its licence notices and the
 source of its LGPL library beside it. The SHA-256 list covers the helper.
-The installer and zip leave it out. When a dependency of the helper changes, run
-`cargo run --example notices` in the `sideload` folder to write
-`sideload/NOTICES.md` again; a test fails until that is done.
+The installer and zip leave it out.
 
 From then on `swiftbridge update` offers that version to everyone who has an
 older one, so wait for the tests on `main` to pass before pushing a tag.

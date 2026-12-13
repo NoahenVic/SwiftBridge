@@ -56,6 +56,15 @@ assert agent.window_profile("iPhone 17 Pro", 3) == (60, None)
 for model, rate in [("iPhone 17 Pro", "60"), ("iPad", "30"), ("iPhone Duo", "30")]:
     with patch.dict(os.environ, SIM_NAME=model), patch.object(agent.os, "cpu_count", return_value=3):
         recorder = agent.Window()
+    with patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"):
+        recorder.run()
+        assert start.call_count == (0 if rate == "60" else 1)
+        helper = start.return_value
+        helper.poll.return_value = None
+        helper.stdout.readline.return_value = "ok\n"
+        recorder.send("down 120 90")
+        assert start.call_count == 1 and start.call_args.args[0] == [agent.HELPER, "serve"]
+        helper.stdin.write.assert_called_once_with("down 120 90\n")
     with patch.object(recorder, "look", return_value=(7, 250, 216, 1100, 800)), \
             patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
             patch.object(agent, "publish_stream"):

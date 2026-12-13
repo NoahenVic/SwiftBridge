@@ -910,6 +910,10 @@ class Window:
         self.look()
 
     def run(self):
+        if self.edge:
+            # Loading the helper on a busy Mac can take longer than the
+            # rotation itself. Let it wait for input while video starts.
+            self.start_input()
         threading.Thread(target=self.record_forever, daemon=True).start()
         threading.Thread(target=self.take_pictures, daemon=True).start()
 
@@ -1220,15 +1224,18 @@ class Window:
 
     # Touching
 
+    def start_input(self):
+        self.input = subprocess.Popen(
+            [HELPER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, bufsize=1,
+        )
+
     def send(self, line):
         """Hands one input command to the helper and waits for its answer."""
         self.touched_at = time.time()
         with self.lock:
             if self.input is None or self.input.poll() is not None:
-                self.input = subprocess.Popen(
-                    [HELPER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    text=True, bufsize=1,
-                )
+                self.start_input()
             self.input.stdin.write(line + "\n")
             self.input.stdin.flush()
             if self.input.stdout.readline().strip() != "ok":

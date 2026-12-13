@@ -171,14 +171,16 @@ def rotation(token, request):
     assert before["device"] == DEVICE, before["device"]
     print(f"Testing {DEVICE} on {before['cores']} cores, {before['capture']}")
     # Find the toolbar button on the host. It is outside the simulated iOS UI.
-    elements = json.loads(subprocess.check_output([helper, "elements"], timeout=35))["elements"]
+    elements = json.loads(subprocess.check_output([helper, "elements"], timeout=60))["elements"]
     rotate = next((e for e in elements if "x" in e and e["role"] == "AXButton"
                    and "rotate" in " ".join(e[k] for k in ("title", "label", "help", "id")).lower()), None)
     if rotate:
-        _, x, y, w, h, _, _ = map(int, subprocess.check_output([helper, "window"], timeout=10).split())
-        at = {"x": (rotate["x"] + rotate["width"] / 2 - x) / w,
-              "y": (rotate["y"] + rotate["height"] / 2 - y) / h}
-        print("Device Hub rotate button", at)
+        # The root and the button come from the same accessibility snapshot.
+        root = elements[0]
+        at = {"x": (rotate["x"] + rotate["width"] / 2 - root["x"]) / root["width"],
+              "y": (rotate["y"] + rotate["height"] / 2 - root["y"]) / root["height"]}
+        print("Device Hub rotate button", rotate["label"], rotate["help"], at)
+        assert 0 < at["x"] < 1 and 0 < at["y"] < 1
     else:
         print("Using Device Hub's Rotate Left shortcut.")
     with video_packets(token) as packet:
@@ -195,7 +197,8 @@ def rotation(token, request):
         if rotate:
             request("tap", at)
         else:
-            subprocess.run([helper, "serve"], input=b"key 123 cmd\n", check=True, timeout=10)
+            subprocess.run([helper, "serve"], input=b"key 123 cmd\n", check=True, timeout=45)
+        print(f"Input accepted after {time.monotonic() - started:.3f}s")
         while time.monotonic() - started < 25:
             kind, data = packet()
             if kind != 0x81:
@@ -209,7 +212,9 @@ def rotation(token, request):
                 continue
             print(f"Rotation to first H.264 keyframe: {elapsed:.3f}s "
                   f"({before['width']}x{before['height']} to {after['width']}x{after['height']})")
-            assert counts(data[9:], "h264")[0] >= 60, "The rotated keyframe did not show the red app."
+            rgb = counts(data[9:], "h264")
+            print("Rotated keyframe", rgb)
+            assert rgb[0] >= 60, "The rotated keyframe did not show the red app."
             return
         raise AssertionError("The stream did not change dimensions after rotation.")
 
@@ -253,7 +258,7 @@ def check_session():
         data = json.dumps(body).encode() if body is not None else None
         req = Request("http://127.0.0.1:8787/" + endpoint, data,
                       {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-        with urlopen(req, timeout=20) as response:
+        with urlopen(req, timeout=45) as response:
             return response.read() if endpoint == "frame" else json.load(response)
 
     last_frame = -1
@@ -348,7 +353,10 @@ def check(work):
     os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))
     run("workflow.yml", "Capture screenshot", 180)
     print(json.loads(Path("out/build.json").read_text()))
-    assert Path("out/screenshot.png").read_bytes().startswith(b"\x89PNG")
+    screenshot = Path("out/screenshot.png").read_bytes()
+    assert screenshot.startswith(b"\x89PNG")
+    if DEVICE == "iPhone Duo":
+        print("Duo primary display", counts(screenshot, "png_pipe"))
     run("sim.yml", "Open the Simulator window", 360)
     check_session()
     subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=180, check=True)

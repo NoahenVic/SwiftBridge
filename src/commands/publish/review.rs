@@ -13,29 +13,48 @@ use serde_json::json;
 #[derive(PartialEq, Debug)]
 pub(super) struct Version {
     id: String,
+    marketing: String,
     state: String,
     release: String,
     build: Option<String>,
     number: Option<String>,
 }
 
+// A new app can already have an editable 1.0 draft when the project starts
+// at 1.0.0. Match only trailing zero components. The App Store version
+// must still have the exact project spelling before submission or release.
+fn version_strings(marketing: &str) -> Vec<String> {
+    let short = marketing.trim_end_matches(".0");
+    let mut names = vec![short.to_owned()];
+    for _ in short.split('.').count()..3 {
+        names.push(format!("{}.0", names.last().unwrap()));
+    }
+    names
+}
+
 pub(super) fn version(apple: &Apple, app: &str, marketing: &str) -> Result<Option<Version>> {
+    let names = version_strings(marketing);
     let response = apple.get(
         &format!("apps/{app}/appStoreVersions"),
         &[
             ("filter[platform]", "IOS"),
-            ("filter[versionString]", marketing),
+            ("filter[versionString]", &names.join(",")),
             ("include", "build"),
             ("limit", "2"),
         ],
     )?;
     let list = rows(&response)?;
+    ensure!(
+        list.len() <= 1 && response["links"]["next"].is_null(),
+        "Several iOS versions match {marketing}. Check the versions in App Store Connect."
+    );
     let Some(row) = list.first() else {
         return Ok(None);
     };
     let attrs = &row["attributes"];
+    let actual = attrs["versionString"].as_str().unwrap_or_default();
     ensure!(
-        list.len() == 1 && attrs["platform"] == "IOS" && attrs["versionString"] == marketing,
+        attrs["platform"] == "IOS" && names.iter().any(|name| name == actual),
         "Expected one matching iOS App Store version."
     );
     let state = attrs["appVersionState"]
@@ -55,6 +74,7 @@ pub(super) fn version(apple: &Apple, app: &str, marketing: &str) -> Result<Optio
         .map(str::to_owned);
     Ok(Some(Version {
         id: id(row, "appStoreVersions")?.to_owned(),
+        marketing: actual.to_owned(),
         state: plain(state),
         release: plain(attrs["releaseType"].as_str().unwrap_or_default()),
         number,
@@ -68,16 +88,25 @@ pub(super) fn version(apple: &Apple, app: &str, marketing: &str) -> Result<Optio
 
 pub(super) fn status(apple: &Apple, account: &Account, p: &Project) -> Result<()> {
     if let Some(v) = version(apple, &account.app_id, &p.version)? {
-        let selected = match v.number {
+        let selected = match &v.number {
             Some(number) => format!("build {number}"),
             None if v.build.is_none() => "no build selected".to_owned(),
             None => "build number unavailable".to_owned(),
         };
         ui::info(format!(
             "App Store {} · {selected} · {} · {}",
-            p.version, v.state, v.release
+            v.marketing, v.state, v.release
         ));
-        if v.state == "PENDING_DEVELOPER_RELEASE" && v.release == "MANUAL" {
+        if v.marketing != p.version {
+            if v.editable() {
+                ui::hint(format!("Your project uses {}. Preparing the draft will ask before updating its version number.", p.version));
+            } else {
+                ui::warn(format!(
+                    "Your project uses {}. Check the version in App Store Connect.",
+                    p.version
+                ));
+            }
+        } else if v.state == "PENDING_DEVELOPER_RELEASE" && v.release == "MANUAL" {
             ui::hint("Apple approved this version. Use `sb publish release` when you want it to go live.");
         }
     } else {
@@ -97,6 +126,11 @@ pub(super) fn release(
 ) -> Result<()> {
     let current = version(apple, &account.app_id, &p.version)?
         .context("This version has no App Store record yet.")?;
+    ensure!(
+        current.marketing == p.version,
+        "Apple shows version {}. Match MARKETING_VERSION to the approved version before releasing.",
+        current.marketing
+    );
     ensure!(
         current.state == "PENDING_DEVELOPER_RELEASE" && current.release == "MANUAL",
         "Version {} is {}. Only approved versions waiting for manual release can be released here.",
@@ -136,8 +170,14 @@ pub(super) fn release(
 }
 
 impl Version {
-    fn prepared(&self, build: &Build) -> bool {
-        self.release == "MANUAL" && self.build.as_deref() == Some(&build.id)
+    fn prepared(&self, marketing: &str, build: &Build) -> bool {
+        self.marketing == marketing
+            && self.release == "MANUAL"
+            && self.build.as_deref() == Some(&build.id)
+            && self
+                .number
+                .as_ref()
+                .is_none_or(|number| number == &build.number)
     }
     fn editable(&self) -> bool {
         matches!(
@@ -162,13 +202,38 @@ pub(super) fn prepare(
     let mut data = json!({"type":"appStoreVersions","attributes":{"releaseType":"MANUAL"},
         "relationships":{"build":{"data":{"type":"builds","id":build.id}}}});
     let response = if let Some(current) = prior {
-        if current.prepared(build) {
+        if current.prepared(marketing, build) {
             return Ok(current.id.clone());
         }
         ensure!(current.editable(), "This version is no longer editable.");
+        if current.marketing != marketing {
+            ensure!(
+                version_strings(marketing).contains(&current.marketing),
+                "Check the version number before changing an existing draft."
+            );
+            data["attributes"]["versionString"] = json!(marketing);
+        }
         data["id"] = json!(current.id);
         apple.write("PATCH", &format!("appStoreVersions/{}", current.id), data)?
     } else {
+        // A different draft (for example 1.1 instead of 1.0) is never
+        // ours to rename and can block creation of a new iOS version.
+        let drafts = apple.get(
+            &format!("apps/{app}/appStoreVersions"),
+            &[
+                ("filter[platform]", "IOS"),
+                ("filter[appVersionState]", "PREPARE_FOR_SUBMISSION,READY_FOR_REVIEW,DEVELOPER_REJECTED,REJECTED,METADATA_REJECTED,INVALID_BINARY"),
+                ("limit", "1"),
+            ],
+        )?;
+        if let Some(other) = rows(&drafts)?.first() {
+            let number = plain(
+                other["attributes"]["versionString"]
+                    .as_str()
+                    .unwrap_or("unknown"),
+            );
+            bail!("There is already an iOS draft for {number}. Check MARKETING_VERSION and App Store Connect before preparing {marketing}.");
+        }
         data["attributes"]["versionString"] = json!(marketing);
         data["attributes"]["platform"] = json!("IOS");
         data["relationships"]["app"] = json!({"data":{"type":"apps","id":app}});
@@ -178,6 +243,14 @@ pub(super) fn prepare(
     ensure!(
         prior.is_none_or(|v| v.id == saved),
         "Apple returned a different app version."
+    );
+    let verified = version(apple, app, marketing).context(
+        "Apple saved the draft. Check its build and release setting in App Store Connect.",
+    )?;
+    ensure!(
+        verified.is_some_and(|v| v.id == saved && v.prepared(marketing, build)),
+        "Could not confirm version {marketing}, build {} and manual release. Check the draft in App Store Connect before retrying.",
+        build.number
     );
     Ok(saved.to_string())
 }
@@ -240,7 +313,7 @@ pub(super) fn submit(
         let live = version(apple, app, marketing)?.context("The chosen version disappeared.")?;
         ensure!(
             live.id == version_id
-                && live.prepared(build)
+                && live.prepared(marketing, build)
                 && (live.editable() || live.state == "READY_FOR_REVIEW"),
             "The release setting, build or version changed. Check the selection in App Store Connect.");
         Ok(())
@@ -309,6 +382,17 @@ pub(super) fn run(
     requested: Option<&str>,
     prepare_only: bool,
 ) -> Result<()> {
+    run_with_confirmation(apple, account, p, requested, prepare_only, confirm)
+}
+
+pub(super) fn run_with_confirmation(
+    apple: &Apple,
+    account: &Account,
+    p: &Project,
+    requested: Option<&str>,
+    prepare_only: bool,
+    mut ask: impl FnMut(&str) -> Result<bool>,
+) -> Result<()> {
     let builds = builds::list(apple, &account.app_id, &p.version, requested)?;
     let choices: Vec<_> = builds.iter().filter(|b| b.reviewable()).collect();
     ensure!(
@@ -335,12 +419,18 @@ pub(super) fn run(
     };
     let current = version(apple, &account.app_id, &p.version)?;
     if let Some(v) = &current {
-        if !(v.editable() || v.state == "READY_FOR_REVIEW" && v.prepared(build)) {
+        if !(v.editable() || v.state == "READY_FOR_REVIEW" && v.prepared(&p.version, build)) {
             bail!(
                 "Version {} is {}. Check it in App Store Connect.",
-                p.version,
+                v.marketing,
                 v.state
             );
+        }
+        if v.marketing != p.version {
+            ui::warn(format!(
+                "This updates the existing iOS draft from {} to {} and keeps its listing.",
+                v.marketing, p.version
+            ));
         }
         if v.build.as_ref().is_some_and(|id| id != &build.id) {
             ui::warn("This replaces the build currently selected for this version.");
@@ -350,13 +440,17 @@ pub(super) fn run(
         }
     }
     let label = format!("{} {} ({})", account.bundle, p.version, build.number);
-    let version_id = if let Some(ready) = current.as_ref().filter(|v| v.prepared(build)) {
+    let version_id = if let Some(ready) = current.as_ref().filter(|v| v.prepared(&p.version, build))
+    {
         ready.id.clone()
     } else {
         ui::info(format!(
             "Prepare {label} for manual release in App Store Connect."
         ));
-        if !confirm(&format!("prepare {}", build.number))? {
+        if prepare_only {
+            ui::info("This only saves the draft. Nothing will be sent to App Review or released.");
+        }
+        if !ask(&format!("prepare {}", build.number))? {
             return Ok(());
         }
         ensure!(
@@ -388,7 +482,7 @@ pub(super) fn run(
     ui::warn(format!(
         "Send {label} to Apple for review? You will release it manually after approval."
     ));
-    if !confirm(&format!("submit {} {}", account.bundle, build.number))? {
+    if !ask(&format!("submit {} {}", account.bundle, build.number))? {
         return Ok(());
     }
     let state = submit(apple, &account.app_id, &p.version, &version_id, build)

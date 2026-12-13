@@ -550,9 +550,12 @@ fn filters_ios_builds_and_delivers_only_to_an_internal_group() {
 fn preparing_a_version_is_manual_and_separate_from_review() {
     let saved = json!({"data":{"type":"appStoreVersions","id":"v-1"}});
     let (api, calls) = server(vec![
+        (200, json!({"data":[]})),
         (201, saved.clone()),
+        (200, version("b-7")),
         (200, version("b-6")),
         (200, saved),
+        (200, version("b-7")),
     ]);
     assert_eq!(
         review::prepare(&api, "123", "1.0", &selected(), None).unwrap(),
@@ -561,18 +564,134 @@ fn preparing_a_version_is_manual_and_separate_from_review() {
     let existing = review::version(&api, "123", "1.0").unwrap();
     review::prepare(&api, "123", "1.0", &selected(), existing.as_ref()).unwrap();
     let calls = calls.join().unwrap();
-    assert_eq!(calls[0].url, "/v1/appStoreVersions");
-    assert_eq!(calls[0].method, "POST");
+    assert!(calls[0].url.contains("appVersionState"));
+    assert_eq!(calls[1].url, "/v1/appStoreVersions");
+    assert_eq!(calls[1].method, "POST");
     assert_eq!(
-        calls[0].body["data"]["relationships"]["app"]["data"]["id"],
+        calls[1].body["data"]["relationships"]["app"]["data"]["id"],
         "123"
     );
-    assert_eq!(calls[2].url, "/v1/appStoreVersions/v-1");
-    assert_eq!(calls[2].method, "PATCH");
-    for i in [0, 2] {
+    assert_eq!(calls[4].url, "/v1/appStoreVersions/v-1");
+    assert_eq!(calls[4].method, "PATCH");
+    for i in [1, 4] {
         let data = &calls[i].body["data"];
         assert_eq!(data["attributes"]["releaseType"], "MANUAL");
         assert_eq!(data["relationships"]["build"]["data"]["id"], "b-7");
+    }
+}
+
+#[test]
+fn prepare_only_reuses_a_shorter_draft_and_never_submits_or_releases_it() {
+    let project = Project {
+        name: "Demo".into(),
+        scheme: "Demo".into(),
+        bundle: account().bundle,
+        version: "1.0.0".into(),
+        build: "1".into(),
+    };
+    let builds = json!({"data":[{"type":"builds","id":"b-7","attributes":{
+        "version":"7","expired":false,"processingState":"VALID","buildAudienceType":"APP_STORE_ELIGIBLE"
+    }}]});
+    let mut old = version("b-6");
+    old["data"][0]["relationships"]["build"]["data"] = Value::Null;
+    old["data"][0]["attributes"]["releaseType"] = json!("AFTER_APPROVAL");
+    let mut ready = version("b-7");
+    ready["data"][0]["attributes"]["versionString"] = json!("1.0.0");
+    for already_prepared in [false, true] {
+        let mut replies = vec![(200, builds.clone())];
+        if !already_prepared {
+            replies.extend([
+                (200, old.clone()),
+                (200, old.clone()),
+                (200, json!({"data":[]})),
+                (200, json!({"data":{"type":"appStoreVersions","id":"v-1"}})),
+            ]);
+        }
+        replies.extend([
+            (200, ready.clone()),
+            (200, json!({"data":[]})), // age ratings unavailable
+            (200, json!({"data":{"attributes":{}}})), // no primary locale
+        ]);
+        let (api, calls) = server(replies);
+        let mut prompts = Vec::new();
+        review::run_with_confirmation(&api, &account(), &project, Some("7"), true, |phrase| {
+            prompts.push(phrase.to_owned());
+            Ok(true)
+        })
+        .unwrap();
+        let calls = calls.join().unwrap();
+        assert!(calls[1].url.replace("%2C", ",").contains("1.0,1.0.0"));
+        let writes: Vec<_> = calls.iter().filter(|c| c.method != "GET").collect();
+        if already_prepared {
+            assert!(prompts.is_empty() && writes.is_empty());
+        } else {
+            assert_eq!(prompts, ["prepare 7"]);
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].method, "PATCH");
+            assert_eq!(writes[0].url, "/v1/appStoreVersions/v-1");
+            let data = &writes[0].body["data"];
+            assert_eq!(
+                data["attributes"],
+                json!({"versionString":"1.0.0","releaseType":"MANUAL"})
+            );
+            assert_eq!(data["relationships"]["build"]["data"]["id"], "b-7");
+        }
+    }
+}
+
+#[test]
+fn a_different_or_ambiguous_draft_cannot_be_renamed_submitted_or_released() {
+    let mut other = version("b-7");
+    other["data"][0]["attributes"]["versionString"] = json!("1.0.1");
+    let mut ambiguous = version("b-7");
+    ambiguous["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(version("b-8")["data"][0].clone());
+    let mut paginated = version("b-7");
+    paginated["links"]["next"] = json!("more");
+    for reply in [other.clone(), ambiguous, paginated] {
+        let (api, calls) = server(vec![(200, reply)]);
+        assert!(review::version(&api, "123", "1.0.0").is_err());
+        assert_eq!(calls.join().unwrap()[0].method, "GET");
+    }
+    let (api, calls) = server(vec![(200, other)]);
+    assert!(review::prepare(&api, "123", "1.0.0", &selected(), None).is_err());
+    assert_eq!(calls.join().unwrap()[0].method, "GET");
+
+    let (api, calls) = server(vec![(200, version("b-7"))]);
+    assert!(review::submit(&api, "123", "1.0.0", "v-1", &selected()).is_err());
+    assert_eq!(calls.join().unwrap()[0].method, "GET");
+    let mut approved = version("b-7");
+    approved["data"][0]["attributes"]["appVersionState"] = json!("PENDING_DEVELOPER_RELEASE");
+    approved["included"] = json!([{"type":"builds","id":"b-7","attributes":{"version":"7"}}]);
+    let project = Project {
+        name: "Demo".into(),
+        scheme: "Demo".into(),
+        bundle: account().bundle,
+        version: "1.0.0".into(),
+        build: "1".into(),
+    };
+    let (api, calls) = server(vec![(200, approved)]);
+    assert!(review::release(&api, &account(), &project, |_| panic!("different version")).is_err());
+    assert_eq!(calls.join().unwrap()[0].method, "GET");
+}
+
+#[test]
+fn a_success_response_does_not_replace_checking_the_saved_build_and_release_mode() {
+    let mut automatic = version("b-7");
+    automatic["data"][0]["attributes"]["releaseType"] = json!("AFTER_APPROVAL");
+    for reply in [version("b-6"), automatic, json!({"data":[]})] {
+        let (api, calls) = server(vec![
+            (200, version("b-6")),
+            (200, json!({"data":{"type":"appStoreVersions","id":"v-1"}})),
+            (200, reply),
+        ]);
+        let existing = review::version(&api, "123", "1.0").unwrap();
+        assert!(review::prepare(&api, "123", "1.0", &selected(), existing.as_ref()).is_err());
+        let calls = calls.join().unwrap();
+        assert_eq!(calls[1].method, "PATCH");
+        assert_eq!(calls[2].method, "GET");
     }
 }
 

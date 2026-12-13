@@ -541,6 +541,7 @@ async fn install(args: InstallArgs) -> Result<(), String> {
     };
     let free = choice.is_free();
     let installed_id = choice.installed_id(&app.id);
+    app.prepare_for_automatic(choice.signing_base(&app.id))?;
     let team = choice.team;
     let provider = phone.device.to_provider(UsbmuxdAddr::default(), NAME);
     let device = IdeviceInfo::from_device(&provider).await.map_err(|e| e.to_string())?;

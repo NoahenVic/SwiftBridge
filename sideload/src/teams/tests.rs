@@ -92,6 +92,19 @@ fn no_default_team_and_no_registration_without_confirmation() {
 }
 
 #[test]
+fn automatic_signing_uses_the_selected_team_suffix_only_once() {
+    let company = Choice::read(&company()).unwrap();
+    let expected = "org.example.Demo.TEAM000001";
+    for input in ["org.example.Demo", expected, "org.example.Demo.TEAM000001.TEAM000001"] {
+        assert_eq!(company.signing_base(input), "org.example.Demo");
+        assert_eq!(company.installed_id(input), expected);
+    }
+    let other = "org.example.Demo.OTHER00001";
+    assert_eq!(company.signing_base(other), other);
+    assert_eq!(company.installed_id(other), format!("{other}.TEAM000001"));
+}
+
+#[test]
 fn even_a_single_company_team_requires_approval() {
     assert!(select(&[company()], Signing::Automatic, &[""]).unwrap().is_none());
     let selected = select(&[company()], Signing::Automatic, &["yes"])

@@ -167,6 +167,32 @@ fn isideload_can_prepare_a_copy_for_each_team_without_changing_the_build() {
 }
 
 #[test]
+fn an_ipa_with_the_team_suffix_is_signed_from_a_clean_temporary_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Demo.ipa");
+    archive(&path, "Demo", None);
+    let initial = App::unpack(&path).unwrap();
+    let selected = format!("{BUNDLE}.{TEAM}");
+    let mut exported = isideload::sideload::application::Application::new(initial.path.clone()).unwrap();
+    exported.update_bundle_id(BUNDLE, &selected).unwrap();
+    exported.bundle.write_info().unwrap();
+    let bytes = initial.package().unwrap();
+    let published = dir.path().join("WithSuffix.ipa");
+    fs::write(&published, &bytes).unwrap();
+
+    let app = App::unpack(&published).unwrap();
+    assert_eq!(app.id, selected);
+    app.prepare_for_automatic(BUNDLE).unwrap();
+    let mut automatic = isideload::sideload::application::Application::new(app.path.clone()).unwrap();
+    let base = automatic.main_bundle_id().unwrap();
+    assert_eq!(base, BUNDLE);
+    automatic.update_bundle_id(&base, &format!("{base}.{TEAM}")).unwrap();
+    automatic.bundle.write_info().unwrap();
+    crate::ipa::check_installed_id(&app.path, &selected).unwrap();
+    assert_eq!(fs::read(published).unwrap(), bytes);
+}
+
+#[test]
 fn an_archive_cannot_pick_an_executable_outside_its_own_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Demo.ipa");

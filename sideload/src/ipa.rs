@@ -27,6 +27,22 @@ impl App {
             .any(|folder| self.path.join(folder).exists())
     }
 
+    // Only the unpacked scratch copy changes. Keep extension IDs aligned
+    // with the main ID when removing an existing automatic signing suffix.
+    pub fn prepare_for_automatic(&self, base: &str) -> Result<(), String> {
+        if base == self.id {
+            return Ok(());
+        }
+        let mut app = isideload::sideload::application::Application::new(self.path.clone())
+            .map_err(|e| format!("cannot read the app for automatic signing: {e}"))?;
+        app.update_bundle_id(&self.id, base).map_err(|e| e.to_string())?;
+        app.bundle.write_info().map_err(|e| e.to_string())?;
+        for extension in app.bundle.app_extensions() {
+            extension.write_info().map_err(|e| e.to_string())?;
+        }
+        check_installed_id(&self.path, base)
+    }
+
     pub fn profile_expiry(&self) -> Option<plist::Date> {
         let bytes = fs::read(self.path.join("embedded.mobileprovision")).ok()?;
         let profile = apple_codesign_quick::ProvisioningProfile::parse(&bytes).ok()?;

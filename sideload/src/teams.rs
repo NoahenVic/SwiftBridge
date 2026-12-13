@@ -69,9 +69,21 @@ impl Choice {
         self.kind == Kind::Personal
     }
 
-    // This is the identifier isideload 0.6 uses to look up an existing app.
+    // isideload 0.6 always appends the chosen team ID. A previously signed
+    // copy or an archive made for TestFlight may already carry that suffix.
+    pub fn signing_base<'a>(&self, bundle: &'a str) -> &'a str {
+        let mut base = bundle;
+        while let Some((rest, last)) = base.rsplit_once('.') {
+            if !last.eq_ignore_ascii_case(&self.team.team_id) || rest.is_empty() || rest.ends_with('.') {
+                break;
+            }
+            base = rest;
+        }
+        base
+    }
+
     pub fn installed_id(&self, bundle: &str) -> String {
-        format!("{bundle}.{}", self.team.team_id)
+        format!("{}.{}", self.signing_base(bundle), self.team.team_id)
     }
 
     fn label(&self) -> String {

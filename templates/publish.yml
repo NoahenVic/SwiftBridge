@@ -50,7 +50,7 @@ defaults:
 jobs:
   archive:
     name: Archive the iOS app
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - name: Check the release branch and commit
@@ -75,6 +75,17 @@ jobs:
             exit 1
           }
 
+      - name: Check the iOS SDK
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "Building with iOS SDK $sdk"
+          [[ "$sdk" =~ ^[0-9]+(\.[0-9]+)*$ && "${sdk%%.*}" -ge 27 ]] || {
+            echo "error: TestFlight uploads require a runner with iOS SDK 27 or later."
+            exit 1
+          }
+
       - name: Check out the reviewed commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,6 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
           xcodegen generate
 
       # The build runs without a signing key. Export on a fresh machine so
@@ -137,7 +149,7 @@ jobs:
   distribute:
     name: Sign and upload to App Store Connect
     needs: archive
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     environment: swiftbridge-publish
     steps:
@@ -175,6 +187,18 @@ jobs:
           check CFBundleShortVersionString "$VERSION"
           check CFBundleVersion "$BUILD"
           check CFBundleSupportedPlatforms:0 iPhoneOS
+          # Check what actually built the app, before exposing the API key.
+          sdk=$(/usr/libexec/PlistBuddy -c "Print :DTSDKName" "$app/Info.plist")
+          minimum=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$app/Info.plist")
+          [[ "$sdk" =~ ^iphoneos([0-9]+)(\.[0-9]+)*$ && "${BASH_REMATCH[1]}" -ge 27 ]] || {
+            echo "error: The archive needs iOS SDK 27 or later."
+            exit 1
+          }
+          [[ "$minimum" =~ ^[0-9]+(\.[0-9]+)*$ && "${minimum%%.*}" -ge 15 ]] || {
+            echo "error: Set the iOS deployment target to 15.0 or later in project.yml."
+            exit 1
+          }
+          echo "Verified $sdk archive for iOS $minimum and later."
 
       - name: Cloud sign and upload for TestFlight
         env:

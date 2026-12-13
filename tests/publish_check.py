@@ -24,8 +24,14 @@ STUBS = r"""
 set -eu
 export RUNNER_TEMP="$PWD"
 # This stands in for Apple's tools on Windows as well as macOS.
+xcrun() {
+  [[ "$*" == "--sdk iphoneos --show-sdk-version" ]]
+  echo "$SDK"
+}
 xcodebuild() {
-  if [[ " $* " == *" -showBuildSettings "* ]]; then
+  if [[ "$1" == "-version" ]]; then
+    echo "Xcode 27"
+  elif [[ " $* " == *" -showBuildSettings "* ]]; then
     [[ "$*" != *"PRODUCT_BUNDLE_IDENTIFIER="* ]]
     echo "$SETTINGS"
   elif [[ "$1" == "-exportArchive" ]]; then
@@ -62,6 +68,8 @@ plistbuddy() {
     "Print :CFBundleShortVersionString") echo "1.0";;
     "Print :CFBundleVersion") echo 12;;
     "Print :CFBundleSupportedPlatforms:0") echo iPhoneOS;;
+    "Print :DTSDKName") echo "$ARCHIVED_SDK";;
+    "Print :MinimumOSVersion") echo "$MINIMUM";;
     *) return 2;;
   esac
 }
@@ -72,6 +80,7 @@ plutil() { echo "$*" >> "$RUNNER_TEMP/options"; }
 def check(workflow):
     text = Path(workflow).read_text(encoding="utf-8")
     compile_job, upload_job = text.split("\n  distribute:")
+    assert all("runs-on: xcode-27" in job for job in (compile_job, upload_job))
     assert "secrets" not in compile_job and "environment:" not in compile_job
     assert "actions/checkout" not in upload_job
     assert "environment: swiftbridge-publish" in upload_job
@@ -92,6 +101,7 @@ def check(workflow):
                    GITHUB_SHA="a" * 40, EXPECTED="a" * 40, BUILD="12", TEAM="TEAM012345",
                    KEY_ID="KEY1234567", ISSUER="fixture", BUNDLE="be.demo.App",
                    SCHEME="Demo", VERSION="1.0", EXPORT_RESULT="0",
+                   SDK="27.1", ARCHIVED_SDK="iphoneos27.1", MINIMUM="17.0",
                    EXPECTED_BUNDLE="be.demo.App", PROJECT_BUNDLE="be.demo.App",
                    ARCHIVED_BUNDLE="be.demo.App", SETTINGS=json.dumps([{"buildSettings": app}]))
         for key in ["SystemRoot", "TEMP", "TMP", "WINDIR"]:
@@ -126,6 +136,9 @@ def check(workflow):
     sideload = "be.demo.App.TEAM012345"
     run(branch, False, BUNDLE=sideload)
     run(branch, BUNDLE=sideload, EXPECTED_BUNDLE=sideload)
+    run("Check the iOS SDK")
+    for version in ("26.6", "", "27.beta"):
+        run("Check the iOS SDK", False, SDK=version)
     run("Archive for iOS")
     run("Archive for iOS", BUNDLE=sideload)
     run("Archive for iOS", False, BUNDLE=sideload, PROJECT_BUNDLE="be.other.App")
@@ -133,6 +146,11 @@ def check(workflow):
     run("Archive for iOS", False, SETTINGS=json.dumps([
         {"buildSettings": dict(app, CODE_SIGN_ENTITLEMENTS="Demo.entitlements")}]))
     run("Verify the archived app")
+    run("Verify the archived app", ARCHIVED_SDK="iphoneos27.0", MINIMUM="15.0")
+    for sdk in ("iphoneos26.6", "iphonesimulator27.1", "iphoneos27beta", ""):
+        run("Verify the archived app", False, ARCHIVED_SDK=sdk)
+    for minimum in ("14.5", "invalid", ""):
+        run("Verify the archived app", False, MINIMUM=minimum)
     run("Verify the archived app", BUNDLE=sideload, ARCHIVED_BUNDLE=sideload)
     run("Verify the archived app", False, BUNDLE=sideload)
     for field in ("BUNDLE", "VERSION", "BUILD"):

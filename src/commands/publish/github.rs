@@ -19,6 +19,8 @@ const WORKFLOW: &str = include_str!("../../../templates/publish.yml");
 const BUNDLE_MARKER: &str = "__SWIFTBRIDGE_BUNDLE_ID__";
 // The unmodified preview template before setup allowed a separate publish ID.
 const EARLIER_WORKFLOW: &str = "a60a9858155704f3e8d075ed2055c7b1b30664004ea581a14f9ed644ac1988b1";
+// The last Xcode 26 preview, before substituting the chosen publishing ID.
+const XCODE_26_WORKFLOW: &str = "566882cb033cd80ee26c03e65108e3a2a540b54d00238cb326bd793b0ceb035d";
 
 fn path(dir: &Path) -> std::path::PathBuf {
     dir.join(".github/workflows").join(FILE)
@@ -27,6 +29,21 @@ fn path(dir: &Path) -> std::path::PathBuf {
 fn workflow(bundle: &str) -> Result<String> {
     config::validate_bundle_id(bundle)?;
     Ok(WORKFLOW.replace(BUNDLE_MARKER, bundle))
+}
+
+fn previous_bundle(contents: &str, digest: &str) -> Option<String> {
+    let prefix = "          EXPECTED_BUNDLE: \"";
+    let id = contents
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))?
+        .strip_suffix('"')?;
+    config::validate_bundle_id(id).ok()?;
+    let original = contents.replacen(
+        &format!("{prefix}{id}\""),
+        &format!("{prefix}{BUNDLE_MARKER}\""),
+        1,
+    );
+    (format!("{:x}", Sha256::digest(original.as_bytes())) == digest).then(|| id.to_owned())
 }
 
 // Setup may switch the ID in a generated workflow. Every other byte must
@@ -51,7 +68,8 @@ pub(super) fn workflow_ready(dir: &Path, bundle: &str) -> Result<bool> {
         .and_then(|s| s.strip_suffix(after))
         .is_some_and(|id| config::validate_bundle_id(id).is_ok());
     ensure!(
-        generated || format!("{:x}", Sha256::digest(contents.as_bytes())) == EARLIER_WORKFLOW,
+        generated || previous_bundle(&contents, XCODE_26_WORKFLOW).is_some()
+            || format!("{:x}", Sha256::digest(contents.as_bytes())) == EARLIER_WORKFLOW,
         "The publishing workflow differs from this CLI. Compare it with templates/publish.yml before continuing. Your file was left alone.");
     Ok(false)
 }
@@ -281,10 +299,20 @@ pub(super) fn upload(
     pem: zeroize::Zeroizing<String>,
     number: &str,
 ) -> Result<bool> {
-    ensure!(
-        workflow_ready(dir, &account.bundle)?,
-        "Run `sb publish setup` to configure the workflow for this publishing ID."
-    );
+    if !workflow_ready(dir, &account.bundle)? {
+        let contents = fs::read_to_string(path(dir))
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        ensure!(
+            previous_bundle(&contents, XCODE_26_WORKFLOW).as_ref() == Some(&account.bundle),
+            "Run `sb publish setup` to configure the workflow for this publishing ID."
+        );
+        ui::info("Update the generated TestFlight workflow to Xcode 27 and keep your publishing ID. Review the change before syncing.");
+        if !confirm("update workflow")? {
+            return Ok(false);
+        }
+        install_workflow(dir, &account.bundle)?;
+    }
     ensure!(
         dir.join(".git").exists(),
         "Connect the app to a GitHub repository first. `sb build` can do this."

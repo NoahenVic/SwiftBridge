@@ -40,6 +40,8 @@ import tempfile
 import threading
 import time
 import urllib.request
+
+import sim_runtime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -1574,6 +1576,12 @@ class Rebuild:
                     return
                 # More changes arrived during this build: build once more.
 
+    def check_simulator(self):
+        try:
+            sim_runtime.check_device(SIM_UDID)
+        except sim_runtime.SimulatorError as error:
+            raise BuildFailed([str(error)], mac=True) from error
+
     def step(self, stage, command, timeout):
         with self.lock:
             self.stage = stage
@@ -1587,8 +1595,10 @@ class Rebuild:
                 errors="replace", timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            raise BuildFailed([f"{stage} took longer than {timeout} seconds"])
+            raise BuildFailed([f"{stage} took longer than {timeout} seconds"], mac=True)
         if done.returncode != 0:
+            if command[:2] == ["xcrun", "simctl"]:
+                self.check_simulator()
             output = done.stdout + "\n" + done.stderr
             raise BuildFailed(why_it_failed(output), output)
         return done.stdout
@@ -1596,6 +1606,7 @@ class Rebuild:
     def build(self):
         if not (BRANCH and SCHEME and SIM_UDID):
             raise BuildFailed(["this session was not started in a way that can rebuild"])
+        self.check_simulator()
         self.step(
             "Fetching your changes",
             ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"],
@@ -1621,7 +1632,12 @@ class Rebuild:
         projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
         if not projects:
             raise BuildFailed(["no Xcode project was found in the repository root"])
-        self.compile(projects[0])
+        try:
+            self.compile(projects[0])
+        except BuildFailed:
+            # A runtime can unmount while Xcode is compiling the app.
+            self.check_simulator()
+            raise
         apps = sorted(glob.glob(os.path.join(
             WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
         if not apps:

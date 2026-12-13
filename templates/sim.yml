@@ -22,7 +22,7 @@ on:
       runner:
         description: Runner label
         required: false
-        default: macos-latest
+        default: xcode-27
       minutes:
         description: Longest the session may stay open
         required: false
@@ -127,50 +127,17 @@ jobs:
         run: |
           if [ -f project.yml ]; then
             command -v xcodegen >/dev/null || brew install xcodegen
+            xcodegen --version
             xcodegen generate
           fi
 
       - name: Pick a simulator
         id: pick
+        timeout-minutes: 3
         run: |
-          FILTER='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .key as $runtime | .value[]
-              | select(.isAvailable)
-              | { udid, name, runtime: $runtime } ] as $all
-            | ( ($all | map(select(.name == $want)) | first)
-                // ($all | map(select(.name | test("^iPhone [0-9]+ Pro$"))) | first)
-                // ($all | map(select(.name | startswith("iPhone"))) | first) )
-            | select(. != null)
-            | "\(.udid)\t\(.name)\t\(.runtime)"
-          '
-          PICK=$(xcrun simctl list devices available -j | jq -r --arg want "$DEVICE" "$FILTER")
-          if [ -z "$PICK" ]; then
-            echo "error: no iPhone simulator is available on this runner"
-            exit 1
-          fi
-          IFS=$'\t' read -r UDID NAME RUNTIME <<< "$PICK"
-          RUNTIME=$(echo "$RUNTIME" | sed -E 's/.*SimRuntime\.//; s/-/ /; s/-/./g')
-          echo "Using $NAME ($RUNTIME)"
-
-          # Which simulators this Mac has, newest iOS first, for the CLI to
-          # offer as a choice next time.
-          NAMES='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .value[] | select(.isAvailable) | .name ]
-            | reduce .[] as $name ([]; if index($name) then . else . + [$name] end)
-          '
-          xcrun simctl list devices available -j | jq -c "$NAMES" > "$RUNNER_TEMP/simulators.json" \
-            || echo "[]" > "$RUNNER_TEMP/simulators.json"
-          {
-            echo "SIM_UDID=$UDID"
-            echo "SIM_NAME=$NAME"
-            echo "SIM_RUNTIME=$RUNTIME"
-          } >> "$GITHUB_ENV"
+          xcodebuild -version
+          python3 .github/swiftbridge/sim_runtime.py pick
+          RUNTIME=$(sed -n 's/^SIM_RUNTIME=//p' "$GITHUB_ENV" | tail -n 1)
 
           # WebDriverAgent is compiled once per Xcode version and then reused.
           XCODE=$(xcodebuild -version | tr -s ' \n' '-' | sed 's/-$//')
@@ -248,18 +215,19 @@ jobs:
             -project "$PROJECT" \
             -scheme "$SCHEME" \
             -configuration Debug \
-            -destination "id=$SIM_UDID" \
+            -destination "id=$SIM_UDID" -destination-timeout 120 \
             -derivedDataPath build \
             -quiet \
             CODE_SIGNING_ALLOWED=NO \
             build
 
       - name: Boot simulator
+        timeout-minutes: 5
         run: |
-          xcrun simctl boot "$SIM_UDID" > /dev/null 2>&1 || true
-          xcrun simctl bootstatus "$SIM_UDID" -b
+          python3 .github/swiftbridge/sim_runtime.py boot
 
       - name: Install and launch
+        timeout-minutes: 3
         run: |
           APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP" ]; then
@@ -287,6 +255,7 @@ jobs:
       # it does not, WebDriverAgent is used instead, in the steps after this.
       - name: Open the Simulator window
         id: screen
+        timeout-minutes: 6
         run: |
           ROUTE=webdriver
           HELPER="$RUNNER_TEMP/sim_screen"
@@ -303,41 +272,13 @@ jobs:
             # unexpectedly, which the simulator's own apps sometimes do.
             defaults write com.apple.CrashReporter DialogType none || true
             killall Dock > /dev/null 2>&1 || true
-            # This step took 12 seconds in one session and three minutes in
-            # another, so it says where its time went.
-            ASKED=$(date +%s)
-            open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID" || true
-            echo "The Simulator was asked to open, which took $(( $(date +%s) - ASKED )) s"
-            for attempt in $(seq 1 90); do
-              if "$HELPER" window > /dev/null 2>&1; then
-                ROUTE=window
-                break
-              fi
-              sleep 1
-            done
-            echo "Its window was looked for $attempt times, until $(( $(date +%s) - ASKED )) s after that"
+            if python3 .github/swiftbridge/sim_runtime.py window "$HELPER"; then
+              ROUTE=window
+            fi
           else
             tail -n 5 "$RUNNER_TEMP/helper.log" 2> /dev/null || true
           fi
-
-          if [ "$ROUTE" = window ]; then
-            sleep 2
-            # Command-2 shows the device point for point, which is sharpest.
-            # A device too large for the display is fitted to it instead,
-            # with Command-4.
-            echo "key 19 cmd" | "$HELPER" serve > /dev/null || true
-            sleep 2
-            read -r _ X Y WIDTH HEIGHT ACROSS DOWN <<< "$("$HELPER" window || true)"
-            if [ -n "$DOWN" ]; then
-              if [ $(( X + WIDTH )) -gt "$ACROSS" ] || [ $(( Y + HEIGHT )) -gt "$DOWN" ] || [ "$X" -lt 0 ]; then
-                echo "key 21 cmd" | "$HELPER" serve > /dev/null || true
-                sleep 2
-              fi
-            fi
-            echo "Using the Simulator's own window: $("$HELPER" window || true), $(( $(date +%s) - ASKED )) s after it was asked to open"
-          else
-            echo "The Simulator's window cannot be used here; using WebDriverAgent"
-          fi
+          echo "Screen control: $ROUTE"
           echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
           echo "SCREEN_ROUTE=$ROUTE" >> "$GITHUB_ENV"
           echo "SCREEN_HELPER=$HELPER" >> "$GITHUB_ENV"
@@ -355,6 +296,7 @@ jobs:
 
       - name: Start remote control
         if: steps.screen.outputs.route == 'webdriver'
+        timeout-minutes: 15
         run: |
           PRODUCTS="$RUNNER_TEMP/wda-products"
           RUN_FILE=$(find "$PRODUCTS" -maxdepth 1 -name "*.xctestrun" 2> /dev/null | head -n 1)
@@ -366,7 +308,7 @@ jobs:
             xcodebuild build-for-testing \
               -project WebDriverAgent.xcodeproj \
               -scheme WebDriverAgentRunner \
-              -destination "id=$SIM_UDID" \
+              -destination "id=$SIM_UDID" -destination-timeout 120 \
               -derivedDataPath "$RUNNER_TEMP/wda-build" \
               -quiet \
               CODE_SIGNING_ALLOWED=NO \
@@ -387,10 +329,10 @@ jobs:
           # what keeps it at full speed while another app is on screen.
           nohup xcodebuild test-without-building \
             -xctestrun "$RUN_FILE" \
-            -destination "id=$SIM_UDID" \
+            -destination "id=$SIM_UDID" -destination-timeout 120 \
             > "$RUNNER_TEMP/wda.log" 2>&1 &
           for attempt in $(seq 1 120); do
-            if curl -fsS http://127.0.0.1:8100/status > /dev/null 2>&1; then
+            if curl -fsS --max-time 2 http://127.0.0.1:8100/status > /dev/null 2>&1; then
               echo "WebDriverAgent is running"
               exit 0
             fi

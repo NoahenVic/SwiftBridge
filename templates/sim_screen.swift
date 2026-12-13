@@ -41,26 +41,49 @@ struct DeviceWindow {
     let frame: CGRect
 }
 
-/// The window that shows the device: the largest ordinary window the
-/// Simulator has on screen.
+// Device Hub has its own management window and can show several devices.
+// Prefer the requested phone over a bigger window belonging to another one.
+let deviceHub = ProcessInfo.processInfo.environment["SCREEN_HOST"] == "hub"
+let deviceName = ProcessInfo.processInfo.environment["SIM_NAME"] ?? ""
+
+func belongsToHost(_ pid: pid_t, _ owner: String) -> Bool {
+    if !deviceHub { return owner == "Simulator" }
+    if let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
+        return bundle == "com.apple.dt.Devices"
+    }
+    return ["Device Hub", "DeviceHub", "Devices"].contains(owner)
+}
+
 func deviceWindow() -> DeviceWindow? {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     let all = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-    var best: DeviceWindow?
+    var possible: [DeviceWindow] = []
     for window in all {
-        guard (window[kCGWindowOwnerName as String] as? String) == "Simulator",
-              (window[kCGWindowLayer as String] as? Int) == 0,
+        guard (window[kCGWindowLayer as String] as? Int) == 0,
               let id = window[kCGWindowNumber as String] as? Int,
               let process = window[kCGWindowOwnerPID as String] as? Int,
+              belongsToHost(pid_t(process), window[kCGWindowOwnerName as String] as? String ?? ""),
               let raw = window[kCGWindowBounds as String],
-              let frame = CGRect(dictionaryRepresentation: raw as! CFDictionary)
+              let frame = CGRect(dictionaryRepresentation: raw as! CFDictionary),
+              frame.width >= 150, frame.height >= 150
         else { continue }
-        if let current = best, current.frame.width * current.frame.height >= frame.width * frame.height {
-            continue
+        let candidate = DeviceWindow(id: id, process: pid_t(process), frame: frame)
+        if deviceHub {
+            let title = window[kCGWindowName as String] as? String ?? ""
+            if !deviceName.isEmpty && (title == deviceName || title.contains(deviceName + " – ")
+                || title.contains(deviceName + " — ") || title.contains(deviceName + " (")) {
+                return candidate
+            }
+            if ["Manage Devices", "Devices and Simulators", "Settings"].contains(title) { continue }
+            if !deviceName.isEmpty && (title.contains("iPhone") || title.contains("iPad"))
+                && !title.contains(deviceName) { continue }
         }
-        best = DeviceWindow(id: id, process: pid_t(process), frame: frame)
+        possible.append(candidate)
     }
-    return best
+    // The URL opens a single compact window on a fresh runner. Do not send
+    // input to a guessed window when there is more than one candidate.
+    if deviceHub { return possible.count == 1 ? possible.first : nil }
+    return possible.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
 }
 
 /// Switches the display to another size for the rest of the login session.

@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(device_in(&chosen), "iPad Pro 13-inch (M5)");
         assert_eq!(chosen.lines().count(), text.lines().count());
         assert!(chosen.contains("# Simulator to launch on"));
-        assert!(chosen.contains("runner = \"macos-latest\""));
+        assert!(chosen.contains("runner = \"xcode-27\""));
 
         let cleared = with_device(&chosen, "");
         assert_eq!(cleared.replace("\r\n", "\n"), text.replace("\r\n", "\n"));

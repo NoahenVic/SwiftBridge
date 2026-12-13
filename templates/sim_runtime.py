@@ -1,0 +1,170 @@
+"""Simulator inventory, boot and window selection for SwiftBridge's Mac jobs."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+class SimulatorError(RuntimeError):
+    """The runner or the simulator failed, independent of the app's code."""
+
+
+def command(args, timeout, **kwargs):
+    try:
+        result = subprocess.run(args, text=True, errors="replace", capture_output=True,
+                                timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise SimulatorError(f"{' '.join(args[:3])} timed out after {timeout} seconds") from exc
+    except OSError as exc:
+        raise SimulatorError(f"could not start {args[0]}: {exc}") from exc
+    if result.returncode:
+        reason = (result.stderr or result.stdout).strip().splitlines()
+        raise SimulatorError(f"{' '.join(args[:3])} failed: {reason[-1][:300] if reason else result.returncode}")
+    return result.stdout.strip()
+
+
+def inventory():
+    try:
+        data = json.loads(command(["xcrun", "simctl", "list", "-j"], 30))
+    except ValueError as exc:
+        raise SimulatorError("simctl returned an unreadable device list") from exc
+    return available(data)
+
+
+def available(data):
+    """Match devices to installed iOS runtimes, newest first."""
+    runtimes = {}
+    for entry in data.get("runtimes", []):
+        key = entry.get("identifier", "")
+        match = re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-([0-9]+(?:-[0-9]+)*)", key)
+        if match and entry.get("isAvailable"):
+            runtimes[key] = tuple(map(int, match[1].split("-")))
+    if not runtimes:
+        raise SimulatorError("no available iOS runtime. Check 'xcrun simctl list runtimes' on the Mac or retry on a fresh runner.")
+    devices = []
+    for key in sorted(runtimes, key=runtimes.get, reverse=True):
+        for device in data.get("devices", {}).get(key, []):
+            if device.get("isAvailable"):
+                devices.append((device, "iOS " + ".".join(map(str, runtimes[key]))))
+    if not devices:
+        raise SimulatorError("no simulators are available for the installed iOS runtimes.")
+    return devices
+
+
+def select(devices, want):
+    if want:
+        for device, runtime in devices:
+            if device["name"] == want:
+                return device, runtime
+        if want == "iPhone Duo":
+            raise SimulatorError("iPhone Duo is unavailable. Use an xcode-27 runner with the iOS 27.1 or later simulator.")
+        print("Requested simulator unavailable. Choosing another iPhone.")
+    for pattern in (r"iPhone [0-9]+ Pro", r"iPhone.*"):
+        for device, runtime in devices:
+            if re.fullmatch(pattern, device["name"]):
+                return device, runtime
+    raise SimulatorError("no iPhone simulator is available on this runner.")
+
+
+def export(**fields):
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as file:
+        for key, value in fields.items():
+            if not value.isprintable():
+                raise SimulatorError(f"invalid {key} on the runner")
+            print(f"{key}={value}", file=file)
+
+
+def pick():
+    devices = inventory()
+    device, runtime = select(devices, os.environ.get("DEVICE", ""))
+    names = list(dict.fromkeys(d["name"] for d, _ in devices))
+    (Path(os.environ["RUNNER_TEMP"]) / "simulators.json").write_text(json.dumps(names), encoding="utf-8")
+    export(SIM_UDID=device["udid"], SIM_NAME=device["name"], SIM_RUNTIME=runtime)
+    print(f"Using {device['name']} ({runtime})")
+
+
+def check_device(udid, *, booted=True):
+    for device, runtime in inventory():
+        if device["udid"] == udid:
+            if booted and device.get("state") != "Booted":
+                raise SimulatorError(f"{runtime} simulator stopped. Start a new session on a fresh runner.")
+            return
+    raise SimulatorError("the selected simulator or its runtime disappeared. Retry on a fresh runner.")
+
+
+def boot(udid):
+    check_device(udid, booted=False)
+    # -b also starts a shut-down device. One deadline covers both operations.
+    command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180)
+    check_device(udid)
+    print("Simulator is ready.")
+
+
+def host(developer, udid):
+    """Use only the applications belonging to the selected Xcode."""
+    developer = Path(developer).resolve()
+    if developer.suffix == ".app":
+        developer = developer / "Contents" / "Developer"
+    for folder in (developer.parent, developer):
+        hub = folder / "Applications" / "DeviceHub.app"
+        if hub.is_dir():
+            return "hub", ["open", "-a", str(hub), f"devices://device/open?id={udid}"]
+    legacy = developer / "Applications" / "Simulator.app"
+    if legacy.is_dir():
+        return "simulator", ["open", "-a", str(legacy), "--args", "-CurrentDeviceUDID", udid]
+    raise SimulatorError("this Xcode has neither Device Hub nor Simulator.app")
+
+
+def window(helper, udid):
+    developer = os.environ.get("DEVELOPER_DIR") or command(["xcode-select", "-p"], 10)
+    kind, launch = host(developer, udid)
+    env = dict(os.environ, SCREEN_HOST=kind)
+    # Device Hub only opens the device's compact window after boot completes.
+    command(launch, 15)
+    deadline = time.monotonic() + (45 if kind == "hub" else 90)
+    while time.monotonic() < deadline:
+        try:
+            bounds = command([helper, "window"], 5, env=env)
+        except SimulatorError:
+            time.sleep(1)
+            continue
+        if kind == "simulator":
+            # These shortcuts belong to the old Simulator. Device Hub fits
+            # its compact window to the available display itself.
+            command([helper, "serve"], 5, input="key 19 cmd\n", env=env)
+            time.sleep(2)
+            bounds = command([helper, "window"], 5, env=env)
+            _, x, y, w, h, across, down = map(int, bounds.split())
+            if x < 0 or y < 0 or x + w > across or y + h > down:
+                command([helper, "serve"], 5, input="key 21 cmd\n", env=env)
+                time.sleep(2)
+                bounds = command([helper, "window"], 5, env=env)
+        print(f"Using {'Device Hub' if kind == 'hub' else 'Simulator.app'} ({bounds})")
+        export(SCREEN_HOST=kind)
+        return
+    raise SimulatorError("no matching device window appeared before the timeout")
+
+
+def main(action):
+    if action == "pick":
+        pick()
+    elif action == "boot":
+        boot(os.environ["SIM_UDID"])
+    elif action == "window":
+        window(sys.argv[2], os.environ["SIM_UDID"])
+    else:
+        raise SimulatorError(f"unknown command {action}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1])
+    except SimulatorError as error:
+        if sys.argv[1] == "window":
+            print(f"Cannot use the device window ({error}). Trying WebDriverAgent.", file=sys.stderr)
+        else:
+            print(f"error: Simulator on the Mac: {error}", file=sys.stderr)
+        sys.exit(1)

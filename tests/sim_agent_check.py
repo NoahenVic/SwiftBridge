@@ -14,6 +14,7 @@ import tempfile
 
 # The agent is loaded from the templates folder, which is to stay as it is.
 sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
 
 spec = importlib.util.spec_from_file_location("sim_agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)

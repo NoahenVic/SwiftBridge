@@ -72,6 +72,7 @@ fn files(template: Template, name: &str) -> Vec<(String, Contents)> {
         (".gitignore".to_string(), Contents::Text(GITIGNORE)),
         (".gitattributes".to_string(), Contents::Text(GITATTRIBUTES)),
         (".github/workflows/swiftbridge.yml".to_string(), Contents::Text(WORKFLOW)),
+        (super::build::RUNTIME_FILE.to_string(), Contents::Text(super::build::RUNTIME)),
         (format!("{sources}/{name}App.swift"), Contents::Text(APP_SWIFT)),
     ];
     match template {
@@ -398,6 +399,7 @@ mod tests {
                 "swiftbridge.toml",
                 "project.yml",
                 ".github/workflows/swiftbridge.yml",
+                ".github/swiftbridge/sim_runtime.py",
                 "Sources/Demo/DemoApp.swift",
                 "Sources/Demo/ContentView.swift",
                 "Sources/Demo/Assets.xcassets/Contents.json",

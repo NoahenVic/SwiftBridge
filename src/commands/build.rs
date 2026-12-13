@@ -26,6 +26,10 @@ const WORKFLOW: &str = "swiftbridge.yml";
 const ARTIFACT: &str = "swiftbridge-output";
 /// The build workflow as a new project gets it.
 const CURRENT_WORKFLOW: &str = include_str!("../../templates/workflow.yml");
+pub(super) const RUNTIME_FILE: &str = ".github/swiftbridge/sim_runtime.py";
+pub(super) const RUNTIME: &str = include_str!("../../templates/sim_runtime.py");
+// Only upgrade an exact copy of the previous generated build workflow.
+const V08_WORKFLOW: &str = "e03081063a0d847de24002761fad4c9bfa109ccb71080def45ae8bc4efe6cf95";
 /// Where that workflow can be read, for copying a step out of it by hand.
 const WORKFLOW_ONLINE: &str =
     "https://github.com/NoahenVic/SwiftBridge/blob/main/templates/workflow.yml";
@@ -79,9 +83,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
     }
     // Before the source is synced, so that a workflow replaced here is
     // pushed with everything else.
-    if args.ipa {
-        ensure_packaging(&dir)?;
-    }
+    ensure_workflow(&dir, args.ipa)?;
 
     let slug = ensure_repository(&dir, &cfg, args.yes)?;
     let branch = sync_source(&dir)?;
@@ -150,13 +152,41 @@ fn packages_ipa(workflow: &str) -> bool {
     workflow.lines().any(|line| line.trim() == "ipa:")
 }
 
-/// Makes sure the project's build workflow can package an .ipa. A project
-/// made by an earlier version has a workflow that cannot, and it is replaced
-/// only when the user says so, because they may have changed it.
-fn ensure_packaging(dir: &Path) -> Result<()> {
+fn install_runtime(dir: &Path) -> Result<()> {
+    let path = dir.join(RUNTIME_FILE);
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    anyhow::ensure!(parent.canonicalize()?.starts_with(dir.canonicalize()?),
+        "Keep the simulator helper inside the project.");
+    if path.try_exists()? {
+        anyhow::ensure!(path.symlink_metadata()?.is_file()
+            && fs::read_to_string(&path)?.replace("\r\n", "\n") == RUNTIME,
+            "Review your changes to {RUNTIME_FILE} before updating the build workflow.");
+    } else {
+        use std::io::Write;
+        fs::OpenOptions::new().create_new(true).write(true).open(path)?.write_all(RUNTIME.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Refresh generated projects before showing the changes to sync. Customized
+/// workflows keep the existing opt-in replacement for old IPA builds.
+fn ensure_workflow(dir: &Path, ipa: bool) -> Result<()> {
+    use sha2::{Digest, Sha256};
     let path = dir.join(".github/workflows").join(WORKFLOW);
-    let text = fs::read_to_string(&path).context("cannot read the build workflow")?;
-    if packages_ipa(&text) {
+    let text = fs::read_to_string(&path).context("cannot read the build workflow")?.replace("\r\n", "\n");
+    if text == CURRENT_WORKFLOW {
+        return install_runtime(dir);
+    }
+    if format!("{:x}", Sha256::digest(text.as_bytes())) == V08_WORKFLOW {
+        anyhow::ensure!(path.symlink_metadata()?.is_file() && path.canonicalize()?.starts_with(dir.canonicalize()?),
+            "Keep the build workflow inside the project.");
+        install_runtime(dir)?;
+        fs::write(&path, CURRENT_WORKFLOW)?;
+        ui::info("Updated the generated build workflow to check simulator runtimes and limit boot time.");
+        return Ok(());
+    }
+    if !ipa || packages_ipa(&text) {
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
@@ -181,6 +211,7 @@ fn ensure_packaging(dir: &Path) -> Result<()> {
     if choice != 0 {
         bail!("cancelled before changing the build workflow");
     }
+    install_runtime(dir)?;
     // Shell on the runner needs Unix line endings.
     fs::write(&path, CURRENT_WORKFLOW.replace("\r\n", "\n"))
         .context("cannot write the build workflow")?;

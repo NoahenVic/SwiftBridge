@@ -35,7 +35,7 @@ const SECRET: &str = "SWIFTBRIDGE_SESSION_TOKEN";
 const OPEN_STEP: &str = "Keep session open";
 
 /// Files the session needs in the project, written if missing or out of date.
-const SESSION_FILES: [(&str, &str); 3] = [
+const SESSION_FILES: [(&str, &str); 4] = [
     (
         ".github/workflows/swiftbridge-sim.yml",
         include_str!("../../templates/sim.yml"),
@@ -48,6 +48,7 @@ const SESSION_FILES: [(&str, &str); 3] = [
         ".github/swiftbridge/sim_screen.swift",
         include_str!("../../templates/sim_screen.swift"),
     ),
+    (build::RUNTIME_FILE, build::RUNTIME),
 ];
 const VIEWER: &str = include_str!("../../templates/viewer.html");
 

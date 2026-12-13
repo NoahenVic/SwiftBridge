@@ -30,7 +30,7 @@ pub struct Build {
 impl Default for Build {
     fn default() -> Self {
         Build {
-            runner: "macos-latest".to_string(),
+            runner: "xcode-27".to_string(),
             device: String::new(),
         }
     }

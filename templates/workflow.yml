@@ -29,7 +29,7 @@ on:
       runner:
         description: Runner label
         required: false
-        default: macos-latest
+        default: xcode-27
       ipa:
         description: Also build for a real iPhone and package an unsigned .ipa
         type: boolean
@@ -56,49 +56,15 @@ jobs:
         run: |
           if [ -f project.yml ]; then
             command -v xcodegen >/dev/null || brew install xcodegen
+            xcodegen --version
             xcodegen generate
           fi
 
       - name: Pick a simulator
+        timeout-minutes: 3
         run: |
-          FILTER='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .key as $runtime | .value[]
-              | select(.isAvailable)
-              | { udid, name, runtime: $runtime } ] as $all
-            | ( ($all | map(select(.name == $want)) | first)
-                // ($all | map(select(.name | test("^iPhone [0-9]+ Pro$"))) | first)
-                // ($all | map(select(.name | startswith("iPhone"))) | first) )
-            | select(. != null)
-            | "\(.udid)\t\(.name)\t\(.runtime)"
-          '
-          PICK=$(xcrun simctl list devices available -j | jq -r --arg want "$DEVICE" "$FILTER")
-          if [ -z "$PICK" ]; then
-            echo "error: no iPhone simulator is available on this runner"
-            exit 1
-          fi
-          IFS=$'\t' read -r UDID NAME RUNTIME <<< "$PICK"
-          RUNTIME=$(echo "$RUNTIME" | sed -E 's/.*SimRuntime\.//; s/-/ /; s/-/./g')
-          echo "Using $NAME ($RUNTIME)"
-
-          # Which simulators this Mac has, newest iOS first, for the CLI to
-          # offer as a choice next time.
-          NAMES='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .value[] | select(.isAvailable) | .name ]
-            | reduce .[] as $name ([]; if index($name) then . else . + [$name] end)
-          '
-          xcrun simctl list devices available -j | jq -c "$NAMES" > "$RUNNER_TEMP/simulators.json" \
-            || echo "[]" > "$RUNNER_TEMP/simulators.json"
-          {
-            echo "SIM_UDID=$UDID"
-            echo "SIM_NAME=$NAME"
-            echo "SIM_RUNTIME=$RUNTIME"
-          } >> "$GITHUB_ENV"
+          xcodebuild -version
+          python3 .github/swiftbridge/sim_runtime.py pick
 
       - name: Compile
         run: |
@@ -111,20 +77,21 @@ jobs:
             -project "$PROJECT" \
             -scheme "$SCHEME" \
             -configuration "$CONFIGURATION" \
-            -destination "id=$SIM_UDID" \
+            -destination "id=$SIM_UDID" -destination-timeout 120 \
             -derivedDataPath build \
             -quiet \
             CODE_SIGNING_ALLOWED=NO \
             build
 
       - name: Boot simulator
+        timeout-minutes: 5
         run: |
-          xcrun simctl boot "$SIM_UDID" || true
-          xcrun simctl bootstatus "$SIM_UDID" -b
+          python3 .github/swiftbridge/sim_runtime.py boot
           xcrun simctl status_bar "$SIM_UDID" override \
             --time "9:41" --batteryState charged --batteryLevel 100 || true
 
       - name: Install and launch
+        timeout-minutes: 3
         run: |
           APP=$(find "build/Build/Products/$CONFIGURATION-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP" ]; then
@@ -137,6 +104,7 @@ jobs:
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"
 
       - name: Capture screenshot
+        timeout-minutes: 2
         run: |
           sleep 8
           mkdir -p out

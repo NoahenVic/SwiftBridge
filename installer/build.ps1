@@ -3,7 +3,8 @@
 param(
     [ValidateSet('release', 'debug')]
     [string]$Profile = 'release',
-    [switch]$Test
+    [switch]$Test,
+    [string]$SigningThumbprint = $env:SWIFTBRIDGE_SIGNING_THUMBPRINT
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +12,31 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Tools = Join-Path $Root 'target\installer'
 $Inno = Join-Path $Tools 'inno-7.1.1'
 $Compiler = Join-Path $Inno 'ISCC.exe'
+
+# A configured signer is mandatory. Never fall back to an unsigned build
+# when the certificate, private key or Windows SDK is missing.
+$Signing = @()
+if ($SigningThumbprint) {
+    if ($SigningThumbprint -notmatch '^[0-9a-fA-F]{40}\z') {
+        throw 'Use the 40 hexadecimal digits of a Windows code signing certificate thumbprint.'
+    }
+    $Certificate = Get-ChildItem -LiteralPath 'Cert:\CurrentUser\My' -CodeSigningCert |
+        Where-Object { $_.Thumbprint -eq $SigningThumbprint -and $_.HasPrivateKey -and
+                      $_.NotBefore -le [datetime]::Now -and $_.NotAfter -gt [datetime]::Now }
+    if (-not $Certificate) {
+        throw 'The requested code signing certificate and private key must be available in CurrentUser\My.'
+    }
+    $Kits = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots',
+        'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -Name KitsRoot10 -ErrorAction SilentlyContinue
+    $Tool = $Kits | ForEach-Object {
+        Get-ChildItem -Path (Join-Path $_ 'bin\*\x64\signtool.exe') -ErrorAction SilentlyContinue
+    } |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    if (-not $Tool) { throw 'Install the Windows SDK signing tools before signing Setup.' }
+    $Sign = '$q' + $Tool.FullName + '$q sign /fd SHA256 /sha1 ' + $SigningThumbprint +
+            ' /tr http://timestamp.digicert.com /td SHA256 $f'
+    $Signing = @('--define=SignSetup', "--signtool=swiftbridge=$Sign")
+}
 
 # Use a private, portable compiler, including on GitHub's Windows runners.
 # Check the pinned download before running it, even when it came from cache.
@@ -46,9 +72,18 @@ foreach ($Name in 'swiftbridge.exe', 'sb.exe') {
 }
 
 $Script = Join-Path $PSScriptRoot 'SwiftBridge.iss'
-$Options = @('--quiet', "--define=Profile=$Profile", "--define=Version=$Version", "--define=Number=$Number")
-& $Compiler @Options "--output-dir=$Bin" $Script
+$Options = @('--quiet', '--no-ide-signtools', "--define=Profile=$Profile", "--define=Version=$Version", "--define=Number=$Number")
+& $Compiler @Options @Signing "--output-dir=$Bin" $Script
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup could not build SwiftBridge-Setup.exe.' }
+if ($SigningThumbprint) {
+    $Signature = Get-AuthenticodeSignature -FilePath (Join-Path $Bin 'SwiftBridge-Setup.exe')
+    if ($Signature.Status -ne 'Valid' -or $Signature.SignerCertificate.Thumbprint -ne $SigningThumbprint -or
+        -not $Signature.TimeStamperCertificate) {
+        throw 'Setup did not pass signature and timestamp verification. Do not distribute this file.'
+    }
+} else {
+    Write-Host 'No Windows signing certificate selected. Setup is unsigned.'
+}
 Write-Host "Built $Bin\SwiftBridge-Setup.exe"
 
 if ($Test) {

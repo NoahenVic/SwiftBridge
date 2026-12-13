@@ -52,6 +52,12 @@ rights or Rust.
 3. Close and reopen your terminal. Type `sb` or `swiftbridge` in any folder
    to open the menu. Run `sb doctor` to check Git and the GitHub CLI.
 
+If another folder on your user PATH already has either command, Setup
+puts SwiftBridge first when it adds the folder. It leaves existing programs
+and your system PATH alone. If Windows still finds another copy first, run
+`where.exe sb` and `where.exe swiftbridge` in a new terminal to see which
+folder takes priority. The Start menu shortcut opens the installed copy.
+
 To uninstall a copy installed by Setup, find **SwiftBridge** in Windows
 Settings under **Apps** and choose **Uninstall**. Setup removes the PATH
 entry it added and leaves your projects and settings alone.
@@ -88,11 +94,9 @@ swiftbridge update
 
 An update is downloaded over HTTPS from this repository's releases and from
 nowhere else. Each program is checked against the release's SHA-256 list
-before anything installed is touched. The new program is then started once to
-see that it runs; if it does not, or if replacing fails halfway, the version
-you had is put back. Only the two programs are replaced: your apps, your
-settings and what the CLI remembers are not part of the installation and stay
-as they are.
+before anything installed is touched. SwiftBridge starts each replacement
+to check its version. If any check or replacement fails, SwiftBridge rolls
+back the whole update. Your apps and settings stay in place.
 
 If you have the optional [sideload helper](#on-your-own-iphone), an update
 brings it to the same version in the same way. If you do not have it, an
@@ -292,6 +296,11 @@ includes a [library under the LGPL](#license). If the warnings change, you
 are asked again. Without a terminal nothing is downloaded or installed.
 There is no MCP tool for either method.
 
+SwiftBridge checks that the helper matches its version and understands
+both signing methods. If a replacement download fails, signing stops.
+Reconnect and try `sb install` again. For a build from source, point
+`SWIFTBRIDGE_SIDELOAD` at a helper built from the same checkout.
+
 ### Automatic signing
 
 The helper shows the iPhone and app, then asks whether to sign in. Enter your
@@ -377,8 +386,10 @@ This is for a single iOS app like the SwiftBridge templates, with the
 standard development entitlements. Extensions, Watch apps, App Clips and
 custom capabilities need separate signing work in Xcode. The helper checks
 the files for a match. iOS makes the final decision about their signatures
-and validity. This path has been tested with a sample app and a test
-certificate. It still needs a trial on a real iPhone.
+and validity. Just before transferring the signed app, the helper checks
+that the same phone is still connected. The automated test signs a sample
+app and checks the package with a simulated USB connection. This method
+still needs a trial on a real iPhone.
 
 ### Taking it away
 
@@ -419,6 +430,13 @@ for iPhone" step from [the template](templates/workflow.yml) instead.
 3. The runner generates the Xcode project, compiles for the simulator (no
    signing needed), boots a simulator, launches the app and takes a screenshot.
 4. The CLI shows each step as it completes and downloads the results.
+
+Keep signing files outside the project. Builds and live simulator sessions
+check files on disk, the Git index and the commits that would reach GitHub.
+They stop for `.key`, `.p12`, `.pfx`, `.p8`, `.mobileprovision` and PEM files
+containing private keys. Public PEM certificates are allowed. If SwiftBridge
+names a commit, review that commit before syncing. Deleting the file in a
+later commit leaves the earlier copy in Git history.
 
 ## Live simulator (prototype)
 
@@ -710,6 +728,20 @@ SHA-256 digest and unpacks it in portable mode under `target\installer`.
 The result is `target\release\SwiftBridge-Setup.exe`. The optional `-Test`
 switch exercises installation, command lookup, a second install and removal
 with a temporary folder and registry keys, leaving your own PATH alone.
+
+Setup is unsigned by default. To sign Setup and its uninstaller, use the
+Windows SDK and a code signing certificate with a private key in the build
+user's Personal certificate store. Pass `-SigningThumbprint` to
+`installer\build.ps1` or set `SWIFTBRIDGE_SIGNING_THUMBPRINT` to the certificate's
+40-digit hexadecimal thumbprint. The build uses SignTool with SHA-256 and
+a timestamp, then verifies Setup's signature. If signing was requested and
+verification fails, packaging stops.
+
+For signed releases, set the repository variables `SWIFTBRIDGE_SIGNING_RUNNER`
+to the label of a dedicated Windows release runner with that certificate and
+`SWIFTBRIDGE_SIGNING_THUMBPRINT` to its thumbprint. Keep the signing key on
+the runner. Pull request tests use GitHub-hosted machines and unsigned test
+installers.
 
 The sideload helper is a crate of its own, in [sideload](sideload), with its
 own dependencies. Building SwiftBridge does not build it:

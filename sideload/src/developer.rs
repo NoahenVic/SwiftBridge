@@ -6,6 +6,7 @@ mod tests;
 
 use crate::{ask, ipa::App, Phone, NAME};
 use idevice::usbmuxd::UsbmuxdAddr;
+use isideload::util::device::IdeviceInfo;
 use keyring::Entry;
 use profile::Profile;
 use sha2::{Digest, Sha256};
@@ -81,32 +82,60 @@ pub async fn install(app: &App, phone: &Phone, verbose: bool) -> Result<(), Stri
     drop(password);
     drop(settings);
 
+    let provider = phone.device.to_provider(UsbmuxdAddr::default(), NAME);
+    send_signed(
+        app,
+        &phone.device.udid,
+        async || {
+            IdeviceInfo::from_device(&provider)
+                .await
+                .map(|device| device.udid)
+                .map_err(|e| format!("cannot confirm the connected iPhone: {e}"))
+        },
+        async |package| {
+            idevice::utils::installation::install_bytes_with_callback(
+                &provider,
+                package,
+                None,
+                |(percent, _)| async move {
+                    if verbose {
+                        println!("  {percent}%");
+                    }
+                },
+                (),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        },
+    )
+    .await?;
+    println!("Installed. If asked, turn on Developer Mode in Settings › Privacy & Security.");
+    println!("Profile expires   {}", profile.expires.to_xml_format());
+    Ok(())
+}
+
+// Choosing files and signing can take minutes. Verify the app and re-read
+// the device identity immediately before handing the package to USB.
+async fn send_signed(
+    app: &App,
+    expected_phone: &str,
+    connected: impl AsyncFnOnce() -> Result<String, String>,
+    upload: impl AsyncFnOnce(Vec<u8>) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::ipa::check_installed_id(&app.path, &app.id)?;
     let package = app
         .package()
         .map_err(|e| format!("cannot package the signed app: {e}"))?;
+    if !expected_phone.eq_ignore_ascii_case(&connected().await?) {
+        return Err("the iPhone changed during signing. Reconnect it and try again.".into());
+    }
     println!("Installing over USB…");
-    let provider = phone.device.to_provider(UsbmuxdAddr::default(), NAME);
-    idevice::utils::installation::install_bytes_with_callback(
-        &provider,
-        package,
-        None,
-        |(percent, _)| async move {
-            if verbose {
-                println!("  {percent}%");
-            }
-        },
-        (),
-    )
-    .await
-    .map_err(|e| {
+    upload(package).await.map_err(|e| {
         format!(
             "the app was signed, but the iPhone did not finish installing it.\n\
          Check Developer Mode, the signing certificate and the profile.\n\n{e}"
         )
-    })?;
-    println!("Installed. If asked, turn on Developer Mode in Settings › Privacy & Security.");
-    println!("Profile expires   {}", profile.expires.to_xml_format());
-    Ok(())
+    })
 }
 
 fn choose(saved: Option<Settings>) -> Result<Option<(Settings, bool)>, String> {

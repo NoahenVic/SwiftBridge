@@ -97,6 +97,58 @@ try {
     Invoke-Setup $Uninstall
     Assert-PathValue $LongPath 'String'
 
+    # The same text in REG_SZ stays literal. Only an expandable value
+    # can use %TEMP% in place of the real directory.
+    $EnvKey.SetValue('Path', $Existing, 'String')
+    Invoke-Setup $Setup
+    Assert-PathValue "$Existing;$App" 'String'
+    Invoke-Setup $Uninstall
+    Assert-PathValue $Existing 'String'
+
+    foreach ($Kind in 'String', 'ExpandString') {
+        $EnvKey.SetValue('Path', '', $Kind)
+        Invoke-Setup $Setup
+        Assert-PathValue $App $Kind
+        Invoke-Setup $Uninstall
+        Assert-PathValue '' $Kind
+    }
+
+    $Prior = Join-Path $Work 'Previous tools'
+    New-Item -ItemType Directory -Path $Prior | Out-Null
+    Copy-Item -LiteralPath "$Bin\sb.exe" -Destination $Prior
+    $OldCommands = "$Original;$Prior"
+    $EnvKey.SetValue('Path', $OldCommands, 'ExpandString')
+    Invoke-Setup $Setup
+    Assert-PathValue "$App;$OldCommands"
+    try {
+        $env:Path = $EnvKey.GetValue('Path')
+        foreach ($Name in 'sb', 'swiftbridge') {
+            $Found = (Get-Command $Name -CommandType Application | Select-Object -First 1).Source
+            if ($Found -ne "$App\$Name.exe") { throw "Conflicting command took priority at $Found" }
+        }
+    }
+    finally { $env:Path = $OldPath }
+    Invoke-Setup $Uninstall
+    Assert-PathValue $OldCommands
+    if (-not (Test-Path -LiteralPath "$Prior\sb.exe")) { throw 'Removed an earlier command.' }
+
+    # A machine command takes precedence over every user entry. Check
+    # the warning using an isolated registry key in HKCU.
+    $Machine = $User.CreateSubKey("$Key\Machine")
+    try {
+        $Machine.SetValue('Path', $Prior, 'String')
+        $EnvKey.SetValue('Path', $Original, 'ExpandString')
+        Invoke-Setup $Setup
+        if (-not (Select-String -Quiet -SimpleMatch -LiteralPath "$Work\setup.log" -Pattern "Earlier PATH command takes priority: $Prior\sb.exe")) {
+            throw 'Missing machine PATH conflict warning.'
+        }
+        if ($Machine.GetValue('Path') -ne $Prior) { throw 'Changed the machine PATH.' }
+        Invoke-Setup $Uninstall
+        Assert-PathValue $Original
+        $Machine.DeleteValue('Path')
+    }
+    finally { $Machine.Dispose() }
+
     $EnvKey.DeleteValue('Path')
     Invoke-Setup $Setup
     Assert-PathValue $App

@@ -207,7 +207,7 @@ struct Setting<'a> {
     agreed: u32,
     /// The anisette server the helper is going to ask.
     server: &'a str,
-    /// Says which version a program reports, when it starts.
+    /// Returns a version only for helpers that support both signing modes.
     reports: &'a dyn Fn(&Path) -> Option<Version>,
     /// Asks a question at the terminal and gives back what was typed.
     ask: &'a dyn Fn(&str) -> String,
@@ -233,6 +233,33 @@ fn needs_a_terminal() -> anyhow::Error {
     )
 }
 
+// The published 0.7.0 helper and some local builds have the same version
+// number but understand different install arguments. Probe without an IPA.
+fn signing_version(helper: &Path) -> Option<Version> {
+    let mut command = Command::new(helper);
+    command.arg("--signing-protocol").stdin(Stdio::null());
+    proc::quiet(&mut command);
+    let out = command.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_protocol(std::str::from_utf8(&out.stdout).ok()?)
+}
+
+fn parse_protocol(reply: &str) -> Option<Version> {
+    Version::parse(reply.trim().strip_prefix("swiftbridge-sideload signing-v1 ")?)
+}
+
+fn check_local(setting: &Setting, file: &Path) -> Result<()> {
+    if (setting.reports)(file).as_ref() != Some(setting.version) {
+        return Err(ui::hinted(
+            format!("The local helper does not support signing with SwiftBridge {}", setting.version),
+            format!("Rebuild the sideload helper from this checkout and check {LOCAL}."),
+        ));
+    }
+    Ok(())
+}
+
 /// Makes sure the helper is there and the user has agreed to it, asking and
 /// downloading where needed.
 fn ready(setting: &Setting) -> Result<Ready> {
@@ -241,8 +268,7 @@ fn ready(setting: &Setting) -> Result<Ready> {
         return Err(needs_a_terminal());
     }
 
-    // A helper someone built themselves is used as it is. They still agree
-    // to what it does, once.
+    // Never replace a helper someone built themselves.
     if let Some(local) = &setting.local {
         if !local.is_file() {
             return Err(ui::hinted(
@@ -253,6 +279,7 @@ fn ready(setting: &Setting) -> Result<Ready> {
         if setting.agreed != NOTICE && !agrees(setting, Why::Use) {
             return Ok(Ready::Declined);
         }
+        check_local(setting, local)?;
         return Ok(Ready::Go(local.clone()));
     }
 
@@ -295,30 +322,17 @@ fn ready(setting: &Setting) -> Result<Ready> {
             platform.file(HELPER),
             style("checked against the release's SHA-256 list").dim()
         ));
-    } else if !setting.from_source {
-        // An update brings the helper along, so the two are normally level.
-        // When they are not, the helper for this version is fetched: the
-        // user has agreed to it already.
-        let found = (setting.reports)(&helper);
-        if found.as_ref() != Some(setting.version) {
-            let spinner = ui::spinner(format!("Bringing the sideload helper level with {}", setting.version));
-            let fetched = fetch(setting, platform);
-            spinner.finish_and_clear();
-            match (fetched, found) {
-                (Ok(_), _) => ui::ok(format!("Brought the sideload helper level with {}", setting.version)),
-                // One that runs, at another version, is still of use.
-                (Err(err), Some(found)) => {
-                    ui::warn(format!(
-                        "The sideload helper is at {found} and SwiftBridge at {}",
-                        setting.version
-                    ));
-                    ui::hint(format!("It is used as it is: {err:#}"));
-                }
-                (Err(err), None) => {
-                    return Err(err.context("the sideload helper does not start, and a fresh one could not be put in its place"));
-                }
-            }
-        }
+    } else if setting.from_source {
+        check_local(setting, &helper)?;
+    } else if (setting.reports)(&helper).as_ref() != Some(setting.version) {
+        let spinner = ui::spinner(format!("Updating the sideload helper to {}", setting.version));
+        let fetched = fetch(setting, platform);
+        spinner.finish_and_clear();
+        fetched.with_context(|| format!(
+            "Could not get a compatible sideload helper for {}. Nothing was signed. Reconnect and run `sb install` again.",
+            setting.version
+        ))?;
+        ui::ok(format!("Updated the sideload helper to {}", setting.version));
     }
     Ok(Ready::Go(helper))
 }
@@ -371,7 +385,7 @@ fn fetch(setting: &Setting, platform: &Platform) -> Result<PathBuf> {
         match (setting.reports)(file) {
             Some(found) if &found == version => Ok(()),
             Some(found) => Err(anyhow::anyhow!("it reported {found} where {version} was expected")),
-            None => Err(anyhow::anyhow!("it did not report a version")),
+            None => Err(anyhow::anyhow!("the helper did not confirm support for automatic and manual signing. Use a matching release of SwiftBridge and its helper")),
         }
     })
 }
@@ -492,7 +506,7 @@ pub fn run(args: InstallArgs) -> Result<()> {
         from_source: update::built_from_source(&dir),
         agreed: *method.agreement(&mut memory::load()),
         server: args.anisette.as_deref().unwrap_or(ANISETTE),
-        reports: &update::reports,
+        reports: &signing_version,
         ask: &ask_at_the_terminal,
         remember: &|number| memory::update(|memory| *method.agreement(memory) = number),
     };
@@ -703,15 +717,15 @@ pub fn doctor() {
     };
     ui::section("iPhone");
     let current = Version::current();
-    match update::reports(&helper) {
+    match signing_version(&helper) {
         Some(version) if version == current => ui::ok(format!("Sideload helper {version}")),
         Some(version) => {
             ui::warn(format!("Sideload helper {version}, where SwiftBridge is at {current}"));
             ui::hint("`swiftbridge update` brings them level.");
         }
         None => {
-            ui::warn("The sideload helper does not start");
-            ui::hint("`swiftbridge install --remove` takes it away; the next install fetches it again.");
+            ui::warn("The sideload helper could not confirm support for both signing methods");
+            ui::hint("Run `sb install` to get a compatible helper, or rebuild your local helper.");
             return;
         }
     }
@@ -1035,12 +1049,16 @@ mod tests {
         assert!(scene.asked.borrow().is_empty());
         scene.done();
 
-        // When this version has no helper to fetch, the one that runs is used.
+        // An older helper must never be given a signing request, even offline.
         let github = silent();
-        let scene = Scene { agreed: NOTICE, ..Scene::new("behind-offline") };
-        fs::write(scene.helper(), "swiftbridge-sideload v0.2.0").unwrap();
+        let scene = Scene { agreed: NOTICE, version: version("0.8.0"), ..Scene::new("behind-offline") };
+        fs::write(scene.helper(), "swiftbridge-sideload v0.7.0").unwrap();
+        let err = scene.ready(&github.source).unwrap_err();
+        assert!(err.to_string().contains("Nothing was signed"));
+        assert_eq!(fs::read_to_string(scene.helper()).unwrap(), "swiftbridge-sideload v0.7.0");
+        let github = stand(|base| published_with_helper(base, &["v0.8.0"]));
         assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
-        assert_eq!(fs::read_to_string(scene.helper()).unwrap(), "swiftbridge-sideload v0.2.0");
+        assert_eq!(fs::read_to_string(scene.helper()).unwrap(), "swiftbridge-sideload v0.8.0");
         scene.done();
     }
 
@@ -1065,18 +1083,29 @@ mod tests {
     }
 
     #[test]
+    fn a_matching_version_alone_does_not_confirm_signing_support() {
+        assert!(parse_protocol("swiftbridge-sideload 0.7.0").is_none());
+        assert!(parse_protocol("swiftbridge-sideload signing-v2 0.7.0").is_none());
+        assert_eq!(parse_protocol("swiftbridge-sideload signing-v1 0.7.0\r\n"), Some(version("0.7.0")));
+    }
+
+    #[test]
     fn a_helper_built_from_source_is_used_and_nothing_is_downloaded() {
         let github = silent();
         let scene = Scene { typed: Some("yes"), from_source: true, ..Scene::new("local") };
         let built = scene.dir.join("built-by-hand.bin");
         fs::write(&built, "my own build").unwrap();
-        let scene = Scene { local: Some(built.clone()), ..scene };
+        let mut scene = Scene { local: Some(built.clone()), installed_reports: Some(version("0.3.0")), ..scene };
 
         assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(built));
         // Building it oneself does not replace hearing what it does.
         assert_eq!(*scene.asked.borrow(), [question(Why::Use)]);
         assert_eq!(scene.remembered.get(), Some(NOTICE));
         assert!(!scene.helper().exists());
+        scene.agreed = NOTICE;
+        scene.installed_reports = None;
+        assert!(scene.ready(&github.source).is_err());
+        assert_eq!(fs::read_to_string(scene.local.as_ref().unwrap()).unwrap(), "my own build");
         scene.done();
 
         let scene = Scene { local: Some(PathBuf::from("nowhere.bin")), ..Scene::new("local-missing") };

@@ -20,6 +20,8 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod signing_files;
+
 const WORKFLOW: &str = "swiftbridge.yml";
 const ARTIFACT: &str = "swiftbridge-output";
 /// The build workflow as a new project gets it.
@@ -169,7 +171,7 @@ fn ensure_packaging(dir: &Path) -> Result<()> {
     ui::info("This project's build workflow was written by an earlier SwiftBridge and cannot make an .ipa yet.");
     let choice = Select::with_theme(&ui::theme())
         .with_prompt(format!("Replace .github/workflows/{WORKFLOW} with the current one?"))
-        .items(&[
+        .items([
             "Replace it  (changes you made to that file go; git keeps the old one)",
             "Cancel",
         ])
@@ -280,7 +282,7 @@ fn choose_visibility(yes: bool) -> Result<Visibility> {
     ui::info("This project is not on GitHub yet, so SwiftBridge will create a repository for it.");
     let choice = Select::with_theme(&ui::theme())
         .with_prompt("Repository visibility")
-        .items(&[
+        .items([
             "Private  (builds use your GitHub Actions minutes)",
             "Public   (code is visible to everyone; macOS minutes are free)",
             "Cancel",
@@ -346,8 +348,9 @@ pub(crate) fn sync_source(dir: &Path) -> Result<String> {
 /// commit id and how many files changed.
 pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
     ensure_ignored(dir)?;
-    check_signing_files(dir)?;
+    signing_files::check_files(dir)?;
     proc::run("git", &["add", "-A"], Some(dir))?;
+    signing_files::check_files(dir)?;
     let pending = proc::run("git", &["status", "--porcelain"], Some(dir))?;
     let changed = pending.lines().filter(|line| !line.trim().is_empty()).count();
 
@@ -368,14 +371,15 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
         }
     }
 
-    if !proc::exec("git", &["rev-parse", "--verify", "--quiet", "HEAD"], Some(dir))?.ok {
+    let head = proc::exec("git", &["rev-parse", "--verify", "--quiet", "HEAD"], Some(dir))?;
+    if !head.ok {
         bail!("there is nothing to build yet: the project has no files");
     }
-    let branch = proc::run("git", &["rev-parse", "--abbrev-ref", "HEAD"], Some(dir))?;
-    let sha = proc::run("git", &["rev-parse", "--short", "HEAD"], Some(dir))?;
+    let branch = proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))?;
+    let sha = proc::run("git", &["rev-parse", "--short", &head.stdout], Some(dir))?;
+    signing_files::check_history(dir, &head.stdout, &branch)?;
 
-    // Push with the GitHub CLI's token for this one command, without touching
-    // the user's git configuration.
+    // Send only the commit we checked, even if an editor commits during sync.
     let push = proc::exec(
         "git",
         &[
@@ -385,9 +389,9 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
             "credential.helper=!gh auth git-credential",
             "push",
             "--quiet",
-            "-u",
+            "--no-follow-tags",
             "origin",
-            "HEAD",
+            &format!("{}:refs/heads/{branch}", head.stdout),
         ],
         Some(dir),
     )?;
@@ -399,6 +403,11 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
             ));
         }
         return Err(ui::hinted("Could not push your code to GitHub", push.stderr));
+    }
+    // A push by object ID cannot use -u. Keep the usual upstream for this branch.
+    let upstream = format!("origin/{branch}");
+    if proc::exec("git", &["rev-parse", "--abbrev-ref", "@{upstream}"], Some(dir))?.stdout != upstream {
+        let _ = proc::exec("git", &["branch", "--set-upstream-to", &upstream, "--", &branch], Some(dir));
     }
     Ok((branch, sha, changed))
 }
@@ -420,10 +429,7 @@ fn noreply_address() -> Option<String> {
 /// What to do about a push refused for a private email address. The commit
 /// that was just made carries that address too, so it is made again.
 fn private_email_advice(noreply: Option<&str>) -> String {
-    let address = match noreply {
-        Some(address) => address,
-        None => "<the noreply address shown at https://github.com/settings/emails>",
-    };
+    let address = noreply.unwrap_or("<the noreply address shown at https://github.com/settings/emails>");
     format!(
         "Git puts an address on your commits that your GitHub account does not show to others.\n\
          To commit to this project with the address GitHub gives you for that, run in its folder:\n\
@@ -432,26 +438,6 @@ fn private_email_advice(noreply: Option<&str>) -> String {
          and build again. Earlier commits that were never pushed need the same change.\n\
          The setting itself is at https://github.com/settings/emails"
     )
-}
-
-/// Older apps do not ignore signing files. Check the index as well, since
-/// adding a name to .gitignore cannot protect a file already staged.
-fn check_signing_files(dir: &Path) -> Result<()> {
-    let files = proc::run(
-        "git",
-        &[
-            "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-            ":(icase)*.p12", ":(icase)*.pfx", ":(icase)*.p8", ":(icase)*.mobileprovision",
-        ],
-        Some(dir),
-    )?;
-    if let Some(path) = files.split('\0').find(|s| !s.is_empty()) {
-        return Err(ui::hinted(
-            format!("Stopped before syncing a signing file ({path})"),
-            "Keep signing files outside the project. If you already added one to Git, remove it from the index as well.",
-        ));
-    }
-    Ok(())
 }
 
 /// Keeps downloaded build results out of the repository.
@@ -1016,13 +1002,13 @@ mod tests {
         fs::create_dir(dir.join("Keys")).unwrap();
         proc::run("git", &["init", "--quiet"], Some(&dir)).unwrap();
         fs::write(dir.join("Keys/Team.P12"), "test").unwrap();
-        assert!(check_signing_files(&dir).is_err());
+        assert!(signing_files::check_files(&dir).is_err());
         fs::write(dir.join(".gitignore"), include_str!("../../templates/swiftui/gitignore")).unwrap();
         fs::write(dir.join("Keys/profile.mobileprovision"), "test").unwrap();
         fs::remove_file(dir.join("Keys/Team.P12")).unwrap();
-        check_signing_files(&dir).unwrap();
+        signing_files::check_files(&dir).unwrap();
         proc::run("git", &["add", "-f", "Keys/profile.mobileprovision"], Some(&dir)).unwrap();
-        assert!(check_signing_files(&dir).is_err());
+        assert!(signing_files::check_files(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -64,6 +64,9 @@ jobs:
   helper:
     name: Sideload helper on Windows x64
     runs-on: windows-latest
+    env:
+      # curve25519-dalek 4.1.3 only enables its AVX-512 backend on nightly.
+      RUSTUP_TOOLCHAIN: stable
     defaults:
       run:
         working-directory: sideload

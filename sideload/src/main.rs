@@ -104,6 +104,7 @@ optional part, and `swiftbridge install` runs it for you.
 enum Command {
     Help,
     Version,
+    SigningProtocol,
     Devices,
     Check,
     Forget {
@@ -141,6 +142,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     match rest.next().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => Ok(Command::Help),
         Some("--version" | "-V") => Ok(Command::Version),
+        Some("--signing-protocol") if rest.next().is_none() => Ok(Command::SigningProtocol),
         Some(alone @ ("devices" | "check" | "licenses")) => match rest.next() {
             None => Ok(match alone {
                 "devices" => Command::Devices,
@@ -234,6 +236,11 @@ async fn main() -> ExitCode {
             // The form SwiftBridge reads, to see that the helper is at its
             // own version.
             println!("{NAME} {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Ok(Command::SigningProtocol) => {
+            // Version 1 accepts explicit --automatic and --manual requests.
+            println!("{NAME} signing-v1 {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Ok(Command::Licenses) => {

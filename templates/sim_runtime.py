@@ -14,10 +14,37 @@ class SimulatorError(RuntimeError):
     """The runner or the simulator failed, independent of the app's code."""
 
 
-def command(args, timeout, **kwargs):
+def cancellable_wait(args, timeout, cancelled, **kwargs):
+    """Wait for one bootstatus process alongside compilation. Stop only
+    this wait if the build fails, without shutting down another device."""
+    from concurrent.futures import CancelledError
+
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace", **kwargs) as process:
+        while not cancelled.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                out, err = process.communicate(timeout=min(remaining, 1))
+                return subprocess.CompletedProcess(args, process.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                pass  # The same process and deadline continue.
+        process.kill()
+        process.communicate()
+        if cancelled.is_set():
+            raise CancelledError()
+        raise subprocess.TimeoutExpired(args, timeout)
+
+
+def command(args, timeout, *, cancelled=None, **kwargs):
     try:
-        result = subprocess.run(args, text=True, errors="replace", capture_output=True,
-                                timeout=timeout, **kwargs)
+        if cancelled is None:
+            result = subprocess.run(args, text=True, errors="replace", capture_output=True,
+                                    timeout=timeout, **kwargs)
+        else:
+            result = cancellable_wait(args, timeout, cancelled, **kwargs)
     except subprocess.TimeoutExpired as exc:
         raise SimulatorError(f"{' '.join(args[:3])} timed out after {timeout} seconds") from exc
     except OSError as exc:
@@ -106,13 +133,14 @@ def check_device(udid, *, booted=True):
     raise SimulatorError("the selected simulator or its runtime disappeared. Retry on a fresh runner.")
 
 
-def boot(udid):
+def boot(udid, cancelled=None):
     # Pick already verified the runtime. Avoid listing the entire inventory
     # while the device is starting, when CoreSimulator can be very busy.
     print("Waiting up to 180 seconds for the simulator to finish booting.", flush=True)
     began = time.monotonic()
     try:
-        command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180)
+        options = {"cancelled": cancelled} if cancelled is not None else {}
+        command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180, **options)
     except SimulatorError as error:
         try:
             check_device(udid, booted=False)
@@ -139,6 +167,7 @@ def compile_session():
     and compiling together can take several times as long as doing each
     alone. Never launch a second boot or reset the bootstatus deadline."""
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
 
     projects = sorted(Path(".").glob("*.xcodeproj"))
     if not projects:
@@ -148,18 +177,21 @@ def compile_session():
     jobs = min(8, cores - 2) if cores >= 5 else None
     command = build_command(projects[0], os.environ["SCHEME"], udid, jobs)
     with ThreadPoolExecutor(max_workers=1) as worker:
-        booting = worker.submit(boot, udid) if jobs else None
+        cancelled = Event()
+        booting = worker.submit(boot, udid, cancelled) if jobs else None
         print(f"Compiling on {cores} cores, simulator boot "
               f"{'in parallel' if booting else 'after compilation'}.", flush=True)
         began = time.monotonic()
         try:
             result = subprocess.run(command)
         except OSError as error:
+            cancelled.set()
             raise SimulatorError(f"could not start xcodebuild: {error}") from error
         elapsed = round((time.monotonic() - began) * 1000)
         print(f"App compilation took {elapsed} ms.", flush=True)
         if result.returncode:
             # Keep xcodebuild's own diagnostics and exit code.
+            cancelled.set()
             raise SystemExit(result.returncode)
         export(SIM_COMPILE_MS=str(elapsed))
         if booting:

@@ -266,8 +266,9 @@ class RuntimeTests(unittest.TestCase):
             boot_started = threading.Event()
             compiled = threading.Event()
 
-            def boot(udid):
+            def boot(udid, cancelled=None):
                 self.assertEqual(udid, "ABC")
+                self.assertEqual(cancelled is not None, parallel)
                 boot_started.set()
                 self.assertTrue(compiled.wait(2))
                 return 3210
@@ -293,7 +294,7 @@ class RuntimeTests(unittest.TestCase):
                 runtime.compile_session()
                 self.assertEqual(boot_started.is_set(), parallel)
                 runtime.session_boot()
-                started.assert_called_once_with("ABC")
+                started.assert_called_once()
                 self.assertIn("SIM_COMPILE_MS", os.environ)
                 self.assertEqual(os.environ["SIM_BOOT_MS"], "3210")
 
@@ -310,6 +311,52 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as failure:
                 runtime.compile_session()
             self.assertEqual(failure.exception.code, 65)
+
+    def test_bad_compile_stops_only_its_parallel_boot_wait(self):
+        begun = threading.Event()
+        def wait(*args, **kwargs):
+            begun.set()
+            raise subprocess.TimeoutExpired("simctl", kwargs["timeout"])
+
+        def fail(_):
+            self.assertTrue(begun.wait(2))
+            return subprocess.CompletedProcess([], 65)
+
+        with patch.dict(os.environ, SIM_UDID="ABC", SCHEME="Demo"), \
+                patch.object(Path, "glob", return_value=[Path("Demo.xcodeproj")]), \
+                patch.object(runtime.os, "cpu_count", return_value=5), \
+                patch.object(subprocess, "Popen") as start, \
+                patch.object(subprocess, "run", side_effect=fail), \
+                patch.object(runtime, "inventory") as inventory:
+            process = start.return_value.__enter__.return_value
+            process.communicate.side_effect = lambda **kwargs: wait(**kwargs) if kwargs else ("", "")
+            with self.assertRaises(SystemExit) as failure:
+                runtime.compile_session()
+            self.assertEqual(failure.exception.code, 65)
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[0], ["xcrun", "simctl", "bootstatus", "ABC", "-b"])
+            process.kill.assert_called_once()
+            inventory.assert_not_called()
+
+    def test_parallel_wait_keeps_one_absolute_deadline_and_the_original_error(self):
+        args = ["xcrun", "simctl", "bootstatus", "ABC", "-b"]
+        with patch.object(subprocess, "Popen") as start, \
+                patch.object(runtime.time, "monotonic", side_effect=[100, 100, 279.8, 280]):
+            process = start.return_value.__enter__.return_value
+            process.communicate.side_effect = [subprocess.TimeoutExpired("simctl", 1),
+                                               subprocess.TimeoutExpired("simctl", .2), ("", "")]
+            with self.assertRaisesRegex(runtime.SimulatorError, "bootstatus timed out after 180"):
+                runtime.command(args, 180, cancelled=threading.Event())
+            start.assert_called_once()
+            self.assertAlmostEqual(process.communicate.call_args_list[1].kwargs["timeout"], .2)
+            process.kill.assert_called_once()
+        with patch.object(subprocess, "Popen") as start:
+            process = start.return_value.__enter__.return_value
+            process.returncode = 1
+            process.communicate.return_value = ("", "simctl: unavailable runtime")
+            with self.assertRaisesRegex(runtime.SimulatorError, "unavailable runtime"):
+                runtime.command(args, 180, cancelled=threading.Event())
+            process.kill.assert_not_called()
 
     def test_session_cache_matches_source_toolchain_and_image_and_keeps_full_clock(self):
         script = (Path(runtime.__file__).parent / "sim.yml").read_text()

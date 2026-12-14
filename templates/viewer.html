@@ -458,6 +458,9 @@
     for (const [key, title] of Object.entries(stages)) {
       if (Number.isFinite(times[key])) lines.push(title + " " + times[key] + " s");
     }
+    if (Number.isFinite(mac.helper_s)) lines.push("Window helper build " + mac.helper_s + " s (background)");
+    if (Number.isFinite(mac.helper_wait_s)) lines.push("Wait for helper before boot " + mac.helper_wait_s + " s");
+    if (Number.isFinite(mac.tunnel_s)) lines.push("Tunnel tool setup " + mac.tunnel_s + " s (background)");
     if (Number.isFinite(mac.compile_ms)) lines.push("Compilation " + mac.compile_ms + " ms");
     if (Number.isFinite(mac.boot_ms))
       lines.push("Boot " + mac.boot_ms + " ms" + (mac.parallel ? " (overlaps compilation)" : ""));

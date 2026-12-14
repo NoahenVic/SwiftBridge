@@ -57,14 +57,8 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      # The tunnel and the video encoder come from Homebrew, which installs
-      # them in half a minute when nothing else is going on. Beside the
-      # compile and the simulator's boot, as it used to run, it took six
-      # minutes over the encoder and held the other two up: with three cores
-      # to share, sessions opened in about 8 minutes, and in under 6 without
-      # it. So it goes first and alone. What it installed is also kept from
-      # one session to the next, for as long as the runner's image stays the
-      # same, and is then back in a few seconds.
+      # On macOS 14+ the window helper can capture and encode the video
+      # itself. Leave Homebrew off the normal path on these runners.
       - name: Look up the runner
         id: runner
         run: |
@@ -74,6 +68,9 @@ jobs:
           XCODE=$(echo "$VERSION" | tr -s ' \n' '-' | sed 's/-$//')
           echo "xcode=$XCODE" >> "$GITHUB_OUTPUT"
           echo "SIM_XCODE=$XCODE" >> "$GITHUB_ENV"
+          if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then
+            echo "SIM_NATIVE=true" >> "$GITHUB_ENV"
+          fi
 
       - name: Restore the window helper
         id: helper
@@ -84,6 +81,7 @@ jobs:
 
       - name: Restore the session's tools
         id: tools
+        if: env.SIM_NATIVE != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/swiftbridge-tools
@@ -91,6 +89,16 @@ jobs:
 
       - name: Install the session's tools
         run: |
+          if [ "$SIM_NATIVE" = true ]; then
+            # Fetch the tunnel in the background below. A failed download
+            # or a different architecture still has the Homebrew route.
+            if cloudflared --version > /dev/null 2>&1; then
+              echo "SIM_TOOLS=installed" >> "$GITHUB_ENV"
+            else
+              echo "SIM_TOOLS=cold" >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           PREFIX=$(brew --prefix)
           KEPT="$RUNNER_TEMP/swiftbridge-tools"
@@ -141,50 +149,14 @@ jobs:
           fi
           echo "SIM_TOOLS=$TOOL_SOURCE" >> "$GITHUB_ENV"
 
-      - name: Generate Xcode project
-        run: |
-          if [ -f project.yml ]; then
-            # Pin the generator and verify it before running any code from the archive.
-            version=2.49.1
-            digest=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
-            if [[ -f .xcodegen-version ]]; then
-              read -r version digest < .xcodegen-version || [[ -n "$digest" ]]
-              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || {
-                echo "error: Put the XcodeGen version and xcodegen.zip SHA-256 in .xcodegen-version."
-                exit 1
-              }
-            fi
-            zip="$RUNNER_TEMP/xcodegen.zip"
-            curl -fsSL --retry 2 --max-time 60 "https://github.com/yonaskolb/XcodeGen/releases/download/$version/xcodegen.zip" -o "$zip"
-            echo "$digest  $zip" | shasum -a 256 -c -
-            ditto -x -k "$zip" "$RUNNER_TEMP"
-            export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
-            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
-            xcodegen --version
-            # Keep the generated project stable between edits. A project
-            # pinning its own generator keeps that version's original flags.
-            if [ -f .xcodegen-version ]; then
-              xcodegen generate
-            else
-              xcodegen generate --use-cache --cache-path "$RUNNER_TEMP/sim-xcodegen.cache"
-            fi
-          fi
-
       - name: Pick a simulator
         id: pick
         timeout-minutes: 3
         env:
           HELPER_HIT: ${{ steps.helper.outputs.cache-hit }}
         run: |
-          python3 .github/swiftbridge/sim_runtime.py pick
-          RUNTIME=$(sed -n 's/^SIM_RUNTIME=//p' "$GITHUB_ENV" | tail -n 1)
-
-          # WebDriverAgent is compiled once per Xcode version and then reused.
-          echo "toolchain=$SIM_XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
-
-          # Everything the session needs besides the app is made ready in the
-          # background while the app compiles, so none of it is waited for.
-          # Only use a matching helper if it actually runs on this Mac.
+          # Give the helper a head start while CoreSimulator lists its
+          # devices. Only reuse a matching helper that works on this Mac.
           if [ "$HELPER_HIT" = true ] && [ -x "$RUNNER_TEMP/sim_screen" ] && \
               "$RUNNER_TEMP/sim_screen" check > "$RUNNER_TEMP/helper.log" 2>&1; then
             echo "SIM_HELPER=cached" >> "$GITHUB_ENV"
@@ -192,18 +164,43 @@ jobs:
           else
             echo "SIM_HELPER=cold" >> "$GITHUB_ENV"
             (
+              started=$SECONDS
               swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift || true
+              echo "$(( SECONDS - started ))" > "$RUNNER_TEMP/helper.seconds"
               touch "$RUNNER_TEMP/helper.done"
             ) > "$RUNNER_TEMP/helper.log" 2>&1 &
           fi
 
-          # The tunnel. Its program and the video encoder are there by now;
-          # where they are not, they are installed here, one after the other,
-          # because Homebrew refuses to run twice at once. The tunnel leads
-          # to a port that nothing listens on until the session opens.
+          python3 .github/swiftbridge/sim_runtime.py pick
+          RUNTIME=$(sed -n 's/^SIM_RUNTIME=//p' "$GITHUB_ENV" | tail -n 1)
+          # WebDriverAgent is compiled once per Xcode version and then reused.
+          echo "toolchain=$SIM_XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+          # Keep downloads outside the agent step that holds the session
+          # secret. At most one Homebrew install can run at a time.
           (
             export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-            command -v cloudflared > /dev/null || brew install cloudflared || true
+            tunnel_binary() {
+              local arch digest folder archive binary
+              case "$(uname -m)" in
+                arm64) arch=arm64; digest=898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60 ;;
+                x86_64) arch=amd64; digest=09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7 ;;
+                *) return 1 ;;
+              esac
+              folder=$(mktemp -d "$RUNNER_TEMP/tunnel.XXXXXX") || return 1
+              archive="$folder/cloudflared.tgz"
+              curl -fsSL --retry 1 --max-time 30 \
+                "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-darwin-$arch.tgz" \
+                -o "$archive" || return 1
+              echo "$digest  $archive" | shasum -a 256 -c - || return 1
+              tar -xzf "$archive" -C "$folder" || return 1
+              binary=$(find "$folder" -type f -name cloudflared | head -n 1)
+              [ -x "$binary" ] && "$binary" --version || return 1
+              export PATH="$(dirname "$binary"):$PATH"
+            }
+            started=$SECONDS
+            cloudflared --version > /dev/null 2>&1 || tunnel_binary || brew install cloudflared || true
+            echo "$(( SECONDS - started ))" > "$RUNNER_TEMP/tunnel.seconds"
             # Cloudflare sometimes refuses a new tunnel because too many were
             # asked for from this network (it answers 429). That passes
             # within minutes. By the time the tunnel is needed the app has
@@ -242,10 +239,43 @@ jobs:
               done
               [ -f "$RUNNER_TEMP/tunnel.url" ] || touch "$RUNNER_TEMP/tunnel.failed"
             ) &
-            # Not held up by the tunnel: the video waits for this.
+            # WebDriver and a failed native capture both request ffmpeg.
+            # Also handle a failure during an already open session.
+            if [ "$SIM_NATIVE" = true ] && ! command -v ffmpeg > /dev/null; then
+              until [ -f "$RUNNER_TEMP/ffmpeg.request" ]; do sleep 2; done
+            fi
             command -v ffmpeg > /dev/null || brew install ffmpeg || true
             touch "$RUNNER_TEMP/tools.done"
           ) > "$RUNNER_TEMP/tools.log" 2>&1 &
+
+      - name: Generate Xcode project
+        run: |
+          if [ -f project.yml ]; then
+            # Pin the generator and verify it before running any code from the archive.
+            version=2.49.1
+            digest=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+            if [[ -f .xcodegen-version ]]; then
+              read -r version digest < .xcodegen-version || [[ -n "$digest" ]]
+              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || {
+                echo "error: Put the XcodeGen version and xcodegen.zip SHA-256 in .xcodegen-version."
+                exit 1
+              }
+            fi
+            zip="$RUNNER_TEMP/xcodegen.zip"
+            curl -fsSL --retry 2 --max-time 60 "https://github.com/yonaskolb/XcodeGen/releases/download/$version/xcodegen.zip" -o "$zip"
+            echo "$digest  $zip" | shasum -a 256 -c -
+            ditto -x -k "$zip" "$RUNNER_TEMP"
+            export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+            xcodegen --version
+            # Keep the generated project stable between edits. A project
+            # pinning its own generator keeps that version's original flags.
+            if [ -f .xcodegen-version ]; then
+              xcodegen generate
+            else
+              xcodegen generate --use-cache --cache-path "$RUNNER_TEMP/sim-xcodegen.cache"
+            fi
+          fi
 
       - name: Compile
         run: |
@@ -289,7 +319,7 @@ jobs:
         run: |
           ROUTE=webdriver
           HELPER="$RUNNER_TEMP/sim_screen"
-          for attempt in $(seq 1 180); do
+          for attempt in $(seq 1 "$(( 180 - ${SIM_HELPER_WAIT_S:-0} ))"); do
             [ -f "$RUNNER_TEMP/helper.done" ] && break
             sleep 1
           done
@@ -309,6 +339,9 @@ jobs:
             tail -n 5 "$RUNNER_TEMP/helper.log" 2> /dev/null || true
           fi
           echo "Screen control: $ROUTE"
+          if [ "$ROUTE" = webdriver ] && [ "$SIM_NATIVE" = true ]; then
+            touch "$RUNNER_TEMP/ffmpeg.request"
+          fi
           echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
           echo "SCREEN_ROUTE=$ROUTE" >> "$GITHUB_ENV"
           echo "SCREEN_HELPER=$HELPER" >> "$GITHUB_ENV"
@@ -379,12 +412,9 @@ jobs:
           path: ${{ runner.temp }}/wda-products
           key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.pick.outputs.toolchain }}
 
-      # The video encoder is installed in the background from the start. On
-      # a small Mac that can take longer than everything else, and a session
-      # opened before it is done shows a picture every second or so instead
-      # of video. So the session waits for it here, where the wait does not
-      # count against the session's time.
+      # Only wait for an encoder installation when one is needed.
       - name: Get the video ready
+        if: steps.screen.outputs.route != 'window' || env.SIM_NATIVE != 'true'
         run: |
           for attempt in $(seq 1 480); do
             if [ -f "$RUNNER_TEMP/tools.done" ]; then
@@ -434,6 +464,8 @@ jobs:
           export SESSION_ENDS_FILE="$RUNNER_TEMP/session.ends"
           export STOP_FILE="$RUNNER_TEMP/swiftbridge-stop"
           echo "STOP_FILE=$STOP_FILE" >> "$GITHUB_ENV"
+          export SIM_TUNNEL_S="$(cat "$RUNNER_TEMP/tunnel.seconds" 2> /dev/null || true)"
+          export SIM_HELPER_S="$(cat "$RUNNER_TEMP/helper.seconds" 2> /dev/null || true)"
 
           nohup python3 -B .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
           for attempt in $(seq 1 90); do
@@ -448,11 +480,24 @@ jobs:
             exit 1
           fi
           # Give the video a moment to start, so the first thing shown moves.
+          if [ "$SIM_NATIVE" = true ] && [ "$SCREEN_ROUTE" = window ]; then
+            for attempt in $(seq 1 46); do
+              grep -q "video is live" "$RUNNER_TEMP/agent.log" && exit 0
+              [ -f "$RUNNER_TEMP/ffmpeg.request" ] && break
+              sleep 1
+            done
+            # A failed stream may have to install its fallback. Charge
+            # that wait to startup, just as on the WebDriver route.
+            if [ -f "$RUNNER_TEMP/ffmpeg.request" ]; then
+              for attempt in $(seq 1 480); do
+                [ -f "$RUNNER_TEMP/tools.done" ] && break
+                sleep 1
+              done
+            fi
+          fi
           if command -v ffmpeg > /dev/null; then
             for attempt in $(seq 1 45); do
-              if grep -q "video is live" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
-                break
-              fi
+              grep -q "video is live" "$RUNNER_TEMP/agent.log" && break
               sleep 1
             done
           fi

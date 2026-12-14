@@ -94,7 +94,7 @@ STARTUP = {
     "helper": os.environ.get("SIM_HELPER", ""),
     "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
 }
-for key in ("compile_ms", "boot_ms"):
+for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s"):
     value = os.environ.get("SIM_" + key.upper(), "")
     if re.fullmatch(r"\d{1,9}", value):
         STARTUP[key] = int(value)
@@ -474,6 +474,10 @@ def wait_for_ffmpeg():
     announced = False
     while shutil.which("ffmpeg") is None:
         if not announced:
+            # The installer runs in the workflow without SESSION_TOKEN.
+            if os.environ.get("SIM_NATIVE") == "true" and os.environ.get("RUNNER_TEMP"):
+                with open(os.path.join(os.environ["RUNNER_TEMP"], "ffmpeg.request"), "a"):
+                    pass
             log("waiting for ffmpeg; single pictures are served meanwhile")
             announced = True
         time.sleep(2)
@@ -912,6 +916,7 @@ class Window:
         self.width = 0
         self.height = 0
         rate, self.edge = window_profile(os.environ.get("SIM_NAME", ""), os.cpu_count() or 1)
+        self.native = bool(self.edge) or os.environ.get("SIM_NATIVE") == "true"
         self.capture = {"rate": rate}
         self.input = None
         self.pressed_at = 0.0
@@ -957,7 +962,7 @@ class Window:
         self.look()
 
     def run(self):
-        if self.edge:
+        if self.native:
             # Loading the helper on a busy Mac can take longer than the
             # rotation itself. Let it wait for input while video starts.
             self.start_input()
@@ -967,11 +972,12 @@ class Window:
     # Seeing
 
     def record_forever(self):
-        if self.edge:
+        if self.native:
             try:
                 self.stream()
             except Exception as error:
                 log(f"window stream stopped: {error}. Trying ffmpeg.")
+                self.native = False
                 VIDEO.restart()
         wait_for_ffmpeg()
         while True:
@@ -989,8 +995,10 @@ class Window:
         There is no need to probe for frame boundaries or restart capture.
         """
         rate = self.capture["rate"]
-        log(f"starting window capture at up to {rate} fps and {self.edge} pixels")
-        with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(self.edge), "--timings"],
+        # Phones use the full window. The helper never upscales.
+        edge = self.edge or 4096
+        log(f"starting window capture at up to {rate} fps and {edge} pixels")
+        with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(edge), "--timings"],
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as helper:
             # ScreenCaptureKit may need several seconds just to open Device
             # Hub after a cold boot. JPEGs remain available during startup.
@@ -1114,7 +1122,7 @@ class Window:
         area = f"{self.left},{self.top},{self.width},{self.height}"
         # Match the independent window stream even if another Mac window
         # overlaps it or the device moves during the screenshot.
-        source = ["-o", "-l", str(self.id)] if self.edge else ["-R", area]
+        source = ["-o", "-l", str(self.id)] if self.native else ["-R", area]
         subprocess.run(
             ["screencapture", "-x", *source, "-t", "jpg", target],
             check=True, capture_output=True, timeout=15,

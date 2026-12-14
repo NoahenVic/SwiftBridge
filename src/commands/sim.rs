@@ -48,6 +48,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "015dc4de54389d3aa9db4c8f72ca0c8bdfbd9aa748c19cac5b45b0fe66c170cc",
             "60a52805f819ade92620959c3d31d838ead3e94fa4a82d0bb6957e5446be16ea",
             "3fcd467ccfc8bbc33dc820fa0e6bba5990b7abda65f94c7748ceda8d1b98c2eb",
+            "d87c7e21757a0c3923983687d2d6af8577cd41ca45cb6d6e184c99665e8a283d",
         ],
     ),
     (
@@ -64,6 +65,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "c8036119d03682e44a5e030792819361f703d7a477af6e7b4bef8f885120c256",
             "9ab78e5dc3a70ee90b66cc7e37e91482c2a1ef0abc31749dcdc011eb2f430830",
             "d5ed21bc1d7627d242d5586e136bb90fdab859284fc77cb5e6fc9ffa18f3b853",
+            "9a6ad28691db9e828877061cdb8a1ee4d07094dd8fad270f35785b9f902dd0a8",
         ],
     ),
     (

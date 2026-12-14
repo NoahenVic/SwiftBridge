@@ -162,10 +162,48 @@ def build_command(project, scheme, udid, jobs=None, wait=120):
     ]
 
 
+def run_build(command, booting):
+    """Keep xcodebuild's output attached to the job. A failed boot must
+    also end a build stuck waiting for that device to become available."""
+    if booting is None:
+        return subprocess.run(command).returncode
+    with subprocess.Popen(command) as process:
+        while not booting.done():
+            try:
+                return process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        if booting.exception() is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            booting.result()  # Raise the simulator error, not the signal.
+        return process.wait()
+
+
+def finish_helper():
+    """Spend up to 20 seconds of the window step's existing wait here.
+    A small Mac can finish a cold swiftc build quickly before CoreSimulator
+    starts competing for the same resources. Never delay a cache hit."""
+    if os.environ.get("SIM_HELPER") != "cold":
+        return
+    done = Path(os.environ["RUNNER_TEMP"]) / "helper.done"
+    waited = 0
+    while waited < 20 and not done.is_file():
+        time.sleep(1)
+        waited += 1
+    if waited:
+        export(SIM_HELPER_WAIT_S=str(waited))
+        print(f"Waited {waited} s for the window helper before boot.", flush=True)
+
+
 def compile_session():
-    """Share a larger runner with CoreSimulator. On a small Mac booting
-    and compiling together can take several times as long as doing each
-    alone. Never launch a second boot or reset the bootstatus deadline."""
+    """On small Macs even one build job competing with a cold boot can
+    stall for minutes. Reserve parallel startup for larger runners.
+    Never launch a second boot or reset the bootstatus deadline."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -183,21 +221,23 @@ def compile_session():
               f"{'in parallel' if booting else 'after compilation'}.", flush=True)
         began = time.monotonic()
         try:
-            result = subprocess.run(command)
+            status = run_build(command, booting)
         except OSError as error:
             cancelled.set()
             raise SimulatorError(f"could not start xcodebuild: {error}") from error
         elapsed = round((time.monotonic() - began) * 1000)
         print(f"App compilation took {elapsed} ms.", flush=True)
-        if result.returncode:
+        if status:
             # Keep xcodebuild's own diagnostics and exit code.
             cancelled.set()
-            raise SystemExit(result.returncode)
+            raise SystemExit(status)
         export(SIM_COMPILE_MS=str(elapsed))
         if booting:
             milliseconds = booting.result()
             export(SIM_BOOTED=udid, SIM_BOOT_MS=str(milliseconds))
             print(f"Parallel simulator boot took {milliseconds} ms.", flush=True)
+        else:
+            finish_helper()
 
 
 def session_boot():

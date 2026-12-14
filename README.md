@@ -642,7 +642,8 @@ device three minutes to boot and reports missing or stopped simulators
 separately from source errors. A busy runner can still take several minutes
 to compile, install and launch the app.
 
-We measured the following on a regular iPhone simulator from Europe using GitHub's US runners.
+These earlier measurements used a regular iPhone simulator on GitHub's US
+runners, viewed from Europe, before the move to native iPhone capture.
 
 | | |
 | --- | --- |
@@ -670,8 +671,17 @@ taking what drawing and recording the screen leave over.
 
 On runners with five or more cores the first build shares the Mac with
 simulator boot. Smaller runners finish compilation first. The same
-three-minute boot deadline applies in both cases. A matching, working
-window helper can be reused between sessions.
+three-minute boot deadline applies in both cases. If either task fails,
+SwiftBridge stops waiting for the other. The runner reuses the window
+helper when its source, Xcode, runner image and architecture match and
+the helper passes its permission check.
+
+On macOS 14 and later the workflow prepares the tunnel and window helper
+in the background. The normal window route can start without Homebrew.
+On a small Mac, a cold helper build gets up to 20 seconds of its existing
+wait before simulator boot if it is still running after the app compiles.
+The viewer reports the time those background tasks took separately
+from the steps the workflow waited for. See the [cold start measurements](docs/live-benchmarks.md#cold-starts-on-14-december-2026).
 
 Hover over the device name to see the Xcode version, core count, cache
 use, runner wait and startup timings. Overlapping stages count toward
@@ -731,10 +741,11 @@ How it works on the runner:
 
 - SwiftBridge opens the booted device in [Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)
   on Xcode 27 or in Simulator.app on earlier versions. It looks inside the
-  selected Xcode installation and skips absent apps. On iPad and iPhone Duo
-  it uses ScreenCaptureKit and VideoToolbox to keep recording through a
-  rotation. Other phones use ffmpeg, which also takes over if the Mac can't
-  start or keep the window stream running.
+  selected Xcode installation and skips absent apps. On macOS 14 or later
+  it uses ScreenCaptureKit and VideoToolbox to record the device window
+  through rotation. The runner uses FFmpeg for WebDriverAgent, older
+  Macs and failed window streams. If FFmpeg needs installing during a
+  session, the viewer can show single pictures in the meantime.
 - Video travels as H.264 over a WebSocket. A new key frame lets a slow
   viewer skip older pictures. The browser decodes the video with WebCodecs
   and fits the viewer to each new frame size. Until video starts, and
@@ -842,13 +853,11 @@ How it behaves:
   about 50 seconds with what has happened so far, and the agent asks again
   with `sim_status` or `build_status`. The answer names the step that is
   going on. On the 3-core Mac that GitHub hands out by default, a session
-  took 5 to 10 minutes to start in fifteen sessions. The programs a session
-  needs are now kept from one session of a repository to the next, which
-  takes their installation out of a start. Of the six sessions measured
-  since, one was live after 4 minutes and the others after 6½ to 8½: what is
-  left is the simulator's boot, the app's install and the Simulator's window,
-  and those took one Mac two and a half minutes and another one seven. The
-  wait in the next point comes on top: the three sessions with it opened 4,
+  took 5 to 10 minutes to start in fifteen earlier sessions. In six more
+  sessions with cached tools, one was live after 4 minutes and the others
+  after 6½ to 8½ minutes. Booting the simulator, installing the app and
+  opening the window took one Mac two and a half minutes and another one
+  seven. The extra wait in the next point brought three sessions to 4,
   7½ and 11½ minutes after their Mac had started.
 - A session is handed to the agent only once the simulator answers quickly.
   On a 3-core Mac a simulator that has just booted keeps every core busy,

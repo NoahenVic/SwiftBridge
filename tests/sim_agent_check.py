@@ -236,6 +236,22 @@ for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
     assert agent.window_profile(model, 5) == (45, 1152)
 assert agent.window_profile("iPhone 17 Pro", 3) == (60, None)
 
+with tempfile.TemporaryDirectory() as work, \
+        patch.dict(os.environ, SIM_NAME="iPhone 18 Pro", SIM_NATIVE="true", RUNNER_TEMP=work):
+    phone = agent.Window()
+    assert phone.native and phone.edge is None and phone.capture["rate"] == 60
+    with patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Timer"), \
+            patch.object(phone, "read_frame", side_effect=[True, EOFError]), \
+            patch.object(agent, "VIDEO"), patch.object(agent.shutil, "which", side_effect=[None, "ffmpeg"]), \
+            patch.object(agent.time, "sleep"), patch.object(phone, "record", side_effect=KeyboardInterrupt):
+        try:
+            phone.record_forever()
+        except KeyboardInterrupt:
+            pass
+        assert start.call_args.args[0] == [agent.HELPER, "stream", "0", "60", "4096", "--timings"]
+        assert not phone.native and (Path(work) / "ffmpeg.request").exists()
+        phone.record.assert_called_once()
+
 # AVFoundation's timestamps make a bitrate cap produce grey pictures.
 # Check the actual command, including the fallback used on a busy iPad.
 for model, rate in [("iPhone 17 Pro", "60"), ("iPad", "30"), ("iPhone Duo", "30")]:

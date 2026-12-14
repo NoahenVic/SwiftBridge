@@ -273,7 +273,8 @@ class RuntimeTests(unittest.TestCase):
                 self.assertTrue(compiled.wait(2))
                 return 3210
 
-            def compile_app(command):
+            def compile_app(command, booting):
+                self.assertEqual(booting is not None, parallel)
                 if parallel:
                     self.assertTrue(boot_started.wait(2))
                     self.assertEqual(int(command[command.index("-jobs") + 1]), min(8, cores - 2))
@@ -283,34 +284,72 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIn("COMPILER_INDEX_STORE_ENABLE=NO", command)
                 self.assertIn("id=ABC", command)
                 compiled.set()
-                return subprocess.CompletedProcess(command, 0)
+                return 0
 
             with self.subTest(cores=cores), patch.dict(os.environ, SIM_UDID="ABC", SCHEME="Demo", SIM_BOOTED=""), \
                     patch.object(Path, "glob", return_value=[Path("Demo.xcodeproj")]), \
                     patch.object(runtime, "export", side_effect=os.environ.update), \
                     patch.object(runtime.os, "cpu_count", return_value=cores), \
                     patch.object(runtime, "boot", side_effect=boot) as started, \
-                    patch.object(subprocess, "run", side_effect=compile_app):
+                    patch.object(runtime, "finish_helper") as helper, \
+                    patch.object(runtime, "run_build", side_effect=compile_app):
                 runtime.compile_session()
+                self.assertEqual(helper.call_count, int(not parallel))
                 self.assertEqual(boot_started.is_set(), parallel)
                 runtime.session_boot()
                 started.assert_called_once()
                 self.assertIn("SIM_COMPILE_MS", os.environ)
                 self.assertEqual(os.environ["SIM_BOOT_MS"], "3210")
 
+    def test_helper_wait_moves_only_unused_time_and_skips_a_cache_hit(self):
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, RUNNER_TEMP=work, SIM_HELPER="cached"), \
+                patch.object(runtime.time, "sleep") as sleep, patch.object(runtime, "export") as export:
+            runtime.finish_helper()
+            sleep.assert_not_called()
+            export.assert_not_called()
+            os.environ["SIM_HELPER"] = "cold"
+            runtime.finish_helper()
+            self.assertEqual(sleep.call_count, 20)
+            export.assert_called_once_with(SIM_HELPER_WAIT_S="20")
+            done = Path(work) / "helper.done"
+            sleep.side_effect = lambda _: done.touch()
+            runtime.finish_helper()
+            export.assert_called_with(SIM_HELPER_WAIT_S="1")
+            sleep.reset_mock()
+            runtime.finish_helper()
+            sleep.assert_not_called()
+            self.assertEqual(export.call_count, 2)
+
     def test_parallel_boot_failure_preserves_diagnostics_and_compiler_exit_status(self):
         with patch.dict(os.environ, SIM_UDID="ABC", SCHEME="Demo"), \
                 patch.object(Path, "glob", return_value=[Path("Demo.xcodeproj")]), \
                 patch.object(runtime, "export"), patch.object(runtime.os, "cpu_count", return_value=5), \
                 patch.object(runtime, "boot", side_effect=runtime.SimulatorError("runtime disappeared")), \
-                patch.object(subprocess, "run") as run:
-            run.return_value.returncode = 0
+                patch.object(runtime, "run_build") as run:
+            run.return_value = 0
             with self.assertRaisesRegex(runtime.SimulatorError, "runtime disappeared"):
                 runtime.compile_session()
-            run.return_value.returncode = 65
+            run.return_value = 65
             with self.assertRaises(SystemExit) as failure:
                 runtime.compile_session()
             self.assertEqual(failure.exception.code, 65)
+
+    def test_boot_error_interrupts_a_stuck_build_but_preserves_completed_errors(self):
+        from concurrent.futures import Future
+        booting = Future()
+        booting.set_exception(runtime.SimulatorError("bootstatus timed out after 180 seconds"))
+        with patch.object(subprocess, "Popen") as start:
+            process = start.return_value.__enter__.return_value
+            process.poll.return_value = None
+            process.wait.side_effect = [subprocess.TimeoutExpired("xcodebuild", 5), -9]
+            with self.assertRaisesRegex(runtime.SimulatorError, "timed out after 180"):
+                runtime.run_build(["xcodebuild"], booting)
+            process.terminate.assert_called_once()
+            process.kill.assert_called_once()
+            process.poll.return_value = 65
+            process.wait.side_effect = [65]
+            self.assertEqual(runtime.run_build(["xcodebuild"], booting), 65)
+            process.terminate.assert_called_once()
 
     def test_bad_compile_stops_only_its_parallel_boot_wait(self):
         begun = threading.Event()
@@ -318,15 +357,15 @@ class RuntimeTests(unittest.TestCase):
             begun.set()
             raise subprocess.TimeoutExpired("simctl", kwargs["timeout"])
 
-        def fail(_):
+        def fail(_, booting):
             self.assertTrue(begun.wait(2))
-            return subprocess.CompletedProcess([], 65)
+            return 65
 
         with patch.dict(os.environ, SIM_UDID="ABC", SCHEME="Demo"), \
                 patch.object(Path, "glob", return_value=[Path("Demo.xcodeproj")]), \
                 patch.object(runtime.os, "cpu_count", return_value=5), \
                 patch.object(subprocess, "Popen") as start, \
-                patch.object(subprocess, "run", side_effect=fail), \
+                patch.object(runtime, "run_build", side_effect=fail), \
                 patch.object(runtime, "inventory") as inventory:
             process = start.return_value.__enter__.return_value
             process.communicate.side_effect = lambda **kwargs: wait(**kwargs) if kwargs else ("", "")
@@ -366,6 +405,8 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn(item, key)
         self.assertIn('if [ "$HELPER_HIT" = true ]', script)
         self.assertIn('swiftc -O -o "$RUNNER_TEMP/sim_screen"', script)
+        self.assertLess(script.index("swiftc -O"), script.index("sim_runtime.py pick"))
+        self.assertIn('180 - ${SIM_HELPER_WAIT_S:-0}', script)
         before, after = script.split("- name: Open session")
         self.assertIn("Wait for the simulator to answer quickly", before)
         self.assertNotIn("SESSION_ENDS=$(", before)

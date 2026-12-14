@@ -54,6 +54,42 @@ def tries(workflow):
     return text[start:end].replace(END, "            )\n")
 
 
+def check_tools(workflow):
+    """Run the real installer branches without the network or Homebrew."""
+    with open(workflow, encoding="utf-8") as file:
+        text = file.read()
+    start = text.index("            tunnel_binary()")
+    download = text[start:text.index("            # Cloudflare", start)]
+    start = text.index('            if [ "$SIM_NATIVE" = true ] && ! command -v ffmpeg')
+    encoder = text[start:text.index('          ) > "$RUNNER_TEMP/tools.log"', start)]
+    # A bad digest must never reach extraction or put the binary on PATH.
+    # An installed tunnel should skip the download altogether.
+    stubs = r"""
+set -eu
+export RUNNER_TEMP="$PWD"
+uname() { echo arm64; }
+cloudflared() { [[ "$installed" = true ]]; }
+curl() { echo download >> seen; }
+shasum() { read -r hash file; [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || exit 3; return 1; }
+tar() { echo extracted >> seen; exit 4; }
+brew() { echo "$*" >> seen; }
+installed=true
+"""
+    # Simulate the moment capture fails and the agent requests ffmpeg.
+    request = r"""
+SIM_NATIVE=true
+command() { [[ "$*" != "-v ffmpeg" ]]; }
+sleep() { echo waiting >> seen; touch "$RUNNER_TEMP/ffmpeg.request"; }
+"""
+    script = stubs + download + "\ninstalled=false\n" + download + request + encoder
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([shutil.which("bash"), "-c", script], cwd=folder, check=True, timeout=15)
+        with open(os.path.join(folder, "seen")) as seen:
+            assert seen.read().splitlines() == [
+                "download", "install cloudflared", "waiting", "install ffmpeg"]
+        assert os.path.isfile(os.path.join(folder, "tools.done"))
+
+
 def posix(bash, path):
     """The path as bash writes it. On Windows that is `/c/x` for `C:/x`, and
     the colon would split `PATH`."""
@@ -116,6 +152,7 @@ def main():
     if not shutil.which("bash"):
         print("skipped: no bash here")
         return
+    check_tools(sys.argv[1])
     script = tries(sys.argv[1])
 
     # Opens the first time: nothing to wait for.

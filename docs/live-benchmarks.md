@@ -41,7 +41,11 @@ coordinates and session addresses. Ordinary sessions skip the pixel check.
    `assignment_to_response_ms`. The first includes repository setup and
    your reaction time. The second uses GitHub's clock with whole-second
    precision. Compare cold and cached runs on the same device, Xcode
-   version and core count. Boot and compilation can overlap.
+   version and core count. Boot and compilation can overlap. The helper
+   build and tunnel download also run in the background. Their durations
+   appear as `runner.helper_s` and `runner.tunnel_s` when available.
+   `tools_s` covers the separate foreground setup steps. A zero there
+   can mean that the workflow started the tools in the background.
 2. **Motion.** Leave the moving dot visible for at least 30 seconds. Use
    the active one-second samples in `video` to report sustained fps, dips,
    missing frames before receipt and received frames left undrawn. A
@@ -72,6 +76,45 @@ rotation at most 500 ms, taps below 200 ms and sustained video at 30 fps
 or higher. Report each device separately, including failed attempts.
 The manual [Xcode check](../.github/workflows/xcode-27.yml) helps isolate
 the Mac's part of these delays. Its times exclude the tunnel and browser.
+
+## Cold starts on 14 December 2026
+
+Two fresh three-core runners used Xcode 27.1 (27A9275), iPhone 18 Pro
+and iOS 27.2. Both used the same color demo. The first run tried one
+Xcode job in parallel with boot. The simulator took about 130 seconds
+to boot and the build was still running after five minutes. We cancelled
+that trial and kept sequential startup for small Macs.
+
+The second run used `sb sim --benchmark --no-watch --no-open --minutes 2`
+with a local Chrome test driving the viewer. The first tap turned the
+demo from red to green. These are individual observations on a busy Mac.
+
+| Measurement | Seconds |
+| --- | ---: |
+| Command to first visible tap response | 825.8 |
+| Runner assignment to response, approximate | 511.3 |
+| GitHub runner queue | 306 |
+| Foreground tool setup | 1 |
+| Device selection and project generation | 6 |
+| App compilation | 29.4 |
+| Simulator boot command | 134.4 |
+| Full GitHub boot step | 183 |
+| Installation and launch | 168 |
+| Window setup | 75 |
+| Video and agent startup | 12 |
+| Session opening and address sharing | 22 |
+| CLI connection to viewer | 2.3 |
+| Tap to visible color change | 2.2 |
+
+The tunnel tool took 2 seconds and the cold window helper build took
+420 seconds, both in the background. The runner cached the helper after
+the second run. Neither trial used a cached helper. GitHub step durations
+include overhead outside the commands. The 90-second target remains open.
+
+After these trials the helper build moved ahead of device selection.
+Small runners can spend up to 20 seconds of their existing helper wait
+before boot. Measure this scheduling change and a cache hit separately
+on a Mac before attributing any improvement to either.
 
 ## Reading the frame timings
 

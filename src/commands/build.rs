@@ -6,8 +6,8 @@ use crate::commands::{device, install};
 use crate::config::{self, Config};
 use crate::live::Live;
 use crate::mascot::Mood;
-use crate::ui::{self, Tone};
 use crate::proc;
+use crate::ui::{self, Tone};
 use anyhow::{anyhow, bail, Context, Result};
 use console::style;
 use dialoguer::Select;
@@ -50,7 +50,10 @@ pub(crate) enum Watched {
 }
 
 pub(super) fn check_runner(runner: &str) {
-    if matches!(runner, "macos-15" | "macos-15-large" | "macos-15-xlarge" | "macos-15-intel") {
+    if matches!(
+        runner,
+        "macos-15" | "macos-15-large" | "macos-15-xlarge" | "macos-15-intel"
+    ) {
         ui::warn(format!("GitHub plans to retire {runner}. For Xcode 27, set runner = \"xcode-27\" under [build] in swiftbridge.toml."));
     }
 }
@@ -145,7 +148,17 @@ pub fn run(args: BuildArgs) -> Result<()> {
     let total = started.elapsed().as_secs();
 
     match conclusion.as_str() {
-        "success" => succeed(&dir, &cfg, &slug, &run, configuration, &device, total, &args, live),
+        "success" => succeed(
+            &dir,
+            &cfg,
+            &slug,
+            &run,
+            configuration,
+            &device,
+            total,
+            &args,
+            live,
+        ),
         "cancelled" => {
             live.clear();
             Err(ui::hinted("The build was cancelled", run.url))
@@ -168,9 +181,16 @@ pub(super) fn check_generated_path(dir: &Path, path: &Path) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             result => {
                 let meta = result?;
-                let expected = if candidate == path { meta.is_file() } else { meta.is_dir() };
-                anyhow::ensure!(expected && candidate.canonicalize()?.starts_with(&root),
-                    "Keep SwiftBridge workflow files inside the project. Check {}.", candidate.display());
+                let expected = if candidate == path {
+                    meta.is_file()
+                } else {
+                    meta.is_dir()
+                };
+                anyhow::ensure!(
+                    expected && candidate.canonicalize()?.starts_with(&root),
+                    "Keep SwiftBridge workflow files inside the project. Check {}.",
+                    candidate.display()
+                );
                 return Ok(());
             }
         }
@@ -183,12 +203,18 @@ pub(super) fn install_runtime(dir: &Path) -> Result<bool> {
     let path = dir.join(RUNTIME_FILE);
     check_generated_path(dir, &path)?;
     if path.try_exists()? {
-        anyhow::ensure!(fs::read_to_string(&path)?.replace("\r\n", "\n") == RUNTIME,
-            "Review your changes to {RUNTIME_FILE} before updating the build workflow.");
+        anyhow::ensure!(
+            fs::read_to_string(&path)?.replace("\r\n", "\n") == RUNTIME,
+            "Review your changes to {RUNTIME_FILE} before updating the build workflow."
+        );
         return Ok(false);
     }
     fs::create_dir_all(path.parent().unwrap())?;
-    fs::OpenOptions::new().create_new(true).write(true).open(path)?.write_all(RUNTIME.as_bytes())?;
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?
+        .write_all(RUNTIME.as_bytes())?;
     Ok(true)
 }
 
@@ -226,7 +252,9 @@ fn ensure_workflow(dir: &Path, ipa: bool) -> Result<()> {
 
     ui::info("This project's build workflow was written by an earlier SwiftBridge and cannot make an .ipa yet.");
     let choice = Select::with_theme(&ui::theme())
-        .with_prompt(format!("Replace .github/workflows/{WORKFLOW} with the current one?"))
+        .with_prompt(format!(
+            "Replace .github/workflows/{WORKFLOW} with the current one?"
+        ))
         .items([
             "Replace it  (changes you made to that file go; git keeps the old one)",
             "Cancel",
@@ -251,7 +279,10 @@ pub(crate) fn find_ipa(out_dir: &Path) -> Option<PathBuf> {
     fs::read_dir(out_dir)
         .ok()?
         .filter_map(|item| Some(item.ok()?.path()))
-        .find(|path| path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("ipa")))
+        .find(|path| {
+            path.extension()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("ipa"))
+        })
 }
 
 /// A file's size as a person reads it: "840 KB", "3.4 MB".
@@ -410,7 +441,10 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
     proc::run("git", &["add", "-A"], Some(dir))?;
     signing_files::check_files(dir)?;
     let pending = proc::run("git", &["status", "--porcelain"], Some(dir))?;
-    let changed = pending.lines().filter(|line| !line.trim().is_empty()).count();
+    let changed = pending
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
 
     if changed > 0 {
         let commit = proc::exec(
@@ -419,7 +453,8 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
             Some(dir),
         )?;
         if !commit.ok {
-            if commit.stderr.contains("tell me who you are") || commit.stderr.contains("user.email") {
+            if commit.stderr.contains("tell me who you are") || commit.stderr.contains("user.email")
+            {
                 return Err(ui::hinted(
                     "Git does not know your name and email yet",
                     "Run `git config --global user.name \"Your Name\"`\nand `git config --global user.email you@example.com`, then try again.",
@@ -429,7 +464,11 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
         }
     }
 
-    let head = proc::exec("git", &["rev-parse", "--verify", "--quiet", "HEAD"], Some(dir))?;
+    let head = proc::exec(
+        "git",
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        Some(dir),
+    )?;
     if !head.ok {
         bail!("there is nothing to build yet: the project has no files");
     }
@@ -460,12 +499,26 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
                 private_email_advice(noreply_address().as_deref()),
             ));
         }
-        return Err(ui::hinted("Could not push your code to GitHub", push.stderr));
+        return Err(ui::hinted(
+            "Could not push your code to GitHub",
+            push.stderr,
+        ));
     }
     // A push by object ID cannot use -u. Keep the usual upstream for this branch.
     let upstream = format!("origin/{branch}");
-    if proc::exec("git", &["rev-parse", "--abbrev-ref", "@{upstream}"], Some(dir))?.stdout != upstream {
-        let _ = proc::exec("git", &["branch", "--set-upstream-to", &upstream, "--", &branch], Some(dir));
+    if proc::exec(
+        "git",
+        &["rev-parse", "--abbrev-ref", "@{upstream}"],
+        Some(dir),
+    )?
+    .stdout
+        != upstream
+    {
+        let _ = proc::exec(
+            "git",
+            &["branch", "--set-upstream-to", &upstream, "--", &branch],
+            Some(dir),
+        );
     }
     Ok((branch, sha, changed))
 }
@@ -487,7 +540,8 @@ fn noreply_address() -> Option<String> {
 /// What to do about a push refused for a private email address. The commit
 /// that was just made carries that address too, so it is made again.
 fn private_email_advice(noreply: Option<&str>) -> String {
-    let address = noreply.unwrap_or("<the noreply address shown at https://github.com/settings/emails>");
+    let address =
+        noreply.unwrap_or("<the noreply address shown at https://github.com/settings/emails>");
     format!(
         "Git puts an address on your commits that your GitHub account does not show to others.\n\
          To commit to this project with the address GitHub gives you for that, run in its folder:\n\
@@ -991,16 +1045,23 @@ fn failure_report(log: &str) -> (Vec<String>, usize) {
     // Keep that separate from the count of errors in the user's source.
     if let Some(reason) = lines.iter().find(|line| {
         line.starts_with("error: Simulator on the Mac:")
-            || line.starts_with("xcodebuild: error: Unable to find a device matching the provided destination")
-            || line.starts_with("xcodebuild: error: Unable to find a destination matching the provided destination")
+            || line.starts_with(
+                "xcodebuild: error: Unable to find a device matching the provided destination",
+            )
+            || line.starts_with(
+                "xcodebuild: error: Unable to find a destination matching the provided destination",
+            )
             || line.starts_with("xcodebuild: error: Timed out waiting for all destinations")
     }) {
-        return (vec![
-            String::new(),
-            format!("  {}", style("Simulator on the Mac").bold()),
-            ui::fail_line(reason.trim_start_matches("error: Simulator on the Mac: ")),
-            "    Check the device and runtime on the runner, or retry on a fresh Mac.".into(),
-        ], 0);
+        return (
+            vec![
+                String::new(),
+                format!("  {}", style("Simulator on the Mac").bold()),
+                ui::fail_line(reason.trim_start_matches("error: Simulator on the Mac: ")),
+                "    Check the device and runtime on the runner, or retry on a fresh Mac.".into(),
+            ],
+            0,
+        );
     }
 
     let mut errors: Vec<&str> = Vec::new();
@@ -1077,23 +1138,42 @@ mod tests {
         proc::run("git", &["init", "--quiet"], Some(&dir)).unwrap();
         fs::write(dir.join("Keys/Team.P12"), "test").unwrap();
         assert!(signing_files::check_files(&dir).is_err());
-        fs::write(dir.join(".gitignore"), include_str!("../../templates/swiftui/gitignore")).unwrap();
+        fs::write(
+            dir.join(".gitignore"),
+            include_str!("../../templates/swiftui/gitignore"),
+        )
+        .unwrap();
         fs::write(dir.join("Keys/profile.mobileprovision"), "test").unwrap();
         fs::remove_file(dir.join("Keys/Team.P12")).unwrap();
         signing_files::check_files(&dir).unwrap();
-        proc::run("git", &["add", "-f", "Keys/profile.mobileprovision"], Some(&dir)).unwrap();
+        proc::run(
+            "git",
+            &["add", "-f", "Keys/profile.mobileprovision"],
+            Some(&dir),
+        )
+        .unwrap();
         assert!(signing_files::check_files(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn reads_the_repository_and_run_from_a_line_of_output() {
-        let line = "  ✓ Session #25 started  https://github.com/octo/MyApp/actions/runs/47537326953";
-        assert_eq!(run_in(line), Some(("octo/MyApp".to_string(), "47537326953".to_string())));
-        assert_eq!(run_in("  ✓ Source synced  no local changes · main@1a2b3c4"), None);
+        let line =
+            "  ✓ Session #25 started  https://github.com/octo/MyApp/actions/runs/47537326953";
+        assert_eq!(
+            run_in(line),
+            Some(("octo/MyApp".to_string(), "47537326953".to_string()))
+        );
+        assert_eq!(
+            run_in("  ✓ Source synced  no local changes · main@1a2b3c4"),
+            None
+        );
         assert_eq!(run_in("https://github.com/octo/MyApp/actions/runs/"), None);
         assert_eq!(run_in("https://github.com/octo/actions/runs/12"), None);
-        assert_eq!(run_in("https://github.com/octo/MyApp/extra/actions/runs/12"), None);
+        assert_eq!(
+            run_in("https://github.com/octo/MyApp/extra/actions/runs/12"),
+            None
+        );
     }
 
     #[test]
@@ -1106,7 +1186,9 @@ mod tests {
         let earlier = "on:\n  workflow_dispatch:\n    inputs:\n      runner:\n        default: macos-latest\n";
         assert!(!packages_ipa(earlier));
         // A word in a comment or a file's name is not the input.
-        assert!(!packages_ipa("# makes no ipa: yet\n      - run: zip out/App.ipa Payload\n"));
+        assert!(!packages_ipa(
+            "# makes no ipa: yet\n      - run: zip out/App.ipa Payload\n"
+        ));
     }
 
     #[test]
@@ -1114,7 +1196,9 @@ mod tests {
         let refused = "remote: error: GH007: Your push would publish a private email address.\n\
                        ! [remote rejected] HEAD -> main (push declined due to email privacy restrictions)";
         assert!(keeps_email_private(refused));
-        assert!(!keeps_email_private("fatal: unable to access 'https://github.com/': Could not resolve host"));
+        assert!(!keeps_email_private(
+            "fatal: unable to access 'https://github.com/': Could not resolve host"
+        ));
 
         let advice = private_email_advice(Some("12345+octo@users.noreply.github.com"));
         assert!(advice.contains("git config user.email \"12345+octo@users.noreply.github.com\""));
@@ -1198,7 +1282,10 @@ mod tests {
         assert!(!install_runtime(&dir).unwrap());
         fs::write(dir.join(RUNTIME_FILE), "# edited").unwrap();
         assert!(install_runtime(&dir).is_err());
-        assert_eq!(fs::read_to_string(dir.join(RUNTIME_FILE)).unwrap(), "# edited");
+        assert_eq!(
+            fs::read_to_string(dir.join(RUNTIME_FILE)).unwrap(),
+            "# edited"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

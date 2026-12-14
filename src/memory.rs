@@ -109,9 +109,17 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 /// Where the file is kept: `SWIFTBRIDGE_HOME` when set, otherwise the place
 /// this system keeps a program's settings.
 fn file() -> Option<PathBuf> {
-    let from = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let from = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
     let folder = from("SWIFTBRIDGE_HOME")
-        .or_else(|| from("APPDATA").filter(|_| cfg!(windows)).map(|base| base.join("SwiftBridge")))
+        .or_else(|| {
+            from("APPDATA")
+                .filter(|_| cfg!(windows))
+                .map(|base| base.join("SwiftBridge"))
+        })
         .or_else(|| from("XDG_CONFIG_HOME").map(|base| base.join("swiftbridge")))
         .or_else(|| from("HOME").map(|base| base.join(".config").join("swiftbridge")))?;
     Some(folder.join("memory.json"))
@@ -197,7 +205,14 @@ fn app_in(dir: &Path) -> Option<KnownApp> {
 /// Apps in the folders below `here`, up to two levels down. Folders that are
 /// hidden, or that only hold what a build produced, are not looked into.
 fn apps_below(here: &Path) -> Vec<KnownApp> {
-    const SKIPPED: [&str; 6] = ["node_modules", "build", "target", "DerivedData", "Pods", "dist"];
+    const SKIPPED: [&str; 6] = [
+        "node_modules",
+        "build",
+        "target",
+        "DerivedData",
+        "Pods",
+        "dist",
+    ];
     let folders = |dir: &Path| -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = fs::read_dir(dir)
             .into_iter()
@@ -254,7 +269,8 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("swiftbridge-test-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("swiftbridge-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -262,7 +278,11 @@ mod tests {
 
     fn make_app(dir: &Path, name: &str) {
         fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join(config::FILE), format!("[app]\nname = \"{name}\"\n")).unwrap();
+        fs::write(
+            dir.join(config::FILE),
+            format!("[app]\nname = \"{name}\"\n"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -271,7 +291,10 @@ mod tests {
         memory.touch_app(Path::new("/apps/One"));
         memory.touch_app(Path::new("/apps/Two"));
         memory.touch_app(Path::new("/apps/One/"));
-        assert_eq!(memory.apps, [PathBuf::from("/apps/One/"), PathBuf::from("/apps/Two")]);
+        assert_eq!(
+            memory.apps,
+            [PathBuf::from("/apps/One/"), PathBuf::from("/apps/Two")]
+        );
 
         for number in 0..40 {
             memory.touch_app(Path::new(&format!("/apps/App{number}")));
@@ -282,9 +305,18 @@ mod tests {
     #[test]
     fn only_simulators_that_can_be_asked_for_are_kept() {
         let mut memory = Memory::default();
-        let reported = ["iPhone 17 Pro", "iPhone 17 Pro", "iPad Pro 13-inch (M5)", "bad; name", ""];
+        let reported = [
+            "iPhone 17 Pro",
+            "iPhone 17 Pro",
+            "iPad Pro 13-inch (M5)",
+            "bad; name",
+            "",
+        ];
         memory.learn_simulators(&reported.map(String::from), "iOS 26.5");
-        assert_eq!(memory.simulators, ["iPhone 17 Pro", "iPad Pro 13-inch (M5)"]);
+        assert_eq!(
+            memory.simulators,
+            ["iPhone 17 Pro", "iPad Pro 13-inch (M5)"]
+        );
         assert_eq!(memory.runtime, "iOS 26.5");
 
         // A report with nothing usable does not wipe what was known.
@@ -313,7 +345,11 @@ mod tests {
     fn entries_from_a_newer_version_are_carried_along() {
         let dir = scratch("newer");
         let path = dir.join("memory.json");
-        fs::write(&path, r#"{"apps": ["/apps/One"], "theme": "dark", "later": {"a": 1}}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"apps": ["/apps/One"], "theme": "dark", "later": {"a": 1}}"#,
+        )
+        .unwrap();
 
         change_file(&path, |memory| memory.touch_app(Path::new("/apps/Two")));
 

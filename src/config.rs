@@ -88,21 +88,27 @@ pub fn validate_bundle_id(id: &str) -> Result<()> {
 }
 
 pub fn validate_scheme(scheme: &str) -> Result<()> {
-    if !within(scheme, 80, |c| c.is_ascii_alphanumeric() || " -_".contains(c)) {
+    if !within(scheme, 80, |c| {
+        c.is_ascii_alphanumeric() || " -_".contains(c)
+    }) {
         bail!("`{scheme}` is not a valid scheme name: use letters, digits, spaces, hyphens and underscores");
     }
     Ok(())
 }
 
 pub fn validate_runner(runner: &str) -> Result<()> {
-    if !within(runner, 80, |c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+    if !within(runner, 80, |c| {
+        c.is_ascii_alphanumeric() || "-_.".contains(c)
+    }) {
         bail!("`{runner}` is not a valid runner label: use letters, digits, hyphens, underscores and dots");
     }
     Ok(())
 }
 
 pub fn validate_device(device: &str) -> Result<()> {
-    if !within(device, 60, |c| c.is_ascii_alphanumeric() || " ()-.,".contains(c)) {
+    if !within(device, 60, |c| {
+        c.is_ascii_alphanumeric() || " ()-.,".contains(c)
+    }) {
         bail!("`{device}` is not a valid simulator name (for example \"iPhone 16 Pro\")");
     }
     Ok(())

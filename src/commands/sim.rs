@@ -164,8 +164,14 @@ pub fn run(args: SimArgs) -> Result<()> {
     ];
     let mut attempt = 1;
     loop {
-        let run =
-            build::dispatch(&slug, &branch, WORKFLOW, &fields, "simulator session", "Session")?;
+        let run = build::dispatch(
+            &slug,
+            &branch,
+            WORKFLOW,
+            &fields,
+            "simulator session",
+            "Session",
+        )?;
 
         // However this ends, the Mac must be released and the token removed.
         {
@@ -283,12 +289,16 @@ fn session(
         .as_u64()
         .filter(|cores| *cores > 0)
         .map(|cores| format!("{cores}-core Mac"));
-    let device = [info["device"].as_str(), info["runtime"].as_str(), mac.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let device = [
+        info["device"].as_str(),
+        info["runtime"].as_str(),
+        mac.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
     live.set_mood(Mood::Success);
     live.println(ui::ok_line(format!(
         "Simulator ready  {}",
@@ -364,7 +374,11 @@ fn session(
     if lost {
         live.println(ui::fail_line(format!(
             "The Mac stopped answering  {}",
-            style(format!("nothing for {}", ui::duration(LOST_AFTER.as_secs()))).dim()
+            style(format!(
+                "nothing for {}",
+                ui::duration(LOST_AFTER.as_secs())
+            ))
+            .dim()
         )));
     }
     let stopped = remote
@@ -458,7 +472,12 @@ fn watch_source(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sende
 
 /// Sends the project's changes to the session and waits for the app to be
 /// rebuilt there. Returns whether the new code built.
-fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Update>) -> Result<bool> {
+fn rebuild(
+    dir: &Path,
+    remote: &Remote,
+    watching: &AtomicBool,
+    tell: &Sender<Update>,
+) -> Result<bool> {
     let going = || watching.load(Ordering::Relaxed);
     let doing = |what: &str| {
         let _ = tell.send(Update::Busy(Some(what.to_string())));
@@ -477,14 +496,18 @@ fn rebuild(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Upd
         let _ = tell.send(Update::Line(ui::ok_line(format!("{what}  {detail}"))));
         return Ok(true);
     }
-    let _ = tell.send(Update::Line(ui::fail_line(format!("{}  {detail}", rebuilt.failure()))));
+    let _ = tell.send(Update::Line(ui::fail_line(format!(
+        "{}  {detail}",
+        rebuilt.failure()
+    ))));
     for line in &rebuilt.errors {
         let _ = tell.send(Update::Line(format!("    {}", style(line).dim())));
     }
     if rebuilt.mac {
         let _ = tell.send(Update::Line(format!(
             "    {}",
-            style("That is not your change's doing. It is built with the next thing you save.").dim()
+            style("That is not your change's doing. It is built with the next thing you save.")
+                .dim()
         )));
     }
     Ok(false)
@@ -600,7 +623,11 @@ pub(crate) fn send_changes(
             break report;
         }
         let stage = report["stage"].as_str().unwrap_or_default();
-        let stage = if stage.is_empty() { "Rebuilding" } else { stage };
+        let stage = if stage.is_empty() {
+            "Rebuilding"
+        } else {
+            stage
+        };
         doing(&format!("Rebuilding  ·  {stage}"));
     };
 
@@ -626,7 +653,13 @@ pub(crate) fn send_changes(
 fn failure_in(report: &Value) -> (Vec<String>, bool) {
     let errors: Vec<String> = report["errors"]
         .as_array()
-        .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
     let mac = !errors.is_empty() && report["mac"].as_bool().unwrap_or(false);
     (errors, mac)
@@ -658,7 +691,9 @@ fn install_session_files(dir: &Path) -> Result<usize> {
         let exists = target.try_exists()?;
         if exists {
             let current = fs::read_to_string(&target)
-                .with_context(|| format!("Cannot read {path}. Check the file before starting a session."))?
+                .with_context(|| {
+                    format!("Cannot read {path}. Check the file before starting a session.")
+                })?
                 .replace("\r\n", "\n");
             if current == contents {
                 continue;
@@ -1043,7 +1078,8 @@ fn send_with(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Ve
 /// Serves one request from the viewer page: the page itself, or a call that
 /// is passed on to the agent with the session's token added.
 fn handle(mut request: Request, viewer: &Viewer) {
-    let not_found = |request: Request| send(request, 404, "text/plain", b"not found".to_vec(), None);
+    let not_found =
+        |request: Request| send(request, 404, "text/plain", b"not found".to_vec(), None);
 
     // Only the address this session handed out is served, and only under its
     // own host name, which keeps other web pages from reaching it.
@@ -1061,7 +1097,13 @@ fn handle(mut request: Request, viewer: &Viewer) {
 
     let reply = match (&method, path) {
         (Method::Get, "") => {
-            return send(request, 200, "text/html; charset=utf-8", viewer_page(), None);
+            return send(
+                request,
+                200,
+                "text/html; charset=utf-8",
+                viewer_page(),
+                None,
+            );
         }
         (Method::Get, "video") => return relay_video(request, viewer),
         (Method::Get, "input") => return relay_input(request, viewer),
@@ -1176,9 +1218,19 @@ type AgentSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<st
 /// Answers the page's request for a WebSocket by opening the matching one on
 /// the agent, with the session's token, and accepting the page's. The page is
 /// refused when the agent cannot be reached, and tries again later.
-fn join_sockets(request: Request, viewer: &Viewer, path: &str) -> Option<(PageSocket, AgentSocket)> {
+fn join_sockets(
+    request: Request,
+    viewer: &Viewer,
+    path: &str,
+) -> Option<(PageSocket, AgentSocket)> {
     let refuse = |request: Request, status: u16| {
-        send(request, status, "text/plain", b"not available".to_vec(), None)
+        send(
+            request,
+            status,
+            "text/plain",
+            b"not available".to_vec(),
+            None,
+        )
     };
     let key = request
         .headers()
@@ -1278,7 +1330,10 @@ mod tests {
         let workflow = SESSION_FILES[0].1;
         assert!(workflow.contains(build::RUNTIME_FILE));
         for (path, _, _) in &SESSION_FILES[1..] {
-            assert!(workflow.contains(path), "the workflow never mentions {path}");
+            assert!(
+                workflow.contains(path),
+                "the workflow never mentions {path}"
+            );
         }
     }
 
@@ -1297,12 +1352,20 @@ mod tests {
 
     #[test]
     fn only_cloudflare_tunnels_are_trusted_with_the_token() {
-        assert!(is_tunnel_address("https://quiet-river-12.trycloudflare.com"));
-        assert!(!is_tunnel_address("http://quiet-river-12.trycloudflare.com"));
+        assert!(is_tunnel_address(
+            "https://quiet-river-12.trycloudflare.com"
+        ));
+        assert!(!is_tunnel_address(
+            "http://quiet-river-12.trycloudflare.com"
+        ));
         assert!(!is_tunnel_address("https://trycloudflare.com"));
-        assert!(!is_tunnel_address("https://evil.example/x.trycloudflare.com"));
+        assert!(!is_tunnel_address(
+            "https://evil.example/x.trycloudflare.com"
+        ));
         assert!(!is_tunnel_address("https://a.trycloudflare.com/path"));
-        assert!(!is_tunnel_address("https://a.trycloudflare.com.evil.example"));
+        assert!(!is_tunnel_address(
+            "https://a.trycloudflare.com.evil.example"
+        ));
         assert!(!is_tunnel_address("https://user@a.trycloudflare.com"));
     }
 
@@ -1311,9 +1374,18 @@ mod tests {
         let address = "http://127.0.0.1:62647/279a8a12eea1e488f08e19b4/";
         assert_eq!(viewer_in(&viewer_line(address)), Some(address));
         // Nothing but a keyed address on this machine is taken for one.
-        assert_eq!(viewer_in("  \u{203a} Viewer  http://127.0.0.1:62647/"), None);
-        assert_eq!(viewer_in("  \u{203a} Viewer  http://example.com:80/abc/"), None);
-        assert_eq!(viewer_in("  \u{203a} Viewer  http://127.0.0.1:80/not-hex/"), None);
+        assert_eq!(
+            viewer_in("  \u{203a} Viewer  http://127.0.0.1:62647/"),
+            None
+        );
+        assert_eq!(
+            viewer_in("  \u{203a} Viewer  http://example.com:80/abc/"),
+            None
+        );
+        assert_eq!(
+            viewer_in("  \u{203a} Viewer  http://127.0.0.1:80/not-hex/"),
+            None
+        );
         assert_eq!(viewer_in("  \u{2713} Simulator ready  iPhone 17 Pro"), None);
     }
 
@@ -1332,8 +1404,14 @@ mod tests {
             why: "timed out".to_string(),
             may_have_arrived: true,
         };
-        assert_eq!(lost.to_string(), "the simulator is not reachable: timed out");
-        assert_eq!(serde_json::from_str::<Value>(NOT_SENT).unwrap()["sent"], false);
+        assert_eq!(
+            lost.to_string(),
+            "the simulator is not reachable: timed out"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(NOT_SENT).unwrap()["sent"],
+            false
+        );
     }
 
     #[test]
@@ -1367,7 +1445,13 @@ mod tests {
         // The compiler's complaint about the code, from a Mac that says
         // whose doing it was and from one that does not yet.
         let code = r#"{"state":"failed","errors":["Sources/A.swift:3:5: error: cannot find 'x' in scope"],"mac":false}"#;
-        assert_eq!(failure_in(&report(code)), (vec!["Sources/A.swift:3:5: error: cannot find 'x' in scope".to_string()], false));
+        assert_eq!(
+            failure_in(&report(code)),
+            (
+                vec!["Sources/A.swift:3:5: error: cannot find 'x' in scope".to_string()],
+                false
+            )
+        );
         let older = r#"{"state":"failed","errors":["Sources/A.swift:3:5: error: cannot find 'x' in scope"]}"#;
         assert!(!failure_in(&report(older)).1);
         // The Mac's build tool did not find the simulator.
@@ -1375,7 +1459,10 @@ mod tests {
         let (errors, mac) = failure_in(&report(device));
         assert!(mac && errors.len() == 1);
         // A rebuild that went well has nothing to hold anyone to.
-        assert_eq!(failure_in(&report(r#"{"state":"ok","errors":[],"mac":true}"#)), (Vec::new(), false));
+        assert_eq!(
+            failure_in(&report(r#"{"state":"ok","errors":[],"mac":true}"#)),
+            (Vec::new(), false)
+        );
     }
 
     #[test]

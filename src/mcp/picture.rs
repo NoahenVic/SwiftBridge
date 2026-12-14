@@ -66,7 +66,9 @@ fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
             // Start of frame, in any of its encodings.
             0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
                 let field = |at: usize| {
-                    Some(u32::from(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?)))
+                    Some(u32::from(u16::from_be_bytes(
+                        data.get(at..at + 2)?.try_into().ok()?,
+                    )))
                 };
                 let (height, width) = (field(at + 5)?, field(at + 7)?);
                 return (width > 0 && height > 0).then_some((width, height));
@@ -116,8 +118,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_jpeg_and_a_png_give_their_size() {
-        assert_eq!(picture("image/jpeg", jpeg(456, 972)).size(), Some((456, 972)));
-        assert_eq!(picture("image/png", png(1206, 2622)).size(), Some((1206, 2622)));
+        assert_eq!(
+            picture("image/jpeg", jpeg(456, 972)).size(),
+            Some((456, 972))
+        );
+        assert_eq!(
+            picture("image/png", png(1206, 2622)).size(),
+            Some((1206, 2622))
+        );
     }
 
     #[test]
@@ -131,9 +139,15 @@ pub(crate) mod tests {
     #[test]
     fn anything_else_has_no_size() {
         assert_eq!(picture("image/jpeg", Vec::new()).size(), None);
-        assert_eq!(picture("image/jpeg", b"not a picture".to_vec()).size(), None);
+        assert_eq!(
+            picture("image/jpeg", b"not a picture".to_vec()).size(),
+            None
+        );
         // Cut off before the frame, or with a segment that runs past the end.
-        assert_eq!(picture("image/jpeg", jpeg(456, 972)[..20].to_vec()).size(), None);
+        assert_eq!(
+            picture("image/jpeg", jpeg(456, 972)[..20].to_vec()).size(),
+            None
+        );
         assert_eq!(
             picture("image/jpeg", vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF]).size(),
             None

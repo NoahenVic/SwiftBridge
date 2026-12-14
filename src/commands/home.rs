@@ -36,7 +36,10 @@ const NAME_WIDTH: usize = 22;
 enum Action {
     /// Opens the list of builds.
     Builds,
-    Build { release: bool, ipa: bool },
+    Build {
+        release: bool,
+        ipa: bool,
+    },
     /// Choose how to sign before starting a build or fetching the helper.
     InstallOptions,
     Install(Signing),
@@ -159,7 +162,10 @@ pub fn run() -> Result<()> {
                 Ok(Mood::Calm)
             }
             Action::Device => {
-                let current = app.as_ref().map(|app| app.device.as_str()).unwrap_or_default();
+                let current = app
+                    .as_ref()
+                    .map(|app| app.device.as_str())
+                    .unwrap_or_default();
                 choose_device(&dir, current).map(|_| Mood::Calm)
             }
             Action::OpenApp(app_dir) => open_app(&app_dir).map(|_| Mood::Calm),
@@ -179,9 +185,11 @@ pub fn run() -> Result<()> {
             }),
             Action::Quit => break,
             // These only open or leave a list, which has happened by now.
-            Action::Builds | Action::Simulators | Action::InstallOptions | Action::Apps | Action::Back => {
-                Ok(Mood::Calm)
-            }
+            Action::Builds
+            | Action::Simulators
+            | Action::InstallOptions
+            | Action::Apps
+            | Action::Back => Ok(Mood::Calm),
         };
         mood = match outcome {
             Ok(mood) => mood,
@@ -197,7 +205,11 @@ pub fn run() -> Result<()> {
     if ended_in != started_in {
         // The session moved into an app's folder; the terminal did not.
         let shown = ended_in.strip_prefix(&started_in).unwrap_or(&ended_in);
-        let lead = if created { "Your new app is in" } else { "You were working in" };
+        let lead = if created {
+            "Your new app is in"
+        } else {
+            "You were working in"
+        };
         ui::hint(format!("{lead} {}", shown.display()));
     }
     ui::hint("Bye.");
@@ -237,17 +249,26 @@ fn main_menu(
         ));
         items.push(item(
             "Simulator",
-            format!("Use {name} live in your browser · {}", device::plainly(device)),
+            format!(
+                "Use {name} live in your browser · {}",
+                device::plainly(device)
+            ),
             Action::Simulators,
         ));
         // Always there for an app, so it is found before the first .ipa
         // exists. Without one, the build that makes it comes first.
         let about = match ipa {
-            Some((number, _)) => format!("Sign the .ipa from build #{number} and install it over USB"),
+            Some((number, _)) => {
+                format!("Sign the .ipa from build #{number} and install it over USB")
+            }
             None => format!("Build {name} for your iPhone, then put it on over USB"),
         };
         items.push(item("Install on iPhone", about, Action::InstallOptions));
-        items.push(item("Publish", "TestFlight and App Store review", Action::Publish));
+        items.push(item(
+            "Publish",
+            "TestFlight and App Store review",
+            Action::Publish,
+        ));
     }
     let apps = match (app.is_some(), others.is_empty()) {
         (true, true) => "Create another app, or open one from another folder".to_string(),
@@ -281,17 +302,26 @@ fn build_menu(dir: &Path, app: &Project) -> Menu {
         item(
             "Debug",
             "The everyday build: run it in a simulator and get a screenshot",
-            Action::Build { release: false, ipa: false },
+            Action::Build {
+                release: false,
+                ipa: false,
+            },
         ),
         item(
             "Release",
             "The same, with the Release configuration",
-            Action::Build { release: true, ipa: false },
+            Action::Build {
+                release: true,
+                ipa: false,
+            },
         ),
         item(
             "For your iPhone",
             "The Release build as an unsigned .ipa as well, to sideload",
-            Action::Build { release: true, ipa: true },
+            Action::Build {
+                release: true,
+                ipa: true,
+            },
         ),
     ];
     if let Some((number, path)) = last_screenshot(dir) {
@@ -310,7 +340,8 @@ fn build_menu(dir: &Path, app: &Project) -> Menu {
 }
 
 fn install_menu() -> Menu {
-    let mut items: Vec<_> = install::METHODS.into_iter()
+    let mut items: Vec<_> = install::METHODS
+        .into_iter()
         .map(|(method, name, about)| item(name, about, Action::Install(method)))
         .collect();
     items.push(item("Back", "", Action::Back));
@@ -330,7 +361,11 @@ fn simulator_menu(app: &Project) -> Menu {
                 format!("Use {} in your browser (prototype)", app.name),
                 Action::Live,
             ),
-            item("Choose device", device::describe(&app.device), Action::Device),
+            item(
+                "Choose device",
+                device::describe(&app.device),
+                Action::Device,
+            ),
             item("Back", "", Action::Back),
         ],
         inner: true,
@@ -341,7 +376,13 @@ fn apps_menu(here: &Path, others: &[KnownApp]) -> Menu {
     let mut items: Vec<Item> = others
         .iter()
         .take(APPS_LISTED)
-        .map(|app| item(app.name.clone(), short_path(&app.dir, here), Action::OpenApp(app.dir.clone())))
+        .map(|app| {
+            item(
+                app.name.clone(),
+                short_path(&app.dir, here),
+                Action::OpenApp(app.dir.clone()),
+            )
+        })
         .collect();
     let find = item(
         "In another folder…",
@@ -440,7 +481,10 @@ fn choose(
 
         // The wordmark is revealed as the mascot flies in, once per session.
         let reveal = mascot::ease(*seen / mascot::FLY_IN_SECONDS);
-        region.paint(&[], &screen(actor, reveal, status, &menu, selected, columns));
+        region.paint(
+            &[],
+            &screen(actor, reveal, status, &menu, selected, columns),
+        );
 
         if !event::poll(Duration::from_millis(40)).context("cannot read keys")? {
             continue;
@@ -623,7 +667,10 @@ fn choose_device(dir: &Path, current: &str) -> Result<()> {
     match device::choose(current)? {
         Some(chosen) => {
             device::set(dir, &chosen)?;
-            ui::ok(format!("Runs on {}", style(device::plainly(&chosen)).bold()));
+            ui::ok(format!(
+                "Runs on {}",
+                style(device::plainly(&chosen)).bold()
+            ));
         }
         None => ui::hint("Nothing changed."),
     }
@@ -659,10 +706,7 @@ fn describe(dir: &Path) -> (Option<Project>, String) {
             };
             (Some(project), line)
         }
-        Err(err) => (
-            None,
-            format!("  {} {err:#}", style("!").yellow().bold()),
-        ),
+        Err(err) => (None, format!("  {} {err:#}", style("!").yellow().bold())),
     }
 }
 
@@ -706,7 +750,15 @@ mod tests {
         let with_app = main_menu(Some(&app()), None, &[], None);
         assert_eq!(
             names(&with_app),
-            ["Build", "Simulator", "Install on iPhone", "Publish", "Manage apps", "Check setup", "Quit"]
+            [
+                "Build",
+                "Simulator",
+                "Install on iPhone",
+                "Publish",
+                "Manage apps",
+                "Check setup",
+                "Quit"
+            ]
         );
         assert!(!with_app.inner);
 
@@ -718,7 +770,10 @@ mod tests {
         // A newer version gets a line of its own, and only then.
         let newer = Version::parse("99.0.0").unwrap();
         let with_news = main_menu(None, None, &[], Some(&newer));
-        assert_eq!(names(&with_news), ["Manage apps", "Update", "Check setup", "Quit"]);
+        assert_eq!(
+            names(&with_news),
+            ["Manage apps", "Update", "Check setup", "Quit"]
+        );
         assert!(with_news.items[1].about.contains("99.0.0"));
     }
 
@@ -730,16 +785,28 @@ mod tests {
         assert!(before.items[2].about.contains("Build Demo for your iPhone"));
 
         // With one, it is that .ipa that goes on the phone.
-        let ipa = (4, PathBuf::from("/apps/Demo/.swiftbridge/builds/4/Demo.ipa"));
+        let ipa = (
+            4,
+            PathBuf::from("/apps/Demo/.swiftbridge/builds/4/Demo.ipa"),
+        );
         let after = main_menu(Some(&app()), Some(&ipa), &[], None);
         assert!(matches!(after.items[2].action, Action::InstallOptions));
         assert!(after.items[2].about.contains("build #4"));
         let menu = install_menu();
-        assert_eq!(names(&menu), ["Automatic signing", "Manual signing", "Back"]);
+        assert_eq!(
+            names(&menu),
+            ["Automatic signing", "Manual signing", "Back"]
+        );
         assert!(menu.inner);
-        assert!(matches!(menu.items[0].action, Action::Install(Signing::Automatic)));
+        assert!(matches!(
+            menu.items[0].action,
+            Action::Install(Signing::Automatic)
+        ));
         assert!(menu.items[0].about.contains("Recommended"));
-        assert!(matches!(menu.items[1].action, Action::Install(Signing::Manual)));
+        assert!(matches!(
+            menu.items[1].action,
+            Action::Install(Signing::Manual)
+        ));
         assert!(menu.items[1].about.contains("Advanced"));
         assert!(matches!(menu.items[2].action, Action::Back));
     }
@@ -754,12 +821,27 @@ mod tests {
         ];
         for menu in &menus {
             assert!(menu.inner);
-            assert!(matches!(menu.items.last().map(|item| &item.action), Some(Action::Back)));
+            assert!(matches!(
+                menu.items.last().map(|item| &item.action),
+                Some(Action::Back)
+            ));
         }
-        assert_eq!(names(&menus[0]), ["Debug", "Release", "For your iPhone", "Back"]);
-        assert_eq!(names(&menus[1]), ["Open live simulator", "Choose device", "Back"]);
-        assert_eq!(names(&menus[2]), ["Notes", "In another folder…", "New app…", "Back"]);
-        assert_eq!(names(&apps_menu(here, &[])), ["New app…", "In another folder…", "Back"]);
+        assert_eq!(
+            names(&menus[0]),
+            ["Debug", "Release", "For your iPhone", "Back"]
+        );
+        assert_eq!(
+            names(&menus[1]),
+            ["Open live simulator", "Choose device", "Back"]
+        );
+        assert_eq!(
+            names(&menus[2]),
+            ["Notes", "In another folder…", "New app…", "Back"]
+        );
+        assert_eq!(
+            names(&apps_menu(here, &[])),
+            ["New app…", "In another folder…", "Back"]
+        );
     }
 
     #[test]
@@ -769,7 +851,10 @@ mod tests {
         assert_eq!(menu.items.len(), APPS_LISTED + 3);
 
         let long = [item("AVeryLongAppNameThatGoesOnAndOn", "", Action::Back)];
-        assert_eq!(name_width(&long), "AVeryLongAppNameThatGoesOnAndOn".len() + 2);
+        assert_eq!(
+            name_width(&long),
+            "AVeryLongAppNameThatGoesOnAndOn".len() + 2
+        );
         assert_eq!(name_width(&[item("Build", "", Action::Back)]), NAME_WIDTH);
     }
 

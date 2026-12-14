@@ -74,7 +74,10 @@ impl Job {
 
     /// Every line printed so far, without colours or blank lines.
     pub fn lines(&self) -> Vec<String> {
-        self.lines.lock().map(|lines| lines.clone()).unwrap_or_default()
+        self.lines
+            .lock()
+            .map(|lines| lines.clone())
+            .unwrap_or_default()
     }
 
     /// Whether the command succeeded, or `None` while it is still running.
@@ -114,10 +117,16 @@ impl Job {
 }
 
 /// Reads a pipe to its end on a thread of its own, keeping each line.
-fn collect(pipe: impl Read + Send + 'static, lines: &Arc<Mutex<Vec<String>>>) -> thread::JoinHandle<()> {
+fn collect(
+    pipe: impl Read + Send + 'static,
+    lines: &Arc<Mutex<Vec<String>>>,
+) -> thread::JoinHandle<()> {
     let lines = Arc::clone(lines);
     thread::spawn(move || {
-        for line in BufReader::new(pipe).split(b'\n').map_while(|line| line.ok()) {
+        for line in BufReader::new(pipe)
+            .split(b'\n')
+            .map_while(|line| line.ok())
+        {
             let line = clean(&String::from_utf8_lossy(&line));
             if !line.trim().is_empty() {
                 if let Ok(mut lines) = lines.lock() {
@@ -157,8 +166,14 @@ mod tests {
 
     #[test]
     fn colour_codes_are_taken_out_of_a_line() {
-        assert_eq!(clean("  \u{1b}[32m\u{1b}[1m✓\u{1b}[0m Source synced  \r"), "  ✓ Source synced");
-        assert_eq!(clean("\u{1b}[38;2;0;110;240m◆\u{1b}[0m swiftbridge"), "◆ swiftbridge");
+        assert_eq!(
+            clean("  \u{1b}[32m\u{1b}[1m✓\u{1b}[0m Source synced  \r"),
+            "  ✓ Source synced"
+        );
+        assert_eq!(
+            clean("\u{1b}[38;2;0;110;240m◆\u{1b}[0m swiftbridge"),
+            "◆ swiftbridge"
+        );
         assert_eq!(clean("\u{1b}[?25lplain"), "plain");
         assert_eq!(clean("nothing to remove"), "nothing to remove");
     }
@@ -172,7 +187,10 @@ mod tests {
         let job = Job::start(&program, &dir, &["--list".to_string()]).unwrap();
         assert_eq!(job.wait(Duration::from_secs(60)), Some(true));
         assert!(!job.running());
-        assert!(job.lines().iter().any(|line| line.contains("a_command_is_run_and_its_output_kept")));
+        assert!(job
+            .lines()
+            .iter()
+            .any(|line| line.contains("a_command_is_run_and_its_output_kept")));
     }
 
     #[test]

@@ -44,7 +44,11 @@ pub fn run(args: DeviceArgs) -> Result<()> {
         return Ok(());
     };
     set(&dir, &device)?;
-    ui::ok(format!("{} now runs on {}", cfg.app.name, style(plainly(&device)).bold()));
+    ui::ok(format!(
+        "{} now runs on {}",
+        cfg.app.name,
+        style(plainly(&device)).bold()
+    ));
     println!();
     Ok(())
 }
@@ -166,7 +170,8 @@ pub fn set(dir: &Path, device: &str) -> Result<()> {
         }
     }
     let path = dir.join(config::FILE);
-    let before = fs::read_to_string(&path).with_context(|| format!("cannot read {}", config::FILE))?;
+    let before =
+        fs::read_to_string(&path).with_context(|| format!("cannot read {}", config::FILE))?;
     let after = with_device(&before, device);
     if after == before {
         return Ok(());
@@ -175,7 +180,9 @@ pub fn set(dir: &Path, device: &str) -> Result<()> {
 
     // The file is edited as text, to keep its comments. If that somehow left
     // it unreadable, put it back rather than leave a broken project.
-    let kept = Config::load(dir).map(|cfg| cfg.build.device == device).unwrap_or(false);
+    let kept = Config::load(dir)
+        .map(|cfg| cfg.build.device == device)
+        .unwrap_or(false);
     if !kept {
         let _ = fs::write(&path, &before);
         bail!("could not save the simulator in {}", config::FILE);
@@ -249,7 +256,10 @@ pub fn mismatch(wanted: &str, used: Option<&str>) -> Option<String> {
 /// A line to show when the name is not one the Mac listed, or `None` when
 /// there is nothing to say: the Mac has not listed any yet, or it has this one.
 pub fn unknown_to_mac(device: &str, known: &[String]) -> Option<String> {
-    if device.is_empty() || known.is_empty() || known.iter().any(|name| name.eq_ignore_ascii_case(device)) {
+    if device.is_empty()
+        || known.is_empty()
+        || known.iter().any(|name| name.eq_ignore_ascii_case(device))
+    {
         return None;
     }
     if device.eq_ignore_ascii_case(DUO) {
@@ -303,7 +313,10 @@ mod tests {
     fn windows_line_endings_are_kept() {
         let text = "[app]\r\nname = \"Demo\"\r\n\r\n[build]\r\ndevice = \"\"\r\n";
         let chosen = with_device(text, "iPhone 17");
-        assert_eq!(chosen, "[app]\r\nname = \"Demo\"\r\n\r\n[build]\r\ndevice = \"iPhone 17\"\r\n");
+        assert_eq!(
+            chosen,
+            "[app]\r\nname = \"Demo\"\r\n\r\n[build]\r\ndevice = \"iPhone 17\"\r\n"
+        );
     }
 
     #[test]
@@ -312,12 +325,17 @@ mod tests {
         assert_eq!(mismatch("iPhone 17 Pro", Some("iPhone 17 Pro")), None);
         assert_eq!(mismatch("iPhone duo", Some("iPhone Duo")), None);
         assert_eq!(mismatch("iPhone 17 Pro", None), None);
-        assert!(mismatch("iPhone 12", Some("iPhone 17 Pro")).unwrap().contains("iPhone 12"));
+        assert!(mismatch("iPhone 12", Some("iPhone 17 Pro"))
+            .unwrap()
+            .contains("iPhone 12"));
     }
 
     #[test]
     fn a_name_the_mac_never_listed_is_flagged_when_it_has_listed_any() {
-        let known = ["iPhone 17 Pro".to_string(), "iPad Pro 13-inch (M5)".to_string()];
+        let known = [
+            "iPhone 17 Pro".to_string(),
+            "iPad Pro 13-inch (M5)".to_string(),
+        ];
         assert_eq!(unknown_to_mac("", &known), None);
         assert_eq!(unknown_to_mac("iPhone 17 Pro", &known), None);
         assert_eq!(unknown_to_mac("iPad Pro 13-inch (M5)", &known), None);

@@ -10,7 +10,9 @@ fn python() -> Option<&'static str> {
         Command::new(name)
             .arg("--version")
             .output()
-            .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("Python 3"))
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("Python 3")
+            })
     })
 }
 

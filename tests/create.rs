@@ -6,7 +6,8 @@ use std::process::Command;
 
 /// A folder of this test's own, empty at the start.
 fn workspace(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("swiftbridge-create-{name}-{}", std::process::id()));
+    let folder =
+        std::env::temp_dir().join(format!("swiftbridge-create-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
     folder
@@ -87,7 +88,10 @@ fn a_template_that_does_not_exist_is_refused() {
     let folder = workspace("unknown");
     let (succeeded, printed) = create(&folder, &["Plain", "--template", "flutter"]);
     assert!(!succeeded, "{printed}");
-    assert!(printed.contains("swiftui") && printed.contains("demo"), "{printed}");
+    assert!(
+        printed.contains("swiftui") && printed.contains("demo"),
+        "{printed}"
+    );
     assert!(!folder.join("Plain").exists());
 
     let _ = fs::remove_dir_all(&folder);

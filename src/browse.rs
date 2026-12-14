@@ -36,7 +36,10 @@ pub fn folder(start: &Path, accept: &str) -> Result<Option<PathBuf>> {
                 }
                 for sub in subfolders(dir) {
                     let name = sub.file_name().unwrap_or_default().to_string_lossy();
-                    rows.push((format!("{name}{}", std::path::MAIN_SEPARATOR), Row::Into(sub)));
+                    rows.push((
+                        format!("{name}{}", std::path::MAIN_SEPARATOR),
+                        Row::Into(sub),
+                    ));
                 }
                 rows.push(("New folder…".to_string(), Row::Make));
             }
@@ -97,7 +100,12 @@ fn subfolders(dir: &Path) -> Vec<PathBuf> {
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with(['.', '$']))
         .map(|entry| entry.path())
         .collect();
-    found.sort_by_key(|path| path.file_name().unwrap_or_default().to_string_lossy().to_lowercase());
+    found.sort_by_key(|path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    });
     found
 }
 
@@ -167,7 +175,11 @@ fn typed_folder(base: &Path) -> Result<Option<PathBuf>> {
 pub fn resolve(typed: &str, base: &Path) -> PathBuf {
     let text = typed.trim().trim_matches('"').trim_matches('\'').trim();
     // Windows takes either slash; one kind reads better when it is shown.
-    let text = if cfg!(windows) { text.replace('/', "\\") } else { text.to_string() };
+    let text = if cfg!(windows) {
+        text.replace('/', "\\")
+    } else {
+        text.to_string()
+    };
     let text = text.as_str();
     let home = || {
         std::env::var_os("USERPROFILE")
@@ -196,11 +208,19 @@ mod tests {
 
     #[test]
     fn a_typed_path_becomes_a_full_one() {
-        let base = if cfg!(windows) { Path::new("C:\\work") } else { Path::new("/work") };
+        let base = if cfg!(windows) {
+            Path::new("C:\\work")
+        } else {
+            Path::new("/work")
+        };
         assert_eq!(resolve("  apps  ", base), base.join("apps"));
         assert_eq!(resolve("\"apps\"", base), base.join("apps"));
 
-        let full = if cfg!(windows) { "D:\\projects" } else { "/projects" };
+        let full = if cfg!(windows) {
+            "D:\\projects"
+        } else {
+            "/projects"
+        };
         assert_eq!(resolve(full, base), PathBuf::from(full));
 
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
@@ -212,7 +232,8 @@ mod tests {
 
     #[test]
     fn hidden_folders_are_not_offered() {
-        let dir = std::env::temp_dir().join(format!("swiftbridge-test-browse-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("swiftbridge-test-browse-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for name in ["beta", "Alpha", ".git", "$Recycle"] {
             fs::create_dir_all(dir.join(name)).unwrap();

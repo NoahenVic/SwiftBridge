@@ -145,7 +145,12 @@ pub fn list() -> Value {
     let x = |what: &str| json!({ "type": "number", "description": format!("{what}, in pixels from the left edge of the newest screenshot.") });
     let y = |what: &str| json!({ "type": "number", "description": format!("{what}, in pixels from the top edge of the newest screenshot.") });
 
-    let tool = |name: &str, title: &str, description: &str, properties: Value, required: &[&str], read_only: bool| {
+    let tool = |name: &str,
+                title: &str,
+                description: &str,
+                properties: Value,
+                required: &[&str],
+                read_only: bool| {
         json!({
             "name": name,
             "title": title,
@@ -341,7 +346,10 @@ pub fn has(name: &str) -> bool {
 }
 
 fn text<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
-    args[name].as_str().map(str::trim).filter(|text| !text.is_empty())
+    args[name]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 fn flag(args: &Value, name: &str, default: bool) -> bool {
@@ -361,7 +369,9 @@ fn wait(args: &Value) -> Duration {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What a command printed, as one text without the terminal's indentation.
@@ -391,7 +401,10 @@ fn advice(lines: &[String]) -> &'static str {
     if lines.iter().any(|line| line.contains("not on GitHub yet")) {
         "\n\nThis project has no GitHub repository yet. Ask the user whether a private one may be \
          created for it, then call this again with create_repository set to true."
-    } else if lines.iter().any(|line| line.contains("not signed in to GitHub")) {
+    } else if lines
+        .iter()
+        .any(|line| line.contains("not signed in to GitHub"))
+    {
         "\n\nThe user has to sign in themselves: ask them to run `gh auth login` in a terminal."
     } else {
         ""
@@ -462,7 +475,12 @@ impl Tools {
         if let Some(building) = self.building().filter(|building| building.job.running()) {
             // Nobody is left to fetch the result, so the run is not kept.
             building.job.kill();
-            if let Some((slug, id)) = building.job.lines().iter().find_map(|line| build::run_in(line)) {
+            if let Some((slug, id)) = building
+                .job
+                .lines()
+                .iter()
+                .find_map(|line| build::run_in(line))
+            {
                 let _ = proc::exec("gh", &["run", "cancel", &id, "--repo", &slug], None);
             }
         }
@@ -510,7 +528,13 @@ impl Tools {
 
     /// Runs one of this program's commands to its end and answers with what
     /// it printed.
-    fn run(&self, dir: &Path, command: &[String], call: &Call, limit: Duration) -> Result<(Vec<String>, bool)> {
+    fn run(
+        &self,
+        dir: &Path,
+        command: &[String],
+        call: &Call,
+        limit: Duration,
+    ) -> Result<(Vec<String>, bool)> {
         let job = Job::start(&self.program, dir, command)?;
         follow(call, &job, limit, &|| job.running());
         match job.ended() {
@@ -524,13 +548,19 @@ impl Tools {
 
     fn doctor(&self, args: &Value, call: &Call) -> Result<Answer> {
         let dir = self.folder(args, "project")?;
-        let (lines, succeeded) = self.run(&dir, &["doctor".to_string()], call, Duration::from_secs(90))?;
+        let (lines, succeeded) =
+            self.run(&dir, &["doctor".to_string()], call, Duration::from_secs(90))?;
         let text = format!("{}{}", printed(&lines), advice(&lines));
-        Ok(if succeeded { Answer::ok(text) } else { Answer::failed(text) })
+        Ok(if succeeded {
+            Answer::ok(text)
+        } else {
+            Answer::failed(text)
+        })
     }
 
     fn create_app(&self, args: &Value, call: &Call) -> Result<Answer> {
-        let name = text(args, "name").ok_or_else(|| anyhow!("`name` is needed: the app's name."))?;
+        let name =
+            text(args, "name").ok_or_else(|| anyhow!("`name` is needed: the app's name."))?;
         config::validate_app_name(name)?;
         let folder = self.folder(args, "folder")?;
         let mut command = vec![
@@ -553,7 +583,10 @@ impl Tools {
             return Ok(Answer::failed(printed(&lines)));
         }
         // What it prints ends with commands for a person to type.
-        let made: Vec<String> = lines.into_iter().take_while(|line| line.trim() != "Next").collect();
+        let made: Vec<String> = lines
+            .into_iter()
+            .take_while(|line| line.trim() != "Next")
+            .collect();
         Ok(Answer::ok(format!(
             "{}\n\nThe app's folder is {}. Give that as `project` to the other tools.",
             printed(&made),
@@ -565,7 +598,10 @@ impl Tools {
         if let Some(building) = self.building().filter(|building| building.job.running()) {
             follow(call, &building.job, wait(args), &|| building.job.running());
             let mut answer = Self::built(&building);
-            answer.text = format!("A build was already running; this is that one.\n{}", answer.text);
+            answer.text = format!(
+                "A build was already running; this is that one.\n{}",
+                answer.text
+            );
             return Ok(answer);
         }
         let dir = self.project(args)?;
@@ -593,7 +629,9 @@ impl Tools {
 
     fn build_status(&self, args: &Value, call: &Call) -> Result<Answer> {
         let Some(building) = self.building() else {
-            return Ok(Answer::ok("No build has been started. Start one with build."));
+            return Ok(Answer::ok(
+                "No build has been started. Start one with build.",
+            ));
         };
         follow(call, &building.job, wait(args), &|| building.job.running());
         Ok(Self::built(&building))
@@ -610,8 +648,13 @@ impl Tools {
             )),
             Some(false) => Answer::failed(format!("{text}{}", advice(&lines))),
             Some(true) => {
-                let folder = build_number(&lines)
-                    .map(|number| building.dir.join(".swiftbridge").join("builds").join(number.to_string()));
+                let folder = build_number(&lines).map(|number| {
+                    building
+                        .dir
+                        .join(".swiftbridge")
+                        .join("builds")
+                        .join(number.to_string())
+                });
                 let Some(folder) = folder else {
                     return Answer::ok(text);
                 };
@@ -636,14 +679,25 @@ impl Tools {
     }
 
     fn sim_start(&self, args: &Value, call: &Call) -> Result<Answer> {
-        if let Some(session) = self.session().filter(|session| session.phase() != Phase::Ended) {
-            follow(call, session.job(), wait(args), &|| session.phase() == Phase::Starting);
+        if let Some(session) = self
+            .session()
+            .filter(|session| session.phase() != Phase::Ended)
+        {
+            follow(call, session.job(), wait(args), &|| {
+                session.phase() == Phase::Starting
+            });
             let mut answer = Self::session_state(&session, true);
-            answer.text = format!("A session is already open; this is that one.\n{}", answer.text);
+            answer.text = format!(
+                "A session is already open; this is that one.\n{}",
+                answer.text
+            );
             return Ok(answer);
         }
         let dir = self.project(args)?;
-        let minutes = args["minutes"].as_f64().unwrap_or(DEFAULT_MINUTES as f64).clamp(1.0, 30.0) as u64;
+        let minutes = args["minutes"]
+            .as_f64()
+            .unwrap_or(DEFAULT_MINUTES as f64)
+            .clamp(1.0, 30.0) as u64;
         // The app is rebuilt when sim_reload asks, not whenever a file is
         // saved, so that a rebuild never starts halfway through an edit.
         // An agent reads the screen's list, which a device takes a while to
@@ -666,15 +720,22 @@ impl Tools {
         }
         let session = Session::start(&self.program, &dir, &command)?;
         *lock(&self.session) = Some(Arc::clone(&session));
-        follow(call, session.job(), wait(args), &|| session.phase() == Phase::Starting);
+        follow(call, session.job(), wait(args), &|| {
+            session.phase() == Phase::Starting
+        });
         Ok(Self::session_state(&session, true))
     }
 
     fn sim_status(&self, args: &Value, call: &Call) -> Result<Answer> {
         let Some(session) = self.session() else {
-            return Ok(Answer::ok("No session has been started. Open one with sim_start."));
+            return Ok(Answer::ok(
+                "No session has been started. Open one with sim_start.",
+            ));
         };
-        let busy = || session.phase() == Phase::Starting || (session.phase() == Phase::Live && session.rebuilding());
+        let busy = || {
+            session.phase() == Phase::Starting
+                || (session.phase() == Phase::Live && session.rebuilding())
+        };
         let waited = busy();
         follow(call, session.job(), wait(args), &busy);
         Ok(Self::session_state(&session, waited && !busy()))
@@ -699,7 +760,10 @@ impl Tools {
 
     /// An answer with a picture of the screen as it is now.
     fn looking(session: &Session, text: String) -> Answer {
-        match session.screen().and_then(|screen| screen.look().map(|picture| (picture, screen.app_stopped()))) {
+        match session
+            .screen()
+            .and_then(|screen| screen.look().map(|picture| (picture, screen.app_stopped())))
+        {
             // The Mac says along with the picture when the app is gone from it.
             Ok((picture, true)) => Answer::ok(format!("{text}\n{APP_STOPPED}")).showing(picture),
             Ok((picture, false)) => Answer::ok(text).showing(picture),
@@ -744,13 +808,22 @@ impl Tools {
 
     fn sim_wait(&self, args: &Value, call: &Call) -> Result<Answer> {
         let session = self.open_session()?;
-        let label =
-            text(args, "label").ok_or_else(|| anyhow!("`label` is needed: the label of the element to wait for."))?;
+        let label = text(args, "label")
+            .ok_or_else(|| anyhow!("`label` is needed: the label of the element to wait for."))?;
         let gone = flag(args, "gone", false);
-        let seconds = args["seconds"].as_f64().unwrap_or(DEFAULT_WAIT_FOR).clamp(1.0, LONGEST_WAIT_FOR);
+        let seconds = args["seconds"]
+            .as_f64()
+            .unwrap_or(DEFAULT_WAIT_FOR)
+            .clamp(1.0, LONGEST_WAIT_FOR);
         let going = || session.phase() == Phase::Live && !call.cancelled.load(Ordering::Relaxed);
-        let Waited { met, after, seen, trouble } =
-            session.screen()?.wait_for(label, gone, Duration::from_secs_f64(seconds), &going);
+        let Waited {
+            met,
+            after,
+            seen,
+            trouble,
+        } = session
+            .screen()?
+            .wait_for(label, gone, Duration::from_secs_f64(seconds), &going);
         let after = ui::duration(after.as_secs());
         if !met {
             let trouble_free = trouble.is_none();
@@ -770,12 +843,18 @@ impl Tools {
                 (false, true) => "was not found",
                 (false, false) => "is not on the screen",
             };
-            return Ok(Answer::failed(format!("\"{label}\" {what} after {after}. {now}")));
+            return Ok(Answer::failed(format!(
+                "\"{label}\" {what} after {after}. {now}"
+            )));
         }
         let what = match seen.as_ref().map(|seen| seen.matching(label)) {
             Some(found) if !gone => format!(
                 "\"{label}\" is on the screen, after {after}:\n{}",
-                found.iter().map(|element| element.describe()).collect::<Vec<_>>().join("\n")
+                found
+                    .iter()
+                    .map(|element| element.describe())
+                    .collect::<Vec<_>>()
+                    .join("\n")
             ),
             _ => format!("\"{label}\" is no longer on the screen, after {after}."),
         };
@@ -788,7 +867,10 @@ impl Tools {
 
     fn sim_logs(&self, args: &Value) -> Result<Answer> {
         let session = self.open_session()?;
-        let lines = args["lines"].as_f64().unwrap_or(DEFAULT_LOG_LINES).clamp(1.0, MOST_LOG_LINES) as usize;
+        let lines = args["lines"]
+            .as_f64()
+            .unwrap_or(DEFAULT_LOG_LINES)
+            .clamp(1.0, MOST_LOG_LINES) as usize;
         let log = session.screen()?.logs()?;
         Ok(Answer::ok(log.describe(lines, text(args, "containing"))))
     }
@@ -813,7 +895,12 @@ impl Tools {
                     );
                 }
                 screen.tap(element.x, element.y)?;
-                format!("Tapped {} at ({}, {}).", element.name(), element.x, element.y)
+                format!(
+                    "Tapped {} at ({}, {}).",
+                    element.name(),
+                    element.x,
+                    element.y
+                )
             }
             None if args["x"].is_null() && args["y"].is_null() => {
                 bail!("Say where to tap: `x` and `y`, or the `label` of an element.")
@@ -836,7 +923,10 @@ impl Tools {
         Ok(Self::acted(
             &session,
             args,
-            format!("Swiped from ({}, {}) to ({}, {}).", from.0, from.1, to.0, to.1),
+            format!(
+                "Swiped from ({}, {}) to ({}, {}).",
+                from.0, from.1, to.0, to.1
+            ),
         ))
     }
 
@@ -865,7 +955,11 @@ impl Tools {
                 false => err,
             })?;
         }
-        let emptied = if replace { "Emptied the field and typed" } else { "Typed" };
+        let emptied = if replace {
+            "Emptied the field and typed"
+        } else {
+            "Typed"
+        };
         let what = match length {
             0 => "Emptied the field.".to_string(),
             1 => format!("{emptied} 1 character."),
@@ -906,7 +1000,10 @@ impl Tools {
             bail!("The rebuild did not start.");
         };
         if session.rebuilding() {
-            return Ok(Answer::ok(format!("{} Call sim_status to wait for it.", report.text)));
+            return Ok(Answer::ok(format!(
+                "{} Call sim_status to wait for it.",
+                report.text
+            )));
         }
         if report.failed {
             return Ok(Answer::failed(report.text));
@@ -918,7 +1015,9 @@ impl Tools {
 
     fn sim_open_viewer(&self) -> Result<Answer> {
         self.open_session()?.open_viewer()?;
-        Ok(Answer::ok("The live simulator is open in the user's browser."))
+        Ok(Answer::ok(
+            "The live simulator is open in the user's browser.",
+        ))
     }
 
     fn sim_end(&self) -> Result<Answer> {
@@ -956,7 +1055,10 @@ mod tests {
         let mut names = Vec::new();
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            assert!(name.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{name}");
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{name}"
+            );
             assert!(tool["description"].as_str().unwrap().len() > 40, "{name}");
             assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
@@ -964,7 +1066,10 @@ mod tests {
                 assert!(schema["type"].is_string(), "{name}.{property}");
             }
             for required in tool["inputSchema"]["required"].as_array().unwrap() {
-                assert!(properties.contains_key(required.as_str().unwrap()), "{name}");
+                assert!(
+                    properties.contains_key(required.as_str().unwrap()),
+                    "{name}"
+                );
             }
             names.push(name);
         }
@@ -984,10 +1089,16 @@ mod tests {
         for tool in list().as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
             let answer = quietly(&tools, name, json!({ "project": "no-such-folder-here" }));
-            assert!(!answer.text.contains("There is no tool"), "{name}: {}", answer.text);
+            assert!(
+                !answer.text.contains("There is no tool"),
+                "{name}: {}",
+                answer.text
+            );
             assert!(!answer.text.is_empty(), "{name}");
         }
-        assert!(quietly(&tools, "sim_fly", json!({})).text.contains("There is no tool"));
+        assert!(quietly(&tools, "sim_fly", json!({}))
+            .text
+            .contains("There is no tool"));
     }
 
     #[test]
@@ -1012,7 +1123,11 @@ mod tests {
         }
         // By its label too, a tap needs a session first.
         let answer = quietly(&tools, "sim_tap", json!({ "label": "Sign in" }));
-        assert!(answer.failed && answer.text.contains("sim_start"), "{}", answer.text);
+        assert!(
+            answer.failed && answer.text.contains("sim_start"),
+            "{}",
+            answer.text
+        );
         assert!(!quietly(&tools, "sim_status", json!({})).failed);
         assert!(!quietly(&tools, "sim_end", json!({})).failed);
         assert!(!quietly(&tools, "build_status", json!({})).failed);
@@ -1020,13 +1135,18 @@ mod tests {
 
     #[test]
     fn a_folder_without_a_project_is_refused_with_advice() {
-        let home = std::env::temp_dir().join(format!("swiftbridge-mcp-test-{}", std::process::id()));
+        let home =
+            std::env::temp_dir().join(format!("swiftbridge-mcp-test-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let tools = tools(&home);
         for name in ["build", "sim_start"] {
             let answer = quietly(&tools, name, json!({}));
             assert!(answer.failed, "{name}");
-            assert!(answer.text.contains("no SwiftBridge project"), "{}", answer.text);
+            assert!(
+                answer.text.contains("no SwiftBridge project"),
+                "{}",
+                answer.text
+            );
             assert!(answer.text.contains("create_app"), "{}", answer.text);
         }
         let answer = quietly(&tools, "build", json!({ "project": "missing" }));
@@ -1046,10 +1166,15 @@ mod tests {
             .collect();
         assert_eq!(known, TEMPLATES);
 
-        let home = std::env::temp_dir().join(format!("swiftbridge-mcp-template-{}", std::process::id()));
+        let home =
+            std::env::temp_dir().join(format!("swiftbridge-mcp-template-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let tools = tools(&home);
-        let answer = quietly(&tools, "create_app", json!({ "name": "MyApp", "template": "flutter" }));
+        let answer = quietly(
+            &tools,
+            "create_app",
+            json!({ "name": "MyApp", "template": "flutter" }),
+        );
         assert!(answer.failed);
         assert!(answer.text.contains("swiftui, demo"), "{}", answer.text);
         assert!(!home.join("MyApp").exists());
@@ -1060,9 +1185,15 @@ mod tests {
     fn the_wait_is_kept_within_its_limits() {
         assert_eq!(wait(&json!({})), Duration::from_secs(DEFAULT_WAIT));
         assert_eq!(wait(&json!({ "wait_seconds": 5 })), Duration::from_secs(5));
-        assert_eq!(wait(&json!({ "wait_seconds": 9999 })), Duration::from_secs(LONGEST_WAIT));
+        assert_eq!(
+            wait(&json!({ "wait_seconds": 9999 })),
+            Duration::from_secs(LONGEST_WAIT)
+        );
         assert_eq!(wait(&json!({ "wait_seconds": -3 })), Duration::ZERO);
-        assert_eq!(wait(&json!({ "wait_seconds": "soon" })), Duration::from_secs(DEFAULT_WAIT));
+        assert_eq!(
+            wait(&json!({ "wait_seconds": "soon" })),
+            Duration::from_secs(DEFAULT_WAIT)
+        );
     }
 
     #[test]
@@ -1079,7 +1210,10 @@ mod tests {
     #[test]
     fn output_loses_the_terminals_indentation_and_nothing_else() {
         let output = lines(&["  ✓ Source synced", "    a hint", "no indentation"]);
-        assert_eq!(printed(&output), "✓ Source synced\n  a hint\nno indentation");
+        assert_eq!(
+            printed(&output),
+            "✓ Source synced\n  a hint\nno indentation"
+        );
     }
 
     #[test]
@@ -1097,7 +1231,9 @@ mod tests {
             data: super::super::picture::tests::jpeg(456, 972),
         };
         let answer = Answer::ok("Tapped at (10, 20).").showing(picture);
-        assert!(answer.text.starts_with("Tapped at (10, 20).\nThe screenshot is 456 by 972 pixels."));
+        assert!(answer
+            .text
+            .starts_with("Tapped at (10, 20).\nThe screenshot is 456 by 972 pixels."));
         assert!(answer.picture.is_some() && !answer.failed);
     }
 }

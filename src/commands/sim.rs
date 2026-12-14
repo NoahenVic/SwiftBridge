@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 mod launch;
+#[cfg(test)]
+mod relay_test;
 mod resume;
 #[cfg(test)]
 mod watch_tests;
@@ -1342,6 +1344,8 @@ impl Remote {
         use tungstenite::client::IntoClientRequest;
 
         let address = format!("{}{path}", self.base.replacen("https://", "wss://", 1));
+        #[cfg(test)]
+        let address = address.replacen("http://127.0.0.1:", "ws://127.0.0.1:", 1);
         let mut request = address
             .into_client_request()
             .context("the session's address is not valid")?;

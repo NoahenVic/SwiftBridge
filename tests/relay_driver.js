@@ -1,0 +1,136 @@
+// Real browser, HTTP, WebSockets and codecs. Only the Mac's display, input
+// helper and build are synthetic. This script runs in the optional test page.
+(() => {
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  async function until(check, message, limit = 6500) {
+    const end = performance.now() + limit;
+    while (performance.now() < end) {
+      if (await check()) return;
+      await wait(20);
+    }
+    throw Error(message);
+  }
+  async function fixture(command = {}) {
+    const reply = await fetch("fixture", { method: "POST", body: JSON.stringify(command) });
+    assert(reply.ok, "fixture did not answer");
+    return reply.json();
+  }
+  const fail = error => fixture({ result: { ok: false, error: String(error), stack: error?.stack } })
+    .catch(() => {}); // The harness times out if the relay itself is down.
+  window.addEventListener("error", event => fail(event.error || event.message));
+  window.addEventListener("unhandledrejection", event => fail(event.reason));
+
+  // Generate independently decodable clips once. Play back on the agent's
+  // clock so the browser is not also encoding during the motion measurement.
+  async function clip(name, count) {
+    const wide = name.endsWith("-wide");
+    const canvas = document.createElement("canvas");
+    canvas.width = wide ? 720 : 480;
+    canvas.height = wide ? 480 : 720;
+    const { width, height } = canvas;
+    const ctx = canvas.getContext("2d");
+    const output = [];
+    const encoder = new VideoEncoder({ error: fail, output(chunk) {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      output.push(btoa(String.fromCharCode(...bytes)));
+    } });
+    encoder.configure({ codec: "avc1.42001f", width, height, bitrate: 1000000, framerate: 40,
+      latencyMode: "realtime", avc: { format: "annexb" } });
+    for (let i = 0; i < count; i++) {
+      ctx.fillStyle = name.startsWith("green") ? "lime" : name.split("-")[0];
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = wide ? "cyan" : "yellow";
+      ctx.fillRect(width * .36, height * .21, width * .28, height * .08);
+      ctx.fillStyle = "white";
+      ctx.fillRect(i * 11 % (width - 30), height * .8, 24, 24);
+      const frame = new VideoFrame(canvas, { timestamp: i * 25000 });
+      encoder.encode(frame, { keyFrame: i === 0 });
+      frame.close();
+      if (encoder.encodeQueueSize > 3) await wait(8);
+    }
+    await encoder.flush();
+    encoder.close();
+    assert(output.length === count, "incomplete synthetic clip");
+    return output;
+  }
+
+  async function check() {
+    const clips = {};
+    for (const name of ["red", "green", "blue", "red-wide", "green-wide"])
+      clips[name] = await clip(name, name === "red" ? 40 : 1);
+    const { stall } = await fixture({ clips });
+    const video = document.getElementById("video");
+    const surface = document.getElementById("surface");
+    surface.setPointerCapture = () => {}; // No physical mouse in the test.
+    const snapshot = () => window.swiftBridgeBenchmark.snapshot();
+    const sees = channel => canAct() && !video.hidden && video.getContext("2d")
+      .getImageData(video.width / 2, video.height / 2, 1, 1).data[channel] > 170;
+    function click(top = false) {
+      const box = surface.getBoundingClientRect();
+      for (const type of ["pointerdown", "pointerup"]) surface.dispatchEvent(new PointerEvent(type, {
+        pointerId: 7, button: 0, clientX: box.left + box.width / 2,
+        clientY: box.top + box.height * (top ? .05 : .5),
+      }));
+    }
+    await until(() => sees(0), "initial red frame missing");
+    click();
+    await until(() => sees(1), "tap did not turn the demo green");
+    click(true);
+    await until(() => sees(1) && video.width > video.height, "landscape frame missing");
+    click();
+    await until(() => sees(0), "landscape tap did not turn the demo red");
+    click(true);
+    await until(() => sees(0) && video.height > video.width, "portrait frame missing");
+    const keyboard = document.getElementById("keyboard");
+    keyboard.value = "café België naïef 👋🏽";
+    keyboard.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    await until(async () => (await fixture()).typed, "text did not reach the simulated helper");
+
+    await fixture({ offline: true });
+    await loadInfo();
+    await until(() => !canAct() && video.hidden, "outage did not block stale input");
+    click();
+    const saved = Date.now();
+    await wait(stall * 1000);
+    await fixture({ offline: false });
+    // The local watcher has already synced the latest edit. Exercise the
+    // real /reload route and queued build after the interruption.
+    const reload = await fetch("reload", { method: "POST", body: JSON.stringify({
+      id: "cab".repeat(8), saved_at_ms: saved, detection_ms: 10,
+    }) });
+    assert(reload.ok, "reload was rejected");
+    await loadInfo();
+    await until(() => sees(2), "did not reconnect to the blue edit");
+    await until(() => snapshot().reloads.length === 1, "edit not timed");
+    click();
+    await until(() => sees(0), "post-recovery tap did not reach the app");
+    const status = await fixture();
+    const report = structuredClone(snapshot());
+    const rotations = report.responses.filter(action => action.kind === "rotation");
+    assert(status.taps === 5 && report.responses.length === 5, "lost or duplicated a tap");
+    assert(rotations.length === 2 && rotations.every(action => action.same_socket),
+      "rotation replaced the video connection");
+    assert(report.interruptions.length === 1, "wrong interruption count");
+
+    const began = performance.now();
+    await fixture({ motion: true });
+    await until(async () => {
+      await wait(100);
+      return (await fixture()).finished;
+    }, "motion stalled", 10000);
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const duration = performance.now() - began;
+    const frames = snapshot().frames;
+    const delta = key => frames[key] - report.frames[key];
+    assert(delta("painted") > 0, "no motion reached the canvas");
+    await fixture({ result: { ok: true, stall_s: stall, inputs: status.taps, unicode: status.typed,
+      tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),
+      rotation_ms: rotations.map(action => action.click_to_paint_ms),
+      reconnect_to_edit_ms: report.interruptions[0].after_reconnection_ms,
+      motion: { sent: 240, received: delta("received"), decoded: delta("decoded"), painted: delta("painted"),
+        duration_ms: Math.round(duration), fps: Math.round(delta("painted") * 10000 / duration) / 10 } } });
+  }
+  window.addEventListener("load", () => check().catch(fail));
+})();

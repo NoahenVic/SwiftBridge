@@ -66,10 +66,17 @@ def check():
             self.end_headers()
             result.put(data)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server, \
-            tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         address = f"http://127.0.0.1:{server.server_port}{prefix}#benchmark"
+        try:
+            run_browser(address, result)
+        finally:
+            server.shutdown()
+
+
+def run_browser(address, result, timeout=45):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
         command = [browser(), "--headless=new", "--no-first-run", "--no-default-browser-check",
                    "--disable-extensions", "--disable-background-networking", "--disable-sync",
                    "--disable-component-update", "--disable-default-apps", "--disable-breakpad",
@@ -77,11 +84,10 @@ def check():
         with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             try:
-                report = result.get(timeout=45)
+                report = result.get(timeout=timeout)
             except queue.Empty:
                 raise AssertionError(f"Local viewer check timed out, browser status {process.poll()}")
             finally:
-                server.shutdown()
                 process.terminate()
                 try:
                     process.wait(timeout=5)
@@ -89,6 +95,7 @@ def check():
                     process.kill()
         print(json.dumps(report, indent=2))
         assert report.get("ok"), report
+        return report
 
 
 if __name__ == "__main__":

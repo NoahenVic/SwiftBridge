@@ -18,6 +18,27 @@ window.swiftBridgeBenchmark = (() => {
   let source = null, stream = 0, sequence = 0, highest = 0, lastSample = 0, lastCounts = { ...frames };
   let lastView = null, touch = null, outage = null, build = null;
   const changes = [];
+  const trace = new Map(), pending = new Set();
+
+  // Match a painted frame to the same encoded packet on the Mac. Each
+  // interval is taken entirely on one machine. Never subtract wall clocks
+  // on opposite sides of the tunnel.
+  async function frameDetails(action, stamp) {
+    try {
+      const reply = await fetch(location.pathname + "frame-time?us=" + stamp, { cache: "no-store" });
+      if (reply.status !== 200) return;
+      const details = await reply.json();
+      if (details.published_us !== stamp) return;
+      const { capture, press_us, release_us, queue_us, encode_us } = details;
+      action.mac = { capture, queue_ms: queue_us / 1000, encode_ms: encode_us / 1000 };
+      if (Number.isFinite(press_us) && release_us >= press_us && stamp >= release_us) {
+        action.mac.input_ms = (release_us - press_us) / 1000;
+        // Includes delivery from the Swift helper to the agent.
+        action.mac.to_capture_estimate_ms = Math.max(0, stamp - press_us - queue_us - encode_us) / 1000;
+        action.mac.to_packet_ms = (stamp - press_us) / 1000;
+      }
+    } catch { /* Older agents and ffmpeg do not provide capture timings. */ }
+  }
 
   // The middle of the demo is red, green or blue. Its marker is yellow in
   // portrait and cyan in landscape. Requiring both the marker and the
@@ -108,6 +129,14 @@ window.swiftBridgeBenchmark = (() => {
       const action = { at_ms: touch.at, kind: rotation ? "rotation" : "tap",
         from: rotation ? touch.pose : touch.color, to: rotation ? current.pose : current.color,
         click_to_paint_ms: elapsed, same_socket: same, pass: rotation ? elapsed <= 500 && same : elapsed < 200 };
+      const times = trace.get(stamp);
+      if (times && Number.isFinite(times.decoded)) {
+        action.decode_ms = times.decoded - times.received;
+        action.wait_for_paint_ms = now - times.decoded;
+      }
+      const details = frameDetails(action, stamp);
+      pending.add(details);
+      details.finally(() => pending.delete(details));
       report.responses.push(action);
       if (!rotation && report.startup.command_to_response_ms === undefined) {
         const times = info?.startup;
@@ -146,7 +175,8 @@ window.swiftBridgeBenchmark = (() => {
 
   const save = document.getElementById("benchmark");
   save.hidden = false;
-  save.addEventListener("click", () => {
+  save.addEventListener("click", async () => {
+    await Promise.all([...pending]);
     const file = new Blob([JSON.stringify(snapshot(), null, 2)], { type: "application/json" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(file);
@@ -161,14 +191,20 @@ window.swiftBridgeBenchmark = (() => {
       if (source !== socket) { stream++; source = socket; }
       sequence = Number.isSafeInteger(first) ? first : 0;
     },
-    received() {
+    received(stamp) {
+      trace.set(stamp, { received: clock() });
+      if (trace.size > 256) trace.delete(trace.keys().next().value);
       frames.received++;
       if (sequence) {
         if (highest && sequence > highest + 1) frames.missed_before_browser += sequence - highest - 1;
         highest = Math.max(sequence++, highest);
       }
     },
-    decoded() { frames.decoded++; },
+    decoded(stamp) {
+      const entry = trace.get(stamp);
+      if (entry) entry.decoded = clock();
+      frames.decoded++;
+    },
     click() { touch = lastView && { ...lastView, stream, at: clock() }; },
     cancel() { touch = null; },
     connection(lost) {

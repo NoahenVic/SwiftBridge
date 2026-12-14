@@ -171,6 +171,9 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
     private var encoder: VTCompressionSession?
     private var pending = 0
     private var latest: CMSampleBuffer?
+    private var arrived: UInt64 = 0
+    private var captures: UInt64 = 0
+    private let timed = CommandLine.arguments.contains("--timings")
 
     init(rate: Int, edge: Int) {
         self.rate = rate
@@ -246,14 +249,16 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
         // A final old frame can arrive while the stream changes dimensions.
         guard CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height
         else { return }
+        arrived = DispatchTime.now().uptimeNanoseconds
+        captures += 1
         latest = sample
         encodeLatest()
     }
 
     private var sent = 0
 
-    func writeFrame(_ data: Data) {
-        let header = "\(Int(frame.minX)) \(Int(frame.minY)) \(Int(frame.width)) \(Int(frame.height)) \(data.count)\n"
+    func writeFrame(_ data: Data, timing: String = "") {
+        let header = "\(Int(frame.minX)) \(Int(frame.minY)) \(Int(frame.width)) \(Int(frame.height)) \(data.count)\(timing)\n"
         FileHandle.standardOutput.write(Data(header.utf8))
         if !data.isEmpty {
             FileHandle.standardOutput.write(data)
@@ -266,16 +271,23 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
               let session = encoder else { return }
         latest = nil
         pending += 1
+        let capture = captures
+        let started = DispatchTime.now().uptimeNanoseconds
+        let queued = (started - arrived) / 1_000
         let result = VTCompressionSessionEncodeFrame(
             session, imageBuffer: image, presentationTimeStamp: sample.presentationTimeStamp,
             duration: .invalid, frameProperties: nil, infoFlagsOut: nil
         ) { [weak self] status, flags, encoded in
             guard let self else { return }
+            let elapsed = (DispatchTime.now().uptimeNanoseconds - started) / 1_000
             self.queue.async {
                 guard self.encoder === session else { return }
                 self.pending -= 1
                 guard status == noErr else { fail("H.264 encoding failed (\(status))") }
-                if let encoded { self.writeFrame(annexB(encoded)) }
+                if let encoded {
+                    let timing = self.timed ? " \(capture) \(queued) \(elapsed)" : ""
+                    self.writeFrame(annexB(encoded), timing: timing)
+                }
                 self.encodeLatest()
             }
         }
@@ -297,7 +309,10 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
         // two equal sizes so an animated resize doesn't create many encoders.
         var previous = rect
         while getppid() != 1 {
-            try await Task.sleep(nanoseconds: 150_000_000)
+            // Poll one window. Once it starts resizing, confirm the new
+            // dimensions promptly without creating encoders for every step
+            // of the animation. The Duo can rotate without resizing at all.
+            try await Task.sleep(nanoseconds: previous.size == rect.size ? 80_000_000 : 24_000_000)
             let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID) as? [[String: Any]]
             guard let raw = info?.first?[kCGWindowBounds as String],
                   let next = CGRect(dictionaryRepresentation: raw as! CFDictionary),
@@ -334,6 +349,7 @@ func bringForward() {
     // On a busy Mac, enumerating every window can take seconds. Device
     // Hub normally stays in front for the whole session.
     if deviceHub, front?.bundleIdentifier == "com.apple.dt.Devices" { return }
+    if let known, front?.processIdentifier == known.process { return }
     if known == nil || Date().timeIntervalSince(known!.at) > 2 {
         guard let window = deviceWindow() else { return }
         known = (window.process, Date())
@@ -676,7 +692,7 @@ func isLit(_ path: String) -> Bool {
 ///
 /// Elements come in the order they are met, each with how deep it lies, and
 /// with positions in points on the Mac's screen, as the mouse uses them.
-func screenElements() -> [String: Any]? {
+func screenElements(hostOnly: Bool = false) -> [String: Any]? {
     guard let (app, root) = accessibleWindow() else { return nil }
 
     let names = [
@@ -777,6 +793,9 @@ func screenElements() -> [String: Any]? {
             cut = true
             return
         }
+        // Looking up Rotate should not start an expensive accessibility
+        // inventory of an app on a newly booted device.
+        if hostOnly && axText(axValue(element, "AXSubrole")) == deviceScreen { return }
         let values = axValues(element, names)
         let frame = axFrame(values[8], values[9])
         let known = mark(values, frame)
@@ -890,12 +909,13 @@ case "pose":
     selectPose(arguments[2])
 case "lit":
     guard arguments.count == 3, isLit(arguments[2]) else { fail("display is black or unreadable") }
-case "elements":
-    guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
+case "elements", "toolbar":
+    guard let seen = screenElements(hostOnly: command == "toolbar")
+    else { fail("the Simulator has no window on screen") }
     guard JSONSerialization.isValidJSONObject(seen),
           let data = try? JSONSerialization.data(withJSONObject: seen)
     else { fail("what is on the screen could not be written down") }
     FileHandle.standardOutput.write(data)
 default:
-    fail("usage: sim_screen check | display | window | serve | pose | lit | elements")
+    fail("usage: sim_screen check | display | window | serve | pose | lit | elements | toolbar")
 }

@@ -72,3 +72,21 @@ rotation at most 500 ms, taps below 200 ms and sustained video at 30 fps
 or higher. Report each device separately, including failed attempts.
 The manual [Xcode check](../.github/workflows/xcode-27.yml) helps isolate
 the Mac's part of these delays. Its times exclude the tunnel and browser.
+
+## Reading the frame timings
+
+The report matches a browser frame to its H.264 timestamp on the Mac.
+The window helper measures time waiting for the encoder and time inside
+VideoToolbox. `to_capture_estimate_ms` subtracts those durations from
+input-to-packet time and includes the short handoff from the helper to the
+agent. It estimates when the first matching frame reached the capture
+callback. `input_ms` includes how long the button was held. Browser
+`decode_ms` and `wait_for_paint_ms` use the browser's own clock. Each
+component is part of the end-to-end delay. Avoid adding overlapping times.
+
+When ffmpeg provides fallback video or the matching frame has aged out of
+the last 512 samples, the Mac breakdown can be missing. Click-to-paint
+still works on H.264. A JPEG-only browser cannot measure the demo. Count a
+gap before a new keyframe in `missed_before_browser` separately from
+`received_without_paint`. The latter includes dependency frames decoded
+to recover the current picture.

@@ -54,6 +54,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
         &[
+            "cc004806bea972b91211a0500fe5ecddda803a17a9a77852cf075fed79f01ea0",
             "2b72a33756f200c16d574ea398bea615e563af1a2069ae34ee7bad9202f077bc",
             "3008372b7fe75e8c8eb4f13e731c923064581a3a77e94285ad70243a731f2a21",
             "0feb3110379903608512ec8efb52965ba62cd2450fa1d7c17b61f4b30edd2162",
@@ -69,6 +70,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_screen.swift",
         include_str!("../../templates/sim_screen.swift"),
         &[
+            "11fbec599632808aa43f17a5fc18690d9a16f76ca0acc8025b6c96e079cb3b17",
             "1fa6b94e664acfe53596abc4130fbfb11fbc796fb5a51d8a4ca73fb8c0f04b9b",
             "aba6192f60db5916de8e5a402020a3b556bc2870088589cf951e4e2eb59ab0c4",
             "cb9d01548e472a22aa51f53e48372f8d6d6cb6c61b7a75f3518da0d3f6647e43",
@@ -1424,6 +1426,15 @@ fn handle(mut request: Request, viewer: &Viewer) {
         }
         (Method::Get, "input") => return relay_input(request, viewer),
         (Method::Get, "info") => viewer.info(),
+        (Method::Get, "frame-time") => {
+            let Some(stamp) = query
+                .strip_prefix("us=")
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                return not_found(request);
+            };
+            viewer.remote.get(&format!("/frame-time?us={stamp}"))
+        }
         (Method::Get, "elements") => viewer.remote.get("/elements"),
         (Method::Get, "logs") => viewer.remote.get("/logs"),
         (Method::Get, "frame") => {
@@ -1904,7 +1915,10 @@ mod tests {
         // device's screen out of it by the name macOS gives that part, and
         // serves the result at the address the viewer passes on.
         let (agent, helper) = (SESSION_FILES[1].1, SESSION_FILES[2].1);
-        assert!(helper.contains(r#"case "elements":"#));
+        assert!(helper.contains(r#"case "elements", "toolbar":"#));
+        assert!(helper.contains(r#"screenElements(hostOnly: command == "toolbar")"#));
+        assert!(helper
+            .contains(r#"if hostOnly && axText(axValue(element, "AXSubrole")) == deviceScreen"#));
         assert!(helper.contains(r#"let deviceScreen = "iOSContentGroup""#));
         assert!(agent.contains(r#"[HELPER, "elements"]"#));
         assert!(agent.contains(r#"DEVICE_SCREEN = "iOSContentGroup""#));

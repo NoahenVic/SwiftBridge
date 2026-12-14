@@ -185,7 +185,75 @@ async function checkRecovery(stall) {
   assert.equal(vm.runInContext("inputTrip", context), 105);
 }
 
+async function checkBenchmark() {
+  const source = readFileSync(join(__dirname, "../templates/viewer_benchmark.js"), "utf8");
+  let time = 0;
+  const data = new Uint8ClampedArray(40 * 40 * 4);
+  const window = {};
+  const mock = vm.createContext({ window, info: {}, navigator: {}, location: { pathname: "/private/" },
+    document: { getElementById: element, createElement: () => ({ getContext: () => ({
+      drawImage: noop, getImageData: () => ({ data }),
+    }) }) },
+    fetch: async path => ({ status: 200, json: async () => ({
+      published_us: Number(path.split("=")[1]), press_us: 10000, release_us: 60000,
+      queue_us: 1500, encode_us: 3000, capture: 9,
+    }) }),
+    performance: { now: () => time },
+  });
+  vm.runInContext(source, mock);
+  const bench = window.swiftBridgeBenchmark;
+  const live = {};
+  function draw(stamp, boxWidth, boxHeight, wide, green = false, aspect = [536, 778]) {
+    data.fill(0);
+    for (let x = 20 - boxWidth / 2; x < 20 + boxWidth / 2; x++) {
+      for (let y = 20 - boxHeight / 2; y < 20 + boxHeight / 2; y++) {
+        const marker = y === 13 && x >= 17 && x <= 23;
+        const color = marker ? (wide ? [0, 255, 255] : [255, 255, 0]) :
+          (green ? [0, 255, 0] : [255, 0, 0]);
+        data.set([...color, 255], 4 * (y * 40 + x));
+      }
+    }
+    bench.received(stamp);
+    time += 4;
+    bench.decoded(stamp);
+    time += 7;
+    bench.paint({ width: aspect[0], height: aspect[1] }, stamp);
+  }
+  bench.announce(1, live);
+  draw(1, 18, 30, false);
+  bench.click();
+  time += 70;
+  draw(80000, 34, 30, false, false, [692, 624]);
+  assert.equal(bench.snapshot().responses.length, 0, "window resize alone is not rotation");
+  time += 300;
+  draw(350000, 34, 16, true);
+  bench.click();
+  time += 90;
+  draw(450000, 34, 16, true, true);
+  bench.click();
+  bench.announce(8, live);
+  time += 499;
+  draw(930000, 18, 30, false, true);
+  await new Promise(resolve => setImmediate(resolve));
+  const report = bench.snapshot();
+  assert.equal(report.responses.length, 3);
+  const [turned, tapped, slow] = report.responses;
+  assert.equal(turned.kind, "rotation");
+  assert.equal(turned.click_to_paint_ms, 392);
+  assert(turned.same_socket && turned.pass && !slow.pass);
+  assert.equal(turned.mac.input_ms, 50);
+  assert.equal(turned.mac.encode_ms, 3);
+  assert.equal(turned.decode_ms, 4);
+  assert.equal(turned.wait_for_paint_ms, 7);
+  assert.equal(tapped.kind, "tap");
+  assert.equal(tapped.click_to_paint_ms, 101);
+  assert.equal(report.frames.missed_before_browser, 3);
+  assert.equal(report.video_connections, 1);
+  assert(!JSON.stringify(report).includes("private"));
+}
+
 async function check() {
+  await checkBenchmark();
   await vm.runInContext(script, context);
   context.firstPicture();
   const setup = context.startupDetails({ cores: 5, startup: {
@@ -252,7 +320,7 @@ async function check() {
   assert.equal(shape, 536 / 778);
   await checkRecovery(1500);
   await checkRecovery(108000);
-  console.log("Viewer typing, rotation, backlog, JPEG fallback, 1.5 s and 108 s recovery passed.");
+  console.log("Viewer demo timings, typing, rotation, backlog, JPEG fallback, 1.5 s and 108 s recovery passed.");
 }
 
 check().catch(error => { console.error(error); process.exitCode = 1; });

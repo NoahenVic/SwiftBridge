@@ -620,7 +620,7 @@
     // Decode the entire dependency chain, but draw only the newest frame
     // for each browser repaint. This also handles a burst on a slow link.
     function display(image) {
-      window.swiftBridgeBenchmark?.decoded();
+      window.swiftBridgeBenchmark?.decoded(image.timestamp);
       if (videoStop !== stop || image.timestamp < through || image.timestamp < lastVideoTime) {
         image.close();
         return;
@@ -678,8 +678,11 @@
         return;
       }
       if (!decoder || decoder.state !== "configured") return;
-      window.swiftBridgeBenchmark?.received();
-      const key = new DataView(event.data).getUint8(0) === 1;
+      if (event.data.byteLength <= 9) { stop(); return; }
+      const header = new DataView(event.data);
+      const stamp = Number(header.getBigUint64(1));
+      window.swiftBridgeBenchmark?.received(stamp);
+      const key = header.getUint8(0) === 1;
       if (needKey && !key) return;
       // Only a key frame can replace unfinished decode work. In particular,
       // keep the last delta before a screen goes still.
@@ -690,7 +693,7 @@
       needKey = false;
       decoder.decode(new EncodedVideoChunk({
         type: key ? "key" : "delta",
-        timestamp: Number(new DataView(event.data).getBigUint64(1)),
+        timestamp: stamp,
         data: new Uint8Array(event.data, 9),
       }));
     };

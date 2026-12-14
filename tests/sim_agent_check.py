@@ -284,7 +284,23 @@ with patch.object(agent, "VIDEO", video):
         send.assert_called_once_with("down 1349.0 615.5")
     assert not pad.read_frame(io.BytesIO(b"240 210 1100 800 0\n"))
     assert (pad.left, pad.top) == (240, 210) and video.after(rotated, 0) is None
-    for bad in [b"0 0 100 200 11\nshort", b"0 0 100 200 999999999\n", b"0 0 0 200 0\n"]:
+    with patch.object(pad, "send") as send, patch.object(agent.time, "sleep") as pause:
+        pad.tap(.5, .5)
+        assert [c.args for c in send.call_args_list] == [("down 789.5 609.5",), ("up 789.5 609.5",)]
+        assert pause.call_count == 1 and 0 < pause.call_args.args[0] <= agent.SHORTEST_PRESS
+    assert pad.read_frame(io.BytesIO(f"240 210 1100 800 {len(delta)} 66 501 9200\n".encode() + delta))
+    clock = video.frame_time(video.latest_us)
+    assert clock["press_us"] <= clock["release_us"] <= clock["published_us"]
+    assert clock["capture"] == 66 and clock["queue_us"] == 501 and clock["encode_us"] == 9200
+    handler = Mock(path=f"/frame-time?us={video.latest_us}")
+    agent.Handler.do_GET(handler)
+    handler.reply.assert_called_once_with(200, clock)
+    for query, status in [("42", 404), ("0;echo", 400)]:
+        handler.path = "/frame-time?us=" + query
+        agent.Handler.do_GET(handler)
+        assert handler.reply.call_args.args[0] == status
+    for bad in [b"0 0 100 200 11\nshort", b"0 0 100 200 999999999\n", b"0 0 0 200 0\n",
+                b"0 0 100 200 0 99\n", b"0 0 100 200 0 99 10 -15\n"]:
         try:
             pad.read_frame(io.BytesIO(bad))
             raise AssertionError("an invalid frame changed the window")

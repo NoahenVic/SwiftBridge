@@ -1,24 +1,127 @@
 """Offline checks for the simulator steps shared by builds and live sessions."""
 import json
 import os
+import queue
 import struct
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "templates"))
 import sim_runtime as runtime
+import rotation_check
 
 IOS = "com.apple.CoreSimulator.SimRuntime.iOS-"
 
 
 def device(name, udid="ABC", state="Booted", available=True):
     return {"name": name, "udid": udid, "state": state, "isAvailable": available}
+
+
+class RotationTests(unittest.TestCase):
+    @staticmethod
+    def grid(width, height, marker, color=(255, 0, 0)):
+        pixels = bytearray()
+        for y in range(40):
+            for x in range(40):
+                inside = (20 - width // 2 <= x < 20 + width // 2 and
+                          20 - height // 2 <= y < 20 + height // 2)
+                if 17 <= x < 23 and 12 <= y < 14:
+                    pixels.extend(marker)
+                else:
+                    pixels.extend(color if inside else (0, 0, 0))
+        return pixels
+
+    def test_fixed_duo_window_and_resized_ipad_need_the_real_app_orientation(self):
+        portrait, landscape = (255, 255, 0), (0, 255, 255)
+        read = rotation_check.demo_state
+        self.assertEqual(read(self.grid(18, 30, portrait), 536, 778), ("portrait", 0))
+        self.assertEqual(read(self.grid(34, 16, landscape), 536, 778), ("landscape", 0))
+        self.assertIsNone(read(self.grid(34, 16, portrait), 536, 778))
+        self.assertIsNone(read(self.grid(34, 30, portrait), 692, 624))
+        self.assertEqual(read(self.grid(34, 30, landscape, (0, 200, 80)), 692, 624), ("landscape", 1))
+        self.assertIsNone(read(self.grid(34, 16, (0, 0, 0)), 536, 778))
+
+    def test_first_correct_delta_frame_beats_the_next_keyframe(self):
+        def encoded(key, stamp):
+            return 0x82, bytes([key]) + stamp.to_bytes(8, "big") + b"frame"
+        stream = iter([(0x81, b'{"codec":"avc1.42001f","first":1}'), encoded(1, 21),
+                       (0x89, b""), encoded(0, 42), encoded(1, 63)])
+        packets = rotation_check.packets(lambda: next(stream))
+        def picture(_):
+            (received, stamp, key, _), _ = next(packets)
+            return received, stamp, key, ("portrait" if stamp < 42 else "landscape", 0)
+        result = rotation_check.wait_for(picture, 0, "landscape", 0)
+        self.assertEqual(result[1:], (42, False))
+        self.assertEqual(next(packets)[0][1], 63)
+
+    def test_continuous_reader_keeps_arrival_order_and_accepts_a_new_size(self):
+        # Substitute a byte-for-byte pipe for ffmpeg, keeping both reader
+        # threads and the actual packet/frame association in this check.
+        original = subprocess.Popen
+        stream = queue.Queue()
+        def packet():
+            return stream.get(timeout=5)
+        packet.stop = lambda: stream.put((0x88, b""))
+
+        def start_decoder(*args, **kwargs):
+            return original([sys.executable, "-Bu", "-c",
+                "import sys\nwhile True:\n"
+                "    block = sys.stdin.buffer.read(4800)\n"
+                "    if not block: break\n"
+                "    sys.stdout.buffer.write(block)\n"], **kwargs)
+
+        def announce(width, height):
+            data = {"codec": "avc1.42001f", "width": width, "height": height}
+            stream.put((0x81, json.dumps(data).encode()))
+
+        def send(key, stamp, grid):
+            stream.put((0x82, bytes([key]) + stamp.to_bytes(8, "big") + grid))
+
+        with patch.object(rotation_check.subprocess, "Popen", side_effect=start_decoder) as opened, \
+                rotation_check.watch(packet) as picture:
+            announce(536, 778)
+            send(1, 21, self.grid(18, 30, (255, 255, 0)))
+            send(0, 42, self.grid(34, 16, (0, 255, 255)))
+            announce(692, 624)
+            send(1, 63, self.grid(34, 30, (0, 255, 255), (0, 200, 80)))
+            rows = [picture(time.monotonic() + 5)[1:] for _ in range(3)]
+            self.assertEqual(rows, [(21, True, ("portrait", 0)), (42, False, ("landscape", 0)),
+                                    (63, True, ("landscape", 1))])
+            opened.assert_called_once()
+
+    def test_each_turn_is_followed_by_one_tap_even_if_the_mac_is_slow(self):
+        now = [0]
+        pose, color = ["portrait"], [0]
+        taps = []
+
+        def request(path, at=None):
+            if path.startswith("frame-time"):
+                return {"encode_us": 2000, "queue_us": 200}
+            self.assertEqual(path, "tap")
+            taps.append(at)
+            if isinstance(at, str):
+                pose[0] = "landscape" if pose[0] == "portrait" else "portrait"
+            else:
+                color[0] = 1 - color[0]
+            now[0] += .08
+
+        def picture(_):
+            now[0] += .04
+            return now[0], int(now[0] * 1_000_000), False, (pose[0], color[0])
+
+        with patch.object(rotation_check.time, "monotonic", side_effect=lambda: now[0]), \
+                patch("builtins.print"):
+            results = rotation_check.turns(picture, request, str, "Demo")
+        self.assertEqual(taps[::2], ["left", "right", "right", "left"])
+        self.assertEqual(taps[1::2], [{"x": .5, "y": .5}] * 4)
+        self.assertEqual([result["mac_packet_ms"] for result in results], [120] * 4)
 
 
 class RuntimeTests(unittest.TestCase):

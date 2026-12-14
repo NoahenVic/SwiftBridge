@@ -1021,9 +1021,11 @@ the agent, checks taps, swipes and typing in Device Hub, rebuilds a source
 change in the same session and verifies an unsigned archive. The test uses
 macOS minutes. Its connection stays on the runner and needs no Apple key.
 Choose the rotation check to run a moving demo on an iPad Pro and an iPhone
-Duo. It times the first landscape keyframe on the same connection and
-verifies a tap and a JPEG after rotation. The timings exclude the tunnel
-and browser.
+Duo. One decoder follows both keyframes and dependent frames through
+four rotations, checking the app's orientation marker and a tap after
+every turn. The test also checks the fallback JPEG. Mac-only timings
+exclude the tunnel and browser. Use the [live benchmark](docs/live-benchmarks.md)
+to include them.
 
 ## Releasing a version
 

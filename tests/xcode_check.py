@@ -18,6 +18,7 @@ import time
 from urllib.request import Request, urlopen
 
 from publish_check import step
+import rotation_check
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 NAME = "BridgeDemo"
@@ -117,6 +118,7 @@ def video_packets(token):
             assert length < 8 * 1024 * 1024
             return kind, stream.read(length)
 
+        packet.stop = lambda: sock.shutdown(socket.SHUT_RDWR)
         yield packet
 
 
@@ -135,6 +137,12 @@ def video_frame(token):
             kind, following = packet()
             if kind == 0x89:  # A still screen has no more pictures.
                 break
+            if kind == 0x81:
+                # The agent can jump to a later group when delivery lags.
+                assert json.loads(following)["codec"].startswith("avc1.")
+                kind, following = packet()
+                assert kind == 0x82 and following[0] == 1
+                h264.clear()
             assert kind == 0x82 and following[1:9] > data[1:9]
             data = following
             h264.extend(data[9:])
@@ -143,77 +151,32 @@ def video_frame(token):
     return int.from_bytes(data[1:9], "big"), counts(bytes(h264), "h264")
 
 
-def rotate_button():
-    """Read the toolbar once, before video capture and timing begin."""
+def rotate_button(direction):
+    """Read only host controls. The toolbar can move after a resize."""
     helper = os.environ["SCREEN_HELPER"]
-    # Find the toolbar button on the host. It is outside the simulated iOS UI.
-    elements = json.loads(subprocess.check_output([helper, "elements"], timeout=60))["elements"]
-    rotate = next((e for e in elements if "x" in e and e["role"] == "AXButton"
-                   and "rotate" in " ".join(e[k] for k in ("title", "label", "help", "id")).lower()), None)
-    if rotate:
-        # The root and the button come from the same accessibility snapshot.
+    elements = json.loads(subprocess.check_output([helper, "toolbar"], timeout=30))["elements"]
+    for entry in elements:
+        if entry["role"] != "AXButton" or "x" not in entry:
+            continue
+        label = " ".join(entry[k] for k in ("title", "label", "help", "id")).lower()
+        if "rotate" not in label or direction not in label:
+            continue
         root = elements[0]
-        at = {"x": (rotate["x"] + rotate["width"] / 2 - root["x"]) / root["width"],
-              "y": (rotate["y"] + rotate["height"] / 2 - root["y"]) / root["height"]}
-        print("Device Hub rotate button", rotate["label"], rotate["help"], at)
+        at = {"x": (entry["x"] + entry["width"] / 2 - root["x"]) / root["width"],
+              "y": (entry["y"] + entry["height"] / 2 - root["y"]) / root["height"]}
         assert 0 < at["x"] < 1 and 0 < at["y"] < 1
         return at
-    raise AssertionError("Device Hub did not expose a rotate button.")
+    raise AssertionError(f"Device Hub did not expose a rotate {direction} button.")
 
 
-def rotation(token, request, button):
-    """Time the first landscape keyframe on the same socket as portrait."""
+def rotation(token, request):
     before = request("info")
     assert before["device"] == DEVICE, before["device"]
     print(f"Testing {DEVICE} on {before['cores']} cores, {before['capture']}")
-    with video_packets(token) as packet:
-        assert packet()[0] == 0x81
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline:
-            kind, data = packet()
-            if kind != 0x82 or not data[0]:
-                continue
-            rgb, w, h = sample(data[9:], "h264")
-            print("Portrait keyframe", rgb, w, h)
-            if rgb[0] >= 60 and w * before["width"] < h * before["height"]:
-                break
-        else:
-            raise AssertionError("The live stream did not show the red app in portrait.")
-        # Skip the initial cached frames and sample delivery while the demo moves.
-        started = time.monotonic()
-        frames = 0
-        while time.monotonic() - started < 5:
-            kind, _ = packet()
-            if time.monotonic() - started >= 1 and kind == 0x82:
-                frames += 1
-        print(f"Animated demo before rotation: {frames / (time.monotonic() - started - 1):.1f} fps")
-        started = time.monotonic()
-        request("tap", button)
-        print(f"Input accepted after {time.monotonic() - started:.3f}s")
-        announced = False
-        while time.monotonic() - started < 45:
-            kind, data = packet()
-            if kind == 0x81:
-                assert json.loads(data)["codec"].startswith("avc1.")
-                announced = True
-                kind, data = packet()
-                assert kind == 0x82 and data[0] == 1, "A rotation needs a fresh keyframe."
-            if kind != 0x82 or not data[0]:
-                continue
-            elapsed = time.monotonic() - started
-            after = request("info")
-            # Device Hub can rotate the Duo inside a fixed-size viewport.
-            # Verify the app itself is wide, even when the host never resizes.
-            rgb, w, h = sample(data[9:], "h264")
-            print("Rotation sample", rgb, w, h, after["width"], after["height"])
-            if rgb[0] < 60 or w * after["width"] <= h * after["height"]:
-                continue
-            if (before["width"], before["height"]) != (after["width"], after["height"]):
-                assert announced, "The resized stream didn't announce its decoder."
-            print(f"Rotation to first landscape H.264 keyframe: {elapsed:.3f}s "
-                  f"({before['width']}x{before['height']} to {after['width']}x{after['height']})")
-            return
-        raise AssertionError("The app did not turn to landscape on the video socket.")
+    with video_packets(token) as packet, rotation_check.watch(packet) as next_picture:
+        results = rotation_check.turns(next_picture, request, rotate_button, DEVICE)
+        assert len(results) == 4
+        print("Mac-only rotation results (browser and tunnel excluded)", json.dumps(results))
 
 
 def check_session():
@@ -293,11 +256,9 @@ def check_session():
     def expect(name, channel, gesture=None):
         nonlocal last_frame
         deadline = time.monotonic() + 120
-        repeat = 0
+        if gesture:
+            request(*gesture)
         while time.monotonic() < deadline:
-            if gesture and time.monotonic() >= repeat:
-                request(*gesture)
-                repeat = time.monotonic() + 15
             time.sleep(3)
             stamp, rgb = video_frame(token)
             if stamp <= last_frame:
@@ -315,7 +276,6 @@ def check_session():
                                   if e["label"] or e["title"]][:30])
         raise AssertionError(f"Device Hub did not show the expected color after {name}.")
 
-    button = rotate_button() if DEVICE else None
     agent = subprocess.Popen([sys.executable, "-Bu", ".github/swiftbridge/sim_agent.py"],
                              env=env, start_new_session=True)
     try:
@@ -330,8 +290,7 @@ def check_session():
         else:
             raise AssertionError("The live H.264 stream did not start.")
         if DEVICE:
-            rotation(token, request, button)
-            expect("tap after rotation", 1, ("tap", {"x": .5, "y": .5}))
+            rotation(token, request)
         else:
             expect("launch", 0)
             print("Decoded a live H.264 frame from the video WebSocket.")
@@ -347,7 +306,7 @@ def check_session():
             cursor = number
             rgb = counts(picture, "mjpeg")
             print("Fallback JPEG", cursor, rgb)
-            if rgb[1 if DEVICE else 0] >= 60:
+            if rgb[0] >= 60:
                 print("Confirmed the fallback JPEG in the Device Hub window.")
                 break
             time.sleep(2)

@@ -150,9 +150,9 @@ VIDEO_CAPTURE = {"rate": 30, "scale": 100, "quality": 45}
 # The encoders send a key frame at least once per second. Bound the cache
 # even if an encoder stops doing so.
 MAX_GROUP = WINDOW_RATE * 2
-# The shortest a press may last. A press and release in the same instant,
-# as a script or a very quick click makes, goes unnoticed by iOS.
-SHORTEST_PRESS = 0.05
+# Allow two display refreshes after the Mac has posted a press. Counting
+# the time it took to focus the window can otherwise produce a zero-length tap.
+SHORTEST_PRESS = 0.034
 # With the encoder silent for this long, what it has sent is a whole frame.
 QUIET = 0.02
 
@@ -332,6 +332,7 @@ class Video:
         self.began = time.monotonic()
         self.latest_us = 0
         self.resizing_until = 0
+        self.timings = {}
 
     def restart(self, resizing=False):
         """A new encoder needs a new decoder, even for the same codec.
@@ -344,7 +345,14 @@ class Video:
             self.resizing_until = time.monotonic() + 10 if resizing else 0
             self.changed.notify_all()
 
-    def publish(self, frame):
+    def clock_us(self):
+        return int((time.monotonic() - self.began) * 1_000_000)
+
+    def frame_time(self, stamp):
+        with self.changed:
+            return self.timings.get(stamp)
+
+    def publish(self, frame, timing=None):
         """Takes one encoded frame and passes it to every viewer."""
         key = False
         codec = None
@@ -360,7 +368,7 @@ class Video:
                 key = True
 
         ENCODED.tick()
-        microseconds = int((time.monotonic() - self.began) * 1_000_000)
+        microseconds = self.clock_us()
         message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
         with self.changed:
             if key:
@@ -374,6 +382,12 @@ class Video:
                 return
             self.group.append(message)
             self.number += 1
+            if timing:
+                # Numeric timestamps only. Keep enough history for a report
+                # requested when the frame has made it to the browser.
+                self.timings[microseconds] = dict(timing, published_us=microseconds)
+                if len(self.timings) > 512:
+                    del self.timings[next(iter(self.timings))]
             self.latest_us = microseconds
             self.resizing_until = 0
             self.changed.notify_all()
@@ -901,6 +915,7 @@ class Window:
         self.capture = {"rate": rate}
         self.input = None
         self.pressed_at = 0.0
+        self.press_us = self.release_us = None
         self.touch = None
         # One reading of the screen's elements at a time.
         self.reading = threading.Lock()
@@ -975,7 +990,7 @@ class Window:
         """
         rate = self.capture["rate"]
         log(f"starting window capture at up to {rate} fps and {self.edge} pixels")
-        with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(self.edge)],
+        with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(self.edge), "--timings"],
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as helper:
             # ScreenCaptureKit may need several seconds just to open Device
             # Hub after a cold boot. JPEGs remain available during startup.
@@ -995,7 +1010,9 @@ class Window:
         header = pipe.readline(128)
         if not header:
             raise RuntimeError("the screen helper exited")
-        left, top, width, height, size = map(int, header.split())
+        left, top, width, height, size, *extra = map(int, header.split())
+        if extra and (len(extra) != 3 or min(extra) < 0):
+            raise ValueError("invalid window timing header")
         if not header.endswith(b"\n") or min(width, height) < 64 or not 0 <= size <= 8 * 1024 * 1024:
             raise ValueError("invalid window frame header")
         data = pipe.read(size)
@@ -1006,7 +1023,12 @@ class Window:
             log(f"window resized to {width}x{height}")
         self.left, self.top, self.width, self.height = left, top, width, height
         if data:
-            VIDEO.publish(data)
+            timing = None
+            if extra:
+                capture, queued, elapsed = extra
+                timing = {"capture": capture, "queue_us": queued, "encode_us": elapsed,
+                          "press_us": self.press_us, "release_us": self.release_us}
+            VIDEO.publish(data, timing)
         return bool(data)
 
     def record(self):
@@ -1289,19 +1311,23 @@ class Window:
     def mouse(self, verb, x, y):
         """Sends the mouse to a place given as fractions of the picture."""
         if verb == "down":
-            self.pressed_at = time.time()
+            self.press_us, self.release_us = VIDEO.clock_us(), None
         elif verb == "up":
-            held = time.time() - self.pressed_at
+            held = time.monotonic() - self.pressed_at
             if held < SHORTEST_PRESS:
                 time.sleep(SHORTEST_PRESS - held)
         across = self.left + x * (self.width - 1)
         down = self.top + y * (self.height - 1)
         self.send(f"{verb} {across:.1f} {down:.1f}")
+        if verb == "down":
+            self.pressed_at = time.monotonic()
+        elif verb == "up":
+            self.release_us = VIDEO.clock_us()
 
     def tap(self, x, y):
-        self.mouse("down", x, y)
-        time.sleep(0.06)
-        self.mouse("up", x, y)
+        with self.lock:
+            self.mouse("down", x, y)
+            self.mouse("up", x, y)
 
     def swipe(self, x1, y1, x2, y2, milliseconds):
         steps = max(2, milliseconds // 16)
@@ -1842,10 +1868,10 @@ class Rebuild:
         self.built = ""
         self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 150)
         with self.lock:
-            self.timings["launch_started_us"] = int((time.monotonic() - VIDEO.began) * 1_000_000)
+            self.timings["launch_started_us"] = VIDEO.clock_us()
         APP.launched(bundle, self.step("Launching", APP.launching(bundle), 90))
         with self.lock:
-            self.timings["launched_us"] = int((time.monotonic() - VIDEO.began) * 1_000_000)
+            self.timings["launched_us"] = VIDEO.clock_us()
         self.built, self.did = commit, "built"
 
     def compile(self, project):
@@ -2146,6 +2172,14 @@ class Handler(BaseHTTPRequestHandler):
                     "app_running": APP.running(),
                 },
             )
+        elif url.path == "/frame-time":
+            stamp = parse_qs(url.query).get("us", [""])[0]
+            if not re.fullmatch(r"[0-9]{1,20}", stamp):
+                return self.reply(400, {"error": "invalid frame timestamp"})
+            timing = VIDEO.frame_time(int(stamp))
+            if timing is None:
+                return self.reply(404, {"error": "frame timing unavailable"})
+            self.reply(200, timing)
         elif url.path == "/logs":
             try:
                 self.reply(200, APP.report())
@@ -2228,7 +2262,8 @@ class Handler(BaseHTTPRequestHandler):
                     # The group may start well before the current picture.
                     # Decode its dependencies but paint only the live edge.
                     announcement = json.dumps({"codec": named[1], "through_us": VIDEO.latest_us,
-                                               "first": number}).encode()
+                                               "first": number, "width": DEVICE.width,
+                                               "height": DEVICE.height}).encode()
                     self.wfile.write(websocket_frame(1, announcement))
                 self.wfile.write(websocket_frame(2, message))
                 last_seen = time.time()

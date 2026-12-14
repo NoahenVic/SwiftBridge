@@ -59,6 +59,9 @@ jobs:
             fi
           done
 
+      - name: Check simultaneous simulator starts with local Git and a stand-in for GitHub
+        run: python -B tests/launch_check.py
+
       - name: Test the Windows installer and uninstaller
         run: .\installer\build.ps1 -Profile debug -Test
 

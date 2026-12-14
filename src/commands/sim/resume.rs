@@ -87,16 +87,16 @@ fn create_private(path: &Path) -> std::io::Result<fs::File> {
 }
 
 impl Slot {
-    pub(super) fn new(
-        dir: &Path,
-        cfg: &Config,
-        slug: &str,
-        branch: &str,
-        id: &str,
-    ) -> Option<Self> {
+    pub(super) fn new(dir: &Path, cfg: &Config, slug: &str, branch: &str) -> Option<Self> {
         let home = crate::memory::directory()?;
         let folder = folder(&home, dir, cfg, slug, branch)?;
-        Self::reserve(folder, id.parse().ok()?).ok()
+        // Register before asking GitHub for a run ID. The same registration
+        // covers any retries while GitHub looks for a Mac.
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_micros();
+        Self::reserve(folder, id.try_into().ok()?).ok()
     }
 
     fn reserve(folder: PathBuf, id: u64) -> Result<Self> {

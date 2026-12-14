@@ -653,6 +653,10 @@ the default device selection and automatic browser opening. Use
 `sb sim --fresh` to replace a session. A new run can use GitHub Actions
 minutes and cancels the previous session for that repository.
 
+Two local terminals sharing SwiftBridge's settings cannot request a Mac
+for the same repository at the same instant. Wait for the first request
+to finish before replacing it. This check is local to your computer.
+
 Scripts and commands with startup options such as `--minutes` or `--device`
 keep requesting a new session. Use `--resume` by itself. Benchmark and
 `--settle` sessions, including sessions managed by MCP, stay separate.

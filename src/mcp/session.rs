@@ -421,8 +421,15 @@ impl Session {
     /// Does what `swiftbridge sim` does when it ends: cancels the run and
     /// removes the session's secret from the repository.
     fn clean_up(&self) {
-        if let Some((slug, id)) = self.job.lines().iter().find_map(|line| build::run_in(line)) {
-            return sim::release(&slug, &id, true);
+        // A retry can have a different run ID. Cancel the last one shown.
+        if let Some((slug, id)) = self
+            .job
+            .lines()
+            .iter()
+            .rev()
+            .find_map(|line| build::run_in(line))
+        {
+            return sim::release(&self.dir, &slug, Some(&id), self.job.pid);
         }
         // Stopped before a run was known. The secret may be there already.
         let origin = proc::exec("git", &["remote", "get-url", "origin"], Some(&self.dir));
@@ -431,7 +438,7 @@ impl Session {
             .filter(|out| out.ok)
             .and_then(|out| build::parse_slug(&out.stdout))
         {
-            sim::forget_token(&slug);
+            sim::release(&self.dir, &slug, None, self.job.pid);
         }
     }
 }

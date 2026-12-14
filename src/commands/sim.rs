@@ -28,7 +28,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+mod launch;
 mod resume;
+
+pub(crate) use launch::release;
 
 const WORKFLOW: &str = "swiftbridge-sim.yml";
 const ARTIFACT: &str = "swiftbridge-session";
@@ -135,7 +138,8 @@ pub fn run(args: SimArgs) -> Result<()> {
     ui::title("sim", &format!("{} · live simulator", cfg.app.name));
     println!();
     let interactive = ui::is_interactive() && std::io::stdout().is_terminal();
-    if args.resume || resume::automatic(&args, interactive) {
+    let automatic = resume::automatic(&args, interactive);
+    if args.resume || automatic {
         if resume::reopen(&dir, &cfg, args.resume)? {
             return Ok(());
         }
@@ -169,19 +173,24 @@ pub fn run(args: SimArgs) -> Result<()> {
     }
 
     let slug = build::ensure_repository(&dir, &cfg, args.yes)?;
+    let mut launch = launch::Launch::acquire(&dir, &slug)?;
+    // The other terminal may have registered between our first check
+    // and acquiring the repository lock. Don't sync or dispatch twice.
+    if automatic && resume::reopen(&dir, &cfg, false)? {
+        return Ok(());
+    }
     let branch = build::sync_source(&dir)?;
 
-    // A fresh secret for every session, sent to GitHub on standard input so
-    // it never appears on a command line or in a log.
     let token = random_hex(32)?;
-    let stored = proc::exec_with_input("gh", &["secret", "set", SECRET, "--repo", &slug], &token)?;
-    if !stored.ok {
-        return Err(ui::hinted(
-            "Could not store the session's secret token on GitHub",
-            stored.stderr,
-        ));
-    }
+    launch.store(&slug, &token)?;
+    let pid = std::process::id();
 
+    // Benchmarks always measure a fresh start. MCP manages its own viewer.
+    let slot = if args.benchmark || args.settle {
+        None
+    } else {
+        resume::Slot::new(&dir, &cfg, &slug, &branch)
+    };
     let fields = [
         format!("scheme={}", cfg.scheme()),
         format!("device={device}"),
@@ -190,33 +199,43 @@ pub fn run(args: SimArgs) -> Result<()> {
         format!("settle={}", args.settle),
     ];
     let mut attempt = 1;
-    loop {
-        let run = build::dispatch(
+    let launched = loop {
+        // Even when GitHub rejects the dispatch or never returns its ID, a
+        // session secret was already stored. The launch lock is still held.
+        {
+            let (slug, slot) = (slug.clone(), slot.clone());
+            ui::set_interrupt_hook(Some(Box::new(move || {
+                if let Some(slot) = &slot {
+                    slot.clear();
+                }
+                launch::delete_secret(&slug);
+            })));
+        }
+        let run = match build::dispatch(
             &slug,
             &branch,
             WORKFLOW,
             &fields,
             "simulator session",
             "Session",
-        )?;
-
-        // A benchmark must measure a fresh start. MCP owns its settled
-        // sessions and already has a command for opening their viewer.
-        let slot = if args.benchmark || args.settle {
-            None
-        } else {
-            resume::Slot::new(&dir, &cfg, &slug, &branch, &run.id)
+        ) {
+            Ok(run) => run,
+            Err(error) => {
+                launch.remove(&slug);
+                break Err(error);
+            }
         };
         // However this ends, the Mac must be released and the token removed.
         {
-            let (slug, id, slot) = (slug.clone(), run.id.clone(), slot.clone());
+            let (dir, slug, id, slot) = (dir.clone(), slug.clone(), run.id.clone(), slot.clone());
             ui::set_interrupt_hook(Some(Box::new(move || {
                 if let Some(slot) = &slot {
                     slot.clear();
                 }
-                release(&slug, &id, true)
+                release(&dir, &slug, Some(&id), pid)
             })));
         }
+        drop(launch);
         let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
         let may_retry = attempt < build::RUNNER_ATTEMPTS;
         let result = session(
@@ -232,24 +251,32 @@ pub fn run(args: SimArgs) -> Result<()> {
             started,
             slot.as_ref(),
         );
-        if let Some(slot) = slot {
-            slot.clear();
-        }
-        ui::set_interrupt_hook(None);
-
         // GitHub sometimes has no Mac to give. The token is still in place,
-        // so the session can simply be asked for again.
+        // unless a newer session has replaced this one in the meantime.
         if matches!(&result, Err(err) if err.is::<NoRunner>()) {
+            launch = match launch::Launch::acquire(&dir, &slug) {
+                Ok(guard) => guard,
+                Err(error) => break Err(error),
+            };
+            if !launch.belongs_to(pid) {
+                break Err(anyhow!("a newer simulator session replaced this request"));
+            }
             build::announce_retry(attempt);
             attempt += 1;
             continue;
         }
 
-        // A session that was told to stop ends by itself; anything else is
-        // cancelled.
-        release(&slug, &run.id, !matches!(result, Ok(true)));
-        return result.map(|_| ());
+        break Ok((run, result));
+    };
+    ui::set_interrupt_hook(None);
+    if let Some(slot) = slot {
+        slot.clear();
     }
+    // A session that was told to stop ends by itself. Cancel anything else.
+    let (run, result) = launched?;
+    let cancel = (!matches!(result, Ok(true))).then_some(run.id.as_str());
+    release(&dir, &slug, cancel, pid);
+    result.map(|_| ())
 }
 
 /// The session failed only because GitHub gave it no runner.
@@ -981,20 +1008,6 @@ fn failure_in(report: &Value) -> (Vec<String>, bool) {
         .unwrap_or_default();
     let mac = !errors.is_empty() && report["mac"].as_bool().unwrap_or(false);
     (errors, mac)
-}
-
-/// Releases the runner and removes the session's secret. Errors are ignored:
-/// this is best effort, and the session also ends by itself after its time.
-pub(crate) fn release(slug: &str, run_id: &str, cancel: bool) {
-    if cancel {
-        let _ = proc::exec("gh", &["run", "cancel", run_id, "--repo", slug], None);
-    }
-    forget_token(slug);
-}
-
-/// Removes the session's secret from the repository.
-pub(crate) fn forget_token(slug: &str) {
-    let _ = proc::exec("gh", &["secret", "delete", SECRET, "--repo", slug], None);
 }
 
 /// Check the whole set before writing anything. A customized helper must

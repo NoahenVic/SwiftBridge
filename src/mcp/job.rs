@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub struct Job {
+    pub(super) pid: u32,
     lines: Arc<Mutex<Vec<String>>>,
     child: Arc<Mutex<Child>>,
     /// Whether the command succeeded, once it has ended.
@@ -36,6 +37,7 @@ impl Job {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("could not start {}", program.display()))?;
+        let pid = child.id();
 
         let lines = Arc::new(Mutex::new(Vec::new()));
         let readers = [
@@ -65,6 +67,7 @@ impl Job {
             });
         }
         Ok(Job {
+            pid,
             lines,
             child,
             ended,

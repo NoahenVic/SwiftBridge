@@ -474,16 +474,54 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
     sync_on_branch(dir, None, |_| false)
 }
 
+/// A live session keeps reading the same repository and branch for its
+/// entire lifetime. Remember only a digest of Git's push URLs, which may
+/// contain credentials and can differ from the fetch URL.
+#[derive(Clone)]
+pub(crate) struct LiveSource {
+    pub(crate) branch: String,
+    destination: [u8; 32],
+}
+
+impl LiveSource {
+    pub(crate) fn new(dir: &Path, branch: String) -> Result<Self> {
+        Ok(Self {
+            branch,
+            destination: Self::destination(dir)?,
+        })
+    }
+
+    fn destination(dir: &Path) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let urls = proc::run(
+            "git",
+            &["remote", "get-url", "--push", "--all", "origin"],
+            Some(dir),
+        )?;
+        Ok(Sha256::digest(urls).into())
+    }
+
+    fn check(&self, dir: &Path, branch: &str) -> Result<()> {
+        if self.branch != branch {
+            bail!("the project changed branches while the simulator was open");
+        }
+        if Self::destination(dir)? != self.destination {
+            bail!("the Git push destination changed while the simulator was open");
+        }
+        Ok(())
+    }
+}
+
 /// During a live session only sync the branch the Mac is fetching. If a
 /// connection fails, retry the same checked object rather than staging again.
 pub(super) fn sync_on_branch(
     dir: &Path,
-    expected: Option<&str>,
+    expected: Option<&LiveSource>,
     mut retry: impl FnMut(&str) -> bool,
 ) -> Result<(String, String, usize)> {
     let branch = proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))?;
-    if expected.is_some_and(|name| name != branch) {
-        bail!("the project changed branches while the simulator was open");
+    if let Some(source) = expected {
+        source.check(dir, &branch)?;
     }
     ensure_ignored(dir)?;
     signing_files::check_files(dir)?;
@@ -521,16 +559,16 @@ pub(super) fn sync_on_branch(
     if !head.ok {
         bail!("there is nothing to build yet: the project has no files");
     }
-    if expected.is_some()
-        && proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))? != branch
-    {
-        bail!("the project changed branches during sync");
-    }
     let sha = proc::run("git", &["rev-parse", "--short", &head.stdout], Some(dir))?;
     signing_files::check_history(dir, &head.stdout, &branch)?;
 
     // Send only the commit we checked, even if an editor commits during sync.
     loop {
+        // The user can switch projects during a long offline retry.
+        if let Some(source) = expected {
+            let current = proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))?;
+            source.check(dir, &current)?;
+        }
         let push = proc::exec(
             "git",
             &[

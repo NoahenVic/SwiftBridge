@@ -9,7 +9,7 @@
 //! This is a prototype: expect a few frames a second and a short delay.
 
 use crate::cli::SimArgs;
-use crate::commands::build::{self, Run, Watched};
+use crate::commands::build::{self, LiveSource, Run, Watched};
 use crate::commands::device;
 use crate::config::{self, Config};
 use crate::live::Live;
@@ -30,6 +30,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 mod launch;
 mod resume;
+#[cfg(test)]
+mod watch_tests;
 
 pub(crate) use launch::release;
 
@@ -180,6 +182,11 @@ pub fn run(args: SimArgs) -> Result<()> {
         return Ok(());
     }
     let branch = build::sync_source(&dir)?;
+    let source = if args.no_watch {
+        None
+    } else {
+        Some(LiveSource::new(&dir, branch.clone())?)
+    };
 
     let token = random_hex(32)?;
     launch.store(&slug, &token)?;
@@ -241,7 +248,7 @@ pub fn run(args: SimArgs) -> Result<()> {
         let result = session(
             &dir,
             &slug,
-            &branch,
+            source.as_ref(),
             &run,
             &token,
             &args,
@@ -297,7 +304,7 @@ impl std::error::Error for NoRunner {}
 fn session(
     dir: &Path,
     slug: &str,
-    branch: &str,
+    source: Option<&LiveSource>,
     run: &Run,
     token: &str,
     args: &SimArgs,
@@ -437,15 +444,15 @@ fn session(
     // While the session is open, saved changes are sent to it and the app is
     // rebuilt in place, which takes seconds instead of a new session.
     let (tell, updates) = mpsc::channel();
-    let watching = Arc::new(AtomicBool::new(!args.no_watch));
-    if !args.no_watch {
+    let watching = Arc::new(AtomicBool::new(source.is_some()));
+    if let Some(source) = source {
         live.println(format!(
             "    {}",
             style("Save a file and the app is rebuilt in this session.").dim()
         ));
         let (dir, remote, watching) = (dir.to_path_buf(), remote.clone(), Arc::clone(&watching));
-        let branch = branch.to_owned();
-        thread::spawn(move || watch_source(&dir, &branch, &remote, &watching, &tell));
+        let source = source.clone();
+        thread::spawn(move || watch_source(&dir, &source, &remote, &watching, &tell));
     }
     let mut busy: Option<String> = None;
 
@@ -637,14 +644,22 @@ fn transient_push(error: &str) -> bool {
     let message = error.to_ascii_lowercase();
     [
         "could not resolve host",
+        "couldn't resolve host",
         "failed to connect",
+        "couldn't connect to server",
         "connection reset",
+        "connection was reset",
+        "connection aborted",
         "connection timed out",
         "operation timed out",
+        "timeout was reached",
+        "operation too slow",
         "network is unreachable",
+        "http 500",
         "http 502",
         "http 503",
         "http 504",
+        "returned error: 500",
         "returned error: 502",
         "returned error: 503",
         "returned error: 504",
@@ -653,11 +668,36 @@ fn transient_push(error: &str) -> bool {
     .any(|cause| message.contains(cause))
 }
 
+/// Once a save is visible, check for the end of the burst at the shorter
+/// settle interval. Never restart the full idle delay between quick saves.
+fn settled_save(
+    dir: &Path,
+    branch: &str,
+    watching: &AtomicBool,
+    mut pending: Pending,
+) -> Option<Pending> {
+    while watching.load(Ordering::Relaxed)
+        && pending.branch == branch
+        && !pending.entries.is_empty()
+    {
+        thread::sleep(SETTLE);
+        if !watching.load(Ordering::Relaxed) {
+            return None;
+        }
+        let latest = pending_changes(dir)?;
+        if latest == pending {
+            return Some(pending);
+        }
+        pending = latest;
+    }
+    None
+}
+
 /// One watcher syncs local saves. One worker follows the latest revision on
 /// the Mac, even if a previous build or a call through the tunnel is stalled.
 fn watch_source(
     dir: &Path,
-    branch: &str,
+    source: &LiveSource,
     remote: &Remote,
     watching: &AtomicBool,
     tell: &Sender<Update>,
@@ -665,55 +705,71 @@ fn watch_source(
     thread::scope(|scope| {
         let (send, receive) = mpsc::channel();
         scope.spawn(move || follow_builds(receive, remote, watching, tell));
-        watch_saves(dir, branch, watching, tell, send);
+        watch_saves(dir, source, watching, tell, send);
     });
 }
 
 fn watch_saves(
     dir: &Path,
-    branch: &str,
+    source: &LiveSource,
     watching: &AtomicBool,
     tell: &Sender<Update>,
     send: Sender<Synced>,
 ) {
+    let branch = source.branch.as_str();
     let mut failed = None;
+    let mut queued = None;
     while watching.load(Ordering::Relaxed) {
-        thread::sleep(WATCH_EVERY);
-        let Some(pending) = pending_changes(dir) else {
-            continue;
+        let pending = if let Some(newer) = queued.take() {
+            newer
+        } else {
+            thread::sleep(WATCH_EVERY);
+            let Some(pending) = pending_changes(dir) else {
+                continue;
+            };
+            if pending.entries.is_empty() || pending.branch != branch {
+                failed = None;
+                continue;
+            }
+            if failed.as_ref() == Some(&pending) {
+                continue;
+            }
+            let Some(stable) = settled_save(dir, branch, watching, pending) else {
+                continue;
+            };
+            stable
         };
-        if pending.entries.is_empty() || pending.branch != branch {
-            failed = None;
-            continue;
-        }
-        if failed.as_ref() == Some(&pending) {
-            continue;
-        }
-        thread::sleep(SETTLE);
-        if !watching.load(Ordering::Relaxed) || pending_changes(dir).as_ref() != Some(&pending) {
-            continue;
-        }
         let _ = tell.send(Update::Mood(Mood::Waiting));
         let _ = tell.send(Update::Busy(Some("Sending your changes".into())));
         let began = Instant::now();
-        let mut pause = 1;
-        let result = build::sync_on_branch(dir, Some(branch), |err| {
+        let mut pause = Duration::from_secs(1);
+        let result = build::sync_on_branch(dir, Some(source), |err| {
             if !transient_push(err) || began.elapsed() >= LOST_AFTER {
                 return false;
             }
             let _ = tell.send(Update::Busy(Some(
                 "Waiting for GitHub to accept your changes".into(),
             )));
-            for _ in 0..pause {
-                if !watching.load(Ordering::Relaxed) {
+            // Back off network requests, but keep watching locally so a new
+            // edit doesn't wait up to eight seconds behind a stale push.
+            let until = Instant::now() + pause;
+            pause = (pause * 2).min(Duration::from_secs(8));
+            while watching.load(Ordering::Relaxed) && Instant::now() < until {
+                thread::sleep(WATCH_EVERY.min(until.saturating_duration_since(Instant::now())));
+                let Some(current) = pending_changes(dir) else {
+                    continue;
+                };
+                if current.branch != branch {
                     return false;
                 }
-                thread::sleep(Duration::from_secs(1));
+                if !current.entries.is_empty() {
+                    queued = settled_save(dir, branch, watching, current);
+                    if queued.is_some() {
+                        return false;
+                    }
+                }
             }
-            pause = (pause * 2).min(8);
-            // A new save will sync this commit and the newer one together.
-            watching.load(Ordering::Relaxed)
-                && pending_changes(dir).is_some_and(|p| p.branch == branch && p.entries.is_empty())
+            watching.load(Ordering::Relaxed) && began.elapsed() < LOST_AFTER
         });
         match result {
             Ok(revision) => {
@@ -725,6 +781,9 @@ fn watch_saves(
                     break;
                 }
             }
+            // The next sync pushes both commits together. Only its outcome
+            // should reach the terminal.
+            Err(_) if queued.is_some() => failed = None,
             Err(err) => {
                 failed = Some(pending);
                 report_sync_error(tell, err);
@@ -878,13 +937,14 @@ impl Synced {
 /// the result stopped being wanted before the rebuild was done.
 pub(crate) fn send_changes(
     dir: &Path,
+    source: &LiveSource,
     agent: &dyn Ask,
     going: &dyn Fn() -> bool,
     doing: &dyn Fn(&str),
 ) -> Result<Option<Rebuilt>> {
     let began = Instant::now();
     doing("Sending your changes");
-    let revision = build::commit_and_push(dir)?;
+    let revision = build::sync_on_branch(dir, Some(source), |_| false)?;
     follow(
         Synced::new(revision, began, None),
         agent,
@@ -1752,7 +1812,9 @@ mod tests {
         let next = pending_changes(&root).unwrap();
         assert_eq!(initial.entries, next.entries);
         assert_ne!(initial, next);
-        assert!(build::sync_on_branch(&root, Some("other"), |_| false).is_err());
+        git(&["remote", "add", "origin", "."]);
+        let other = LiveSource::new(&root, "other".into()).unwrap();
+        assert!(build::sync_on_branch(&root, Some(&other), |_| false).is_err());
         assert_eq!(pending_changes(&root).unwrap(), next);
         fs::remove_dir_all(&root).unwrap();
     }

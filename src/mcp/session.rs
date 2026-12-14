@@ -70,6 +70,7 @@ pub enum Phase {
 pub struct Session {
     dir: PathBuf,
     job: Job,
+    source: OnceLock<Option<build::LiveSource>>,
     screen: OnceLock<Screen>,
     /// Whether the open session has been made ready for use.
     ready: AtomicBool,
@@ -182,6 +183,7 @@ impl Session {
         let session = Arc::new(Session {
             dir: dir.to_path_buf(),
             job: Job::start(program, dir, args)?,
+            source: OnceLock::new(),
             screen: OnceLock::new(),
             ready: AtomicBool::new(false),
             rebuild: Mutex::new(Rebuild::Never),
@@ -195,12 +197,17 @@ impl Session {
     /// lack of interest.
     fn attend(&self) {
         while self.job.running() && self.screen.get().is_none() {
-            if let Some(address) = self
-                .job
-                .lines()
-                .iter()
-                .find_map(|line| sim::viewer_in(line))
-            {
+            let lines = self.job.lines();
+            // The CLI may have just created the repository. Record the
+            // destination as soon as the first sync names its branch.
+            if self.source.get().is_none() {
+                if let Some(branch) = lines.iter().find_map(|line| branch_in(line)) {
+                    let _ = self
+                        .source
+                        .set(build::LiveSource::new(&self.dir, branch).ok());
+                }
+            }
+            if let Some(address) = lines.iter().find_map(|line| sim::viewer_in(line)) {
                 let _ = self.screen.set(Screen::new(address));
             }
             thread::sleep(Duration::from_millis(200));
@@ -343,6 +350,9 @@ impl Session {
     /// there, on a thread of its own. Does nothing while a rebuild is going.
     pub fn rebuild(self: &Arc<Self>) -> Result<()> {
         let screen = self.screen()?.clone();
+        let source = self.source.get().cloned().flatten().ok_or_else(|| {
+            anyhow!("could not confirm the original branch and Git destination for this session")
+        })?;
         {
             let mut state = lock(&self.rebuild);
             if matches!(*state, Rebuild::Running { .. }) {
@@ -361,7 +371,7 @@ impl Session {
                     *doing = what.to_string();
                 }
             };
-            let result = sim::send_changes(&session.dir, &screen, &going, &doing);
+            let result = sim::send_changes(&session.dir, &source, &screen, &going, &doing);
             // The new app has been started, which is not yet an app that
             // shows its screen: a picture taken now is of a white one. Nor
             // is it an app that stays: one that crashes as it starts is

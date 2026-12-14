@@ -750,8 +750,11 @@ change is pushed, the app is rebuilt on the same Mac and launched again in the
 simulator, so you see it without starting a new session. Compiler errors show
 up in the terminal and in the viewer. Pass `--no-watch` to turn this off.
 
-The watcher follows the branch that opened the session. It keeps checking
-for edits during a build. The Mac compiles one revision at a time and
+The watcher follows the branch and Git push destination that opened the
+session. It keeps checking for edits during a build. If the connection
+drops during a push, it retries the checked commit for up to four minutes.
+Save again during the outage and the next sync includes the newer edit.
+The Mac compiles one revision at a time and
 skips installing a superseded build when a newer request is already in.
 After a compiler error the running app stays available while you fix it.
 

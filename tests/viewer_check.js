@@ -6,6 +6,9 @@ const { join } = require("node:path");
 const vm = require("node:vm");
 
 const html = readFileSync(join(__dirname, "../templates/viewer.html"), "utf8");
+// The cloud's inline-flex style overrides a browser's default hidden rule.
+assert.match(html, /\.cloud\[hidden\]\s*\{\s*display:\s*none;/);
+assert.match(html, /<button[^>]*id="benchmark"[^>]* hidden>/);
 const script = html.split("<script>")[1].split("</script>")[0];
 const elements = new Map();
 const sockets = new Map();

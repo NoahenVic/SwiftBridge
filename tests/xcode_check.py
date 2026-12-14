@@ -426,7 +426,7 @@ def check(work):
                    check=True, timeout=180)
     Path("helper.done").touch()
     run("sim.yml", "Compile", 600)
-    run("workflow.yml", "Boot simulator")
+    run("sim.yml", "Boot simulator")
     run("sim.yml", "Install and launch", 300)
     os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))
     os.environ["BOTH_DISPLAYS"] = "true" if DEVICE == "iPhone Duo" else "false"

@@ -124,6 +124,13 @@ async function checkTyping() {
 
 async function check() {
   await vm.runInContext(script, context);
+  const setup = context.startupDetails({ cores: 5, startup: {
+    started_at_ms: 1000, assigned_at_ms: 13000, queue_s: 9, install_s: 4, connect_ms: 1123 },
+    runner: { compile_ms: 23300, boot_ms: 50500, parallel: true, xcode: "Xcode-27", helper: "cached" } }, 71000);
+  for (const line of ["5-core Mac", "Window helper cached", "Runner wait 9 s", "Install and launch 4 s",
+    "Compilation 23300 ms", "Boot 50500 ms (overlaps compilation)", "Viewer connection 1123 ms",
+    "Command to first picture 70000 ms", "From runner assignment ≈ 58 s"]) assert(setup.includes(line), line);
+  assert.equal(context.startupDetails({}, null), "");
   await checkTyping();
   context.showBuild({ asked: 1, state: "failed", errors: ["demo.swift:3: error"] });
   assert.equal(element("errors").textContent, "demo.swift:3: error");

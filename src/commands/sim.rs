@@ -42,6 +42,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/workflows/swiftbridge-sim.yml",
         include_str!("../../templates/sim.yml"),
         &[
+            "6f8aa6dfac19a2690278fc024874fd5e0d181ece87dd18ff391723dec6c58dfd",
             "b0b26bdf13945d4505fbd98813aad5a8dc6145c2fb38df5eb66a6beab4c86d95",
             "9cca796ca7619c61d0165b9d5da3ced988aceacf97c999dd174b2f260c540638",
             "015dc4de54389d3aa9db4c8f72ca0c8bdfbd9aa748c19cac5b45b0fe66c170cc",
@@ -53,6 +54,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
         &[
+            "3008372b7fe75e8c8eb4f13e731c923064581a3a77e94285ad70243a731f2a21",
             "0feb3110379903608512ec8efb52965ba62cd2450fa1d7c17b61f4b30edd2162",
             "5dffc785aae5dc3f187f06444eb099a8127c0fc26a9b7b68c6a7f32136eb4c2c",
             "be54fa66bb99e842b4f6623b75caadd482cd249f80369d52a2420c831a599149",
@@ -111,6 +113,7 @@ const SETTLE: Duration = Duration::from_millis(180);
 const REBUILD_LIMIT: Duration = Duration::from_secs(900);
 
 pub fn run(args: SimArgs) -> Result<()> {
+    let started = SystemTime::now();
     let dir = std::env::current_dir().context("cannot read the current folder")?;
     let cfg = Config::load(&dir)?;
     let device = match &args.device {
@@ -186,7 +189,7 @@ pub fn run(args: SimArgs) -> Result<()> {
         let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
         let may_retry = attempt < build::RUNNER_ATTEMPTS;
         let result = session(
-            &dir, &slug, &branch, &run, &token, &args, &device, live, may_retry,
+            &dir, &slug, &branch, &run, &token, &args, &device, live, may_retry, started,
         );
         ui::set_interrupt_hook(None);
 
@@ -230,6 +233,7 @@ fn session(
     wanted: &str,
     live: Live,
     may_retry: bool,
+    started: SystemTime,
 ) -> Result<bool> {
     let watched = match build::watch(slug, run, &live, Some(OPEN_STEP)) {
         Ok(watched) => watched,
@@ -238,7 +242,7 @@ fn session(
             return Err(err);
         }
     };
-    if let Watched::Finished(_) = watched {
+    let Watched::Reached(job) = watched else {
         if may_retry && build::had_no_runner(slug, run) {
             live.clear();
             return Err(anyhow::Error::new(NoRunner));
@@ -258,9 +262,10 @@ fn session(
         println!("  {}", style(&run.url).dim());
         println!();
         return Err(ui::reported());
-    }
+    };
 
     live.set_message("Connecting to the simulator");
+    let connecting = Instant::now();
     let connected = (|| -> Result<(Remote, Value, Server)> {
         let remote = Remote::new(&session_address(dir, slug, run)?, token);
         let info = remote.wait_until_ready()?;
@@ -282,8 +287,11 @@ fn session(
         live.clear();
         bail!("cannot find the local viewer's port");
     };
+    let mut startup = startup_times(run, &job, started);
+    startup["connect_ms"] = (connecting.elapsed().as_millis() as u64).into();
     let viewer = Arc::new(Viewer {
         remote: remote.clone(),
+        startup,
         key: random_hex(12)?,
         host: format!("127.0.0.1:{port}"),
         ended: AtomicBool::new(false),
@@ -309,9 +317,20 @@ fn session(
     .join(" · ");
     live.set_mood(Mood::Success);
     live.println(ui::ok_line(format!(
-        "Simulator ready  {}",
+        "Simulator connected  {}",
         style(device).dim()
     )));
+    if let Some(seconds) = viewer.startup["queue_s"].as_u64() {
+        live.println(format!(
+            "    {}",
+            style(format!(
+                "Runner wait {} · viewer connection {:.1} s",
+                ui::duration(seconds),
+                connecting.elapsed().as_secs_f32()
+            ))
+            .dim()
+        ));
+    }
     if let Some(note) = device::mismatch(wanted, info["device"].as_str()) {
         live.println(format!("  {} {note}", style("!").yellow().bold()));
     }
@@ -414,6 +433,53 @@ pub(crate) fn viewer_in(line: &str) -> Option<&str> {
         && !key.is_empty()
         && key.chars().all(|c| c.is_ascii_hexdigit());
     valid.then_some(address)
+}
+
+/// Keep GitHub's queue and step durations on its own clock. Only numbers
+/// from known steps go to the viewer, never URLs, job logs or credentials.
+fn startup_times(run: &Run, job: &Value, started: SystemTime) -> Value {
+    let mut times = serde_json::json!({});
+    if let Ok(started) = started.duration_since(UNIX_EPOCH) {
+        times["started_at_ms"] = (started.as_millis() as u64).into();
+    }
+    let steps = job["steps"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let assigned = steps
+        .iter()
+        .find(|step| step["name"] == "Set up job")
+        .and_then(|step| step["started_at"].as_str())
+        .or_else(|| job["started_at"].as_str());
+    if let Some(seconds) = build::seconds_between(run.created_at.as_deref(), assigned) {
+        times["queue_s"] = seconds.into();
+    }
+    if let Some(stamp) = assigned.and_then(build::parse_timestamp) {
+        times["assigned_at_ms"] = (stamp * 1000).into();
+    }
+    for step in steps {
+        if step["conclusion"] != "success" {
+            continue;
+        }
+        let key = match step["name"].as_str().unwrap_or_default() {
+            "Restore the session's tools"
+            | "Install the session's tools"
+            | "Restore the window helper" => "tools_s",
+            "Generate Xcode project" | "Pick a simulator" => "prepare_s",
+            "Install and launch" => "install_s",
+            "Open the Simulator window" | "Start remote control" => "controls_s",
+            "Get the video ready" | "Start the session's agent" => "video_s",
+            "Wait for the simulator to answer quickly" => "settle_s",
+            "Open session" | "Share session address" => "share_s",
+            _ => continue,
+        };
+        if let Some(seconds) =
+            build::seconds_between(step["started_at"].as_str(), step["completed_at"].as_str())
+        {
+            times[key] = (times[key].as_u64().unwrap_or(0) + seconds).into();
+        }
+    }
+    times
 }
 
 /// What the source watcher tells the session's main loop.
@@ -1203,6 +1269,7 @@ fn from_tunnel(status: u16, kind: &str) -> bool {
 /// What the local viewer page talks to.
 struct Viewer {
     remote: Remote,
+    startup: Value,
     /// Random part of the viewer's address.
     key: String,
     /// The only `Host` header accepted.
@@ -1213,6 +1280,17 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn info(&self) -> Result<Reply> {
+        let mut reply = self.remote.get("/info")?;
+        if reply.status == 200 {
+            if let Ok(Value::Object(mut object)) = serde_json::from_slice(&reply.body) {
+                object.insert("startup".into(), self.startup.clone());
+                reply.body = serde_json::to_vec(&object)?;
+            }
+        }
+        Ok(reply)
+    }
+
     /// Notes whether a request to the Mac was answered.
     fn heard(&self, answered: bool) {
         if let Ok(mut silence) = self.silence.lock() {
@@ -1319,7 +1397,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
         }
         (Method::Get, "video") => return relay_video(request, viewer),
         (Method::Get, "input") => return relay_input(request, viewer),
-        (Method::Get, "info") => viewer.remote.get("/info"),
+        (Method::Get, "info") => viewer.info(),
         (Method::Get, "elements") => viewer.remote.get("/elements"),
         (Method::Get, "logs") => viewer.remote.get("/logs"),
         (Method::Get, "frame") => {
@@ -1498,6 +1576,32 @@ fn join_sockets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_wait_and_step_timings_exclude_skipped_steps_and_private_job_data() {
+        let run = Run {
+            id: "1".into(),
+            number: 2,
+            url: "private".into(),
+            created_at: Some("2026-03-04T23:59:59Z".into()),
+        };
+        let job = serde_json::json!({"url": "private", "steps": [
+            {"name":"Set up job", "started_at":"2026-03-05T00:00:12Z"},
+            {"name":"Install the session's tools","conclusion":"success",
+             "started_at":"2026-03-05T00:00:15Z","completed_at":"2026-03-05T00:00:20Z"},
+            {"name":"Restore the window helper","conclusion":"success",
+             "started_at":"2026-03-05T00:00:20Z","completed_at":"2026-03-05T00:00:22Z"},
+            {"name":"Start remote control","conclusion":"skipped",
+             "started_at":"2026-03-05T00:00:28Z","completed_at":"2026-03-05T00:00:31Z"},
+        ]});
+        let result = startup_times(&run, &job, UNIX_EPOCH + Duration::from_secs(999));
+        assert_eq!(result["queue_s"], 13);
+        assert_eq!(result["tools_s"], 7);
+        assert_eq!(result["started_at_ms"], 999_000);
+        assert!(result["assigned_at_ms"].is_u64());
+        assert!(result.get("controls_s").is_none());
+        assert!(!result.to_string().contains("private"));
+    }
 
     #[test]
     fn watcher_distinguishes_saves_to_the_same_path_and_respects_git() {

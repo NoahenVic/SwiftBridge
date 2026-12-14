@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -155,6 +156,70 @@ class RuntimeTests(unittest.TestCase):
                 runtime.check_device("ABC")
             with self.assertRaisesRegex(runtime.SimulatorError, "disappeared"):
                 runtime.check_device("other")
+
+    def test_only_large_macs_boot_alongside_compilation_and_never_twice(self):
+        for cores in (None, 3, 4, 5, 16):
+            parallel = (cores or 0) >= 5
+            boot_started = threading.Event()
+            compiled = threading.Event()
+
+            def boot(udid):
+                self.assertEqual(udid, "ABC")
+                boot_started.set()
+                self.assertTrue(compiled.wait(2))
+                return 3210
+
+            def compile_app(command):
+                if parallel:
+                    self.assertTrue(boot_started.wait(2))
+                    self.assertEqual(int(command[command.index("-jobs") + 1]), min(8, cores - 2))
+                else:
+                    self.assertFalse(boot_started.is_set())
+                    self.assertNotIn("-jobs", command)
+                self.assertIn("COMPILER_INDEX_STORE_ENABLE=NO", command)
+                self.assertIn("id=ABC", command)
+                compiled.set()
+                return subprocess.CompletedProcess(command, 0)
+
+            with self.subTest(cores=cores), patch.dict(os.environ, SIM_UDID="ABC", SCHEME="Demo", SIM_BOOTED=""), \
+                    patch.object(Path, "glob", return_value=[Path("Demo.xcodeproj")]), \
+                    patch.object(runtime, "export", side_effect=os.environ.update), \
+                    patch.object(runtime.os, "cpu_count", return_value=cores), \
+                    patch.object(runtime, "boot", side_effect=boot) as started, \
+                    patch.object(subprocess, "run", side_effect=compile_app):
+                runtime.compile_session()
+                self.assertEqual(boot_started.is_set(), parallel)
+                runtime.session_boot()
+                started.assert_called_once_with("ABC")
+                self.assertIn("SIM_COMPILE_MS", os.environ)
+                self.assertEqual(os.environ["SIM_BOOT_MS"], "3210")
+
+    def test_parallel_boot_failure_preserves_diagnostics_and_compiler_exit_status(self):
+        with patch.dict(os.environ, SIM_UDID="ABC", SCHEME="Demo"), \
+                patch.object(Path, "glob", return_value=[Path("Demo.xcodeproj")]), \
+                patch.object(runtime, "export"), patch.object(runtime.os, "cpu_count", return_value=5), \
+                patch.object(runtime, "boot", side_effect=runtime.SimulatorError("runtime disappeared")), \
+                patch.object(subprocess, "run") as run:
+            run.return_value.returncode = 0
+            with self.assertRaisesRegex(runtime.SimulatorError, "runtime disappeared"):
+                runtime.compile_session()
+            run.return_value.returncode = 65
+            with self.assertRaises(SystemExit) as failure:
+                runtime.compile_session()
+            self.assertEqual(failure.exception.code, 65)
+
+    def test_session_cache_matches_source_toolchain_and_image_and_keeps_full_clock(self):
+        script = (Path(runtime.__file__).parent / "sim.yml").read_text()
+        key = next(line for line in script.splitlines() if "key: swiftbridge-screen-" in line)
+        for item in ["runner.arch", "steps.runner.outputs.image", "steps.runner.outputs.xcode",
+                     "hashFiles('.github/swiftbridge/sim_screen.swift')"]:
+            self.assertIn(item, key)
+        self.assertIn('if [ "$HELPER_HIT" = true ]', script)
+        self.assertIn('swiftc -O -o "$RUNNER_TEMP/sim_screen"', script)
+        before, after = script.split("- name: Open session")
+        self.assertIn("Wait for the simulator to answer quickly", before)
+        self.assertNotIn("SESSION_ENDS=$(", before)
+        self.assertIn("$(date +%s) + MINUTES * 60", after)
 
     def test_uses_the_selected_xcode_and_keeps_old_shortcuts_out_of_device_hub(self):
         with tempfile.TemporaryDirectory() as work:

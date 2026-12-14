@@ -67,7 +67,20 @@ jobs:
       # same, and is then back in a few seconds.
       - name: Look up the runner
         id: runner
-        run: echo "image=${ImageOS:-own}-${ImageVersion:-0}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "image=${ImageOS:-own}-${ImageVersion:-0}" >> "$GITHUB_OUTPUT"
+          VERSION=$(xcodebuild -version)
+          echo "$VERSION"
+          XCODE=$(echo "$VERSION" | tr -s ' \n' '-' | sed 's/-$//')
+          echo "xcode=$XCODE" >> "$GITHUB_OUTPUT"
+          echo "SIM_XCODE=$XCODE" >> "$GITHUB_ENV"
+
+      - name: Restore the window helper
+        id: helper
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sim_screen
+          key: swiftbridge-screen-1-${{ runner.arch }}-${{ steps.runner.outputs.image }}-${{ steps.runner.outputs.xcode }}-${{ hashFiles('.github/swiftbridge/sim_screen.swift') }}
 
       - name: Restore the session's tools
         id: tools
@@ -81,6 +94,7 @@ jobs:
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           PREFIX=$(brew --prefix)
           KEPT="$RUNNER_TEMP/swiftbridge-tools"
+          TOOL_SOURCE=installed
           usable() {
             cloudflared --version > /dev/null 2>&1 && ffmpeg -version > /dev/null 2>&1
           }
@@ -95,14 +109,17 @@ jobs:
               fi
             done
             if usable; then
+              TOOL_SOURCE=cached
               echo "Using the tools kept from an earlier session"
             else
               echo "The tools kept from an earlier session do not run on this Mac"
+              TOOL_SOURCE=cold
               rm -f "$PREFIX/bin/cloudflared" "$PREFIX/bin/ffmpeg"
               brew reinstall cloudflared ffmpeg || true
             fi
           fi
           if ! usable; then
+            TOOL_SOURCE=cold
             ls "$PREFIX/Cellar" 2> /dev/null | sort > "$RUNNER_TEMP/kegs.before"
             # A session without them still opens: the steps further on try
             # again, and say what is missing.
@@ -122,6 +139,7 @@ jobs:
               fi
             fi
           fi
+          echo "SIM_TOOLS=$TOOL_SOURCE" >> "$GITHUB_ENV"
 
       - name: Generate Xcode project
         run: |
@@ -155,25 +173,29 @@ jobs:
       - name: Pick a simulator
         id: pick
         timeout-minutes: 3
+        env:
+          HELPER_HIT: ${{ steps.helper.outputs.cache-hit }}
         run: |
-          xcodebuild -version
           python3 .github/swiftbridge/sim_runtime.py pick
           RUNTIME=$(sed -n 's/^SIM_RUNTIME=//p' "$GITHUB_ENV" | tail -n 1)
 
           # WebDriverAgent is compiled once per Xcode version and then reused.
-          XCODE=$(xcodebuild -version | tr -s ' \n' '-' | sed 's/-$//')
-          echo "toolchain=$XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$SIM_XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
 
           # Everything the session needs besides the app is made ready in the
           # background while the app compiles, so none of it is waited for.
-          # (Booting the simulator at the same time was tried and made the
-          # compile several times slower, so the boot waits its turn.)
-
-          # The helper that drives the Simulator's window.
-          (
-            swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift || true
+          # Only use a matching helper if it actually runs on this Mac.
+          if [ "$HELPER_HIT" = true ] && [ -x "$RUNNER_TEMP/sim_screen" ] && \
+              "$RUNNER_TEMP/sim_screen" check > "$RUNNER_TEMP/helper.log" 2>&1; then
+            echo "SIM_HELPER=cached" >> "$GITHUB_ENV"
             touch "$RUNNER_TEMP/helper.done"
-          ) > "$RUNNER_TEMP/helper.log" 2>&1 &
+          else
+            echo "SIM_HELPER=cold" >> "$GITHUB_ENV"
+            (
+              swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift || true
+              touch "$RUNNER_TEMP/helper.done"
+            ) > "$RUNNER_TEMP/helper.log" 2>&1 &
+          fi
 
           # The tunnel. Its program and the video encoder are there by now;
           # where they are not, they are installed here, one after the other,
@@ -227,26 +249,12 @@ jobs:
 
       - name: Compile
         run: |
-          PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
-          if [ -z "$PROJECT" ]; then
-            echo "error: no Xcode project found in the repository root"
-            exit 1
-          fi
-          xcodebuild \
-            -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -configuration Debug \
-            -destination "id=$SIM_UDID" -destination-timeout 120 \
-            -derivedDataPath build \
-            -quiet \
-            CODE_SIGNING_ALLOWED=NO \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            build
+          python3 .github/swiftbridge/sim_runtime.py compile-session
 
       - name: Boot simulator
         timeout-minutes: 5
         run: |
-          python3 .github/swiftbridge/sim_runtime.py boot
+          python3 .github/swiftbridge/sim_runtime.py session-boot
 
       - name: Install and launch
         timeout-minutes: 5
@@ -506,6 +514,13 @@ jobs:
           echo "Session ended"
 
       # After the session, so that nobody waits for it.
+      - name: Keep the window helper
+        if: always() && steps.screen.outputs.route == 'window' && steps.helper.outputs.cache-hit != 'true' && steps.helper.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sim_screen
+          key: ${{ steps.helper.outputs.cache-primary-key }}
+
       - name: Keep the session's tools
         if: always() && env.packed == 'true' && steps.tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

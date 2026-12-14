@@ -33,6 +33,7 @@ const V08_WORKFLOW: &str = "e03081063a0d847de24002761fad4c9bfa109ccb71080def45ae
 const PREVIEW_WORKFLOW: &str = "3c1dfa65dcf44e8d56f15e0e92a3e839237645a7a71cd174d7018c5526cc9096";
 const OUTER_WORKFLOW: &str = "7229647538be49016df9f9fe923209ac86ccda8b99fee78cf23c80bf7f9b0c03";
 const PREVIEW_RUNTIMES: &[&str] = &[
+    "be744ab484148c1f088b66c385ef1978c70a6100fe63430603c74153755d7971",
     "1eba1ccb845d3a55f05d892a3fba582074f9ccd026848753caeb737cabddcfcc",
     "ba6217818129b9058c1120cde70fff78bcd4a6c889b7f508738d6bc478a72c8a",
 ];
@@ -44,6 +45,7 @@ pub(crate) struct Run {
     pub(crate) id: String,
     pub(crate) number: u64,
     pub(crate) url: String,
+    pub(crate) created_at: Option<String>,
 }
 
 /// How watching a run ended.
@@ -51,7 +53,7 @@ pub(crate) enum Watched {
     /// The run finished, with this conclusion (`success`, `failure`, ...).
     Finished(String),
     /// The run reached the step it was asked to wait for, and is still going.
-    Reached,
+    Reached(Value),
 }
 
 pub(super) fn check_runner(runner: &str) {
@@ -140,7 +142,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
         ui::set_interrupt_note(None);
         let conclusion = match watched {
             Ok(Watched::Finished(conclusion)) => conclusion,
-            Ok(Watched::Reached) => unreachable!("no step was given to wait for"),
+            Ok(Watched::Reached(_)) => unreachable!("no step was given to wait for"),
             Err(err) => {
                 live.clear();
                 return Err(err);
@@ -680,8 +682,10 @@ fn start_run(slug: &str, branch: &str, workflow: &str, fields: &[String]) -> Res
         sleep(Duration::from_secs(3));
     }
 
-    for _ in 0..40 {
-        sleep(Duration::from_secs(2));
+    for attempt in 0..=40 {
+        if attempt > 0 {
+            sleep(Duration::from_secs(2));
+        }
         let out = proc::exec(
             "gh",
             &[
@@ -696,7 +700,7 @@ fn start_run(slug: &str, branch: &str, workflow: &str, fields: &[String]) -> Res
                 "--limit",
                 "10",
                 "--json",
-                "databaseId,displayTitle,number,url",
+                "databaseId,displayTitle,number,url,createdAt",
             ],
             None,
         )?;
@@ -719,6 +723,7 @@ fn start_run(slug: &str, branch: &str, workflow: &str, fields: &[String]) -> Res
                 id: id.to_string(),
                 number: run["number"].as_u64().unwrap_or(0),
                 url: run["url"].as_str().unwrap_or_default().to_string(),
+                created_at: run["createdAt"].as_str().map(str::to_owned),
             });
         }
     }
@@ -748,6 +753,7 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
     let mut misses = 0;
 
     loop {
+        let mut pause = 3;
         match api(&jobs_path) {
             Ok(data) => {
                 misses = 0;
@@ -777,7 +783,12 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
                             }
                             Some("in_progress") => {
                                 if until == Some(name) {
-                                    return Ok(Watched::Reached);
+                                    return Ok(Watched::Reached(job.clone()));
+                                }
+                                if until.is_some()
+                                    && matches!(name, "Open session" | "Share session address")
+                                {
+                                    pause = 1;
                                 }
                                 // A Mac has picked the run up, so the wait is over.
                                 live.set_mood(Mood::Calm);
@@ -812,18 +823,18 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
                 }
             }
         }
-        sleep(Duration::from_secs(3));
+        sleep(Duration::from_secs(pause));
     }
 }
 
-fn seconds_between(start: Option<&str>, end: Option<&str>) -> Option<u64> {
+pub(super) fn seconds_between(start: Option<&str>, end: Option<&str>) -> Option<u64> {
     let elapsed = parse_timestamp(end?)? - parse_timestamp(start?)?;
     u64::try_from(elapsed).ok()
 }
 
 /// Parses the start of an ISO 8601 timestamp (`2026-11-30T12:34:56...`) into
 /// seconds since the Unix epoch. GitHub reports these in UTC.
-fn parse_timestamp(text: &str) -> Option<i64> {
+pub(super) fn parse_timestamp(text: &str) -> Option<i64> {
     let field = |from: usize, to: usize| -> Option<i64> { text.get(from..to)?.parse().ok() };
     let (year, month, day) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
     let (hour, minute, second) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);

@@ -305,6 +305,7 @@
   let windowMode = false; // true when the picture is the Simulator's own window
   let live = null;       // the connection that carries touches as they happen
   let away = false;      // true while the Mac is not answering
+  let firstPictureAt = null;
 
   // What the program on this computer answers when the Mac did not.
   const AWAY = 504;
@@ -400,7 +401,37 @@
   function fitPicture(width, height) {
     if (width && height) document.documentElement.style.setProperty("--shape", String(width / height));
   }
+
+  function startupDetails(session, first) {
+    const times = session.startup || {};
+    const mac = session.runner || {};
+    const lines = [mac.xcode, session.cores ? session.cores + "-core Mac" : "",
+      mac.tools ? "Tools " + mac.tools : "", mac.helper ? "Window helper " + mac.helper : ""].filter(Boolean);
+    const stages = { queue_s: "Runner wait", tools_s: "Tool setup", prepare_s: "Project and device",
+      install_s: "Install and launch", controls_s: "Remote control", video_s: "Video",
+      settle_s: "Settle", share_s: "Share session" };
+    for (const [key, title] of Object.entries(stages)) {
+      if (Number.isFinite(times[key])) lines.push(title + " " + times[key] + " s");
+    }
+    if (Number.isFinite(mac.compile_ms)) lines.push("Compilation " + mac.compile_ms + " ms");
+    if (Number.isFinite(mac.boot_ms))
+      lines.push("Boot " + mac.boot_ms + " ms" + (mac.parallel ? " (overlaps compilation)" : ""));
+    if (Number.isFinite(times.connect_ms)) lines.push("Viewer connection " + times.connect_ms + " ms");
+    if (first && times.started_at_ms && first >= times.started_at_ms)
+      lines.push("Command to first picture " + (first - times.started_at_ms) + " ms");
+    if (first && times.assigned_at_ms && first >= times.assigned_at_ms)
+      lines.push("From runner assignment ≈ " + Math.round((first - times.assigned_at_ms) / 1000) + " s");
+    return lines.join("\n");
+  }
+
+  function firstPicture() {
+    if (firstPictureAt !== null || ended) return;
+    firstPictureAt = Date.now();
+    if (info) element("device").title = startupDetails(info, firstPictureAt);
+  }
+
   screen.onload = () => {
+    if (!videoLive) firstPicture();
     if (windowMode && !videoLive) fitPicture(screen.naturalWidth, screen.naturalHeight);
   };
 
@@ -414,6 +445,7 @@
       if (info.mode !== "window" || (!videoLive && !picture)) fitPicture(info.width, info.height);
       const name = [info.device, info.runtime].filter(Boolean).join(" · ");
       label("device", name || "simulator", "live");
+      element("device").title = startupDetails(info, firstPictureAt);
       if (info.mode === "window" && !windowMode) {
         windowMode = true;
         if (videoLive) fitPicture(canvas.width, canvas.height);
@@ -524,6 +556,7 @@
           }
           paint.drawImage(next, 0, 0);
           recordPaint(next.timestamp);
+          firstPicture();
           shown += 1;
           if (!videoLive) {
             videoLive = true;
@@ -863,10 +896,11 @@
   }, 1000);
   setInterval(() => { if (!ended) loadInfo(); }, 2000);
 
-  loadInfo().then(() => {
-    watchScreen();
-    watchVideo();
-  });
+  // The proxy already contacted the agent. Start opening video while the
+  // metadata travels through the tunnel instead of paying a full extra trip.
+  watchVideo();
+  watchScreen();
+  loadInfo();
 </script>
 </body>
 </html>

@@ -110,6 +110,7 @@ def boot(udid):
     # Pick already verified the runtime. Avoid listing the entire inventory
     # while the device is starting, when CoreSimulator can be very busy.
     print("Waiting up to 180 seconds for the simulator to finish booting.", flush=True)
+    began = time.monotonic()
     try:
         command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180)
     except SimulatorError as error:
@@ -119,6 +120,62 @@ def boot(udid):
             raise SimulatorError(f"{error}. {reason}") from error
         raise SimulatorError(f"{error}. Retry on a fresh runner.") from error
     print("Simulator is ready.", flush=True)
+    return round((time.monotonic() - began) * 1000)
+
+
+def build_command(project, scheme, udid, jobs=None, wait=120):
+    """Keep the live session's first build and subsequent edits incremental."""
+    return [
+        "xcodebuild", "-project", str(project), "-scheme", scheme,
+        "-configuration", "Debug", "-destination", f"id={udid}",
+        "-destination-timeout", str(wait), "-derivedDataPath", "build",
+        *(["-jobs", str(jobs)] if jobs else []),
+        "-quiet", "CODE_SIGNING_ALLOWED=NO", "COMPILER_INDEX_STORE_ENABLE=NO", "build",
+    ]
+
+
+def compile_session():
+    """Share a larger runner with CoreSimulator. On a small Mac booting
+    and compiling together can take several times as long as doing each
+    alone. Never launch a second boot or reset the bootstatus deadline."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    projects = sorted(Path(".").glob("*.xcodeproj"))
+    if not projects:
+        raise SimulatorError("no Xcode project found in the repository root")
+    udid = os.environ["SIM_UDID"]
+    cores = os.cpu_count() or 0
+    jobs = min(8, cores - 2) if cores >= 5 else None
+    command = build_command(projects[0], os.environ["SCHEME"], udid, jobs)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        booting = worker.submit(boot, udid) if jobs else None
+        print(f"Compiling on {cores} cores, simulator boot "
+              f"{'in parallel' if booting else 'after compilation'}.", flush=True)
+        began = time.monotonic()
+        try:
+            result = subprocess.run(command)
+        except OSError as error:
+            raise SimulatorError(f"could not start xcodebuild: {error}") from error
+        elapsed = round((time.monotonic() - began) * 1000)
+        print(f"App compilation took {elapsed} ms.", flush=True)
+        if result.returncode:
+            # Keep xcodebuild's own diagnostics and exit code.
+            raise SystemExit(result.returncode)
+        export(SIM_COMPILE_MS=str(elapsed))
+        if booting:
+            milliseconds = booting.result()
+            export(SIM_BOOTED=udid, SIM_BOOT_MS=str(milliseconds))
+            print(f"Parallel simulator boot took {milliseconds} ms.", flush=True)
+
+
+def session_boot():
+    udid = os.environ["SIM_UDID"]
+    if os.environ.get("SIM_BOOTED") == udid:
+        print("The simulator finished booting alongside the build.")
+        return
+    milliseconds = boot(udid)
+    export(SIM_BOOT_MS=str(milliseconds))
+    print(f"Simulator boot took {milliseconds} ms.", flush=True)
 
 
 def host(developer, udid):
@@ -225,6 +282,10 @@ def main(action):
         pick()
     elif action == "boot":
         boot(os.environ["SIM_UDID"])
+    elif action == "compile-session":
+        compile_session()
+    elif action == "session-boot":
+        session_boot()
     elif action == "status-bar":
         try:
             command(["xcrun", "simctl", "status_bar", os.environ["SIM_UDID"], "override",

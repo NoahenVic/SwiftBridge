@@ -667,6 +667,18 @@ A session is built to hold up on the smaller Mac. It opens only once the video
 can start, so the first thing you see moves. A rebuild runs at low priority,
 taking what drawing and recording the screen leave over.
 
+On runners with five or more cores the first build shares the Mac with
+simulator boot. Smaller runners finish compilation first. The same
+three-minute boot deadline applies in both cases. A matching, working
+window helper can be reused between sessions.
+
+Hover over the device name to see the Xcode version, core count, cache
+use, runner wait and startup timings. Overlapping stages count toward
+the total only once. The first picture is timed from starting the command,
+including any repository setup. Time since runner assignment is approximate
+because GitHub reports whole seconds on a separate clock. Check that the
+app responds to a tap before recording an interactive startup time.
+
 A program that reads the screen needs more than a video that moves: it asks
 the simulator what is on its screen, and a simulator that has just booted on
 the smaller Mac answers that slowly or not at all for a minute or two. With

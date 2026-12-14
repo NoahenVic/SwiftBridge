@@ -88,6 +88,16 @@ SIM_UDID = os.environ.get("SIM_UDID", "")
 # The app, and the two files that keep what it prints from every start of it.
 APP_BUNDLE = os.environ.get("APP_BUNDLE_ID", "")
 APP_FILES = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+STARTUP = {
+    "xcode": os.environ.get("SIM_XCODE", ""),
+    "tools": os.environ.get("SIM_TOOLS", ""),
+    "helper": os.environ.get("SIM_HELPER", ""),
+    "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
+}
+for key in ("compile_ms", "boot_ms"):
+    value = os.environ.get("SIM_" + key.upper(), "")
+    if re.fullmatch(r"\d{1,9}", value):
+        STARTUP[key] = int(value)
 APP_OUT, APP_ERR = os.path.join(APP_FILES, "app.out"), os.path.join(APP_FILES, "app.err")
 # Where macOS writes down why a program stopped.
 CRASH_REPORTS = os.path.expanduser("~/Library/Logs/DiagnosticReports")
@@ -1809,13 +1819,8 @@ class Rebuild:
         it than it takes by itself, and tried once more when it still does
         not; when that fails the same way, the rebuild is reported as the
         Mac's failure and not as a change that does not build."""
-        command = [
-            "xcodebuild", "-project", project, "-scheme", SCHEME,
-            "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
-            "-destination-timeout", str(DEVICE_WAIT),
-            "-derivedDataPath", "build", "-jobs", str(max(1, min(8, (os.cpu_count() or 3) - 1))),
-            "-quiet", "CODE_SIGNING_ALLOWED=NO", "COMPILER_INDEX_STORE_ENABLE=NO", "build",
-        ]
+        jobs = max(1, min(8, (os.cpu_count() or 3) - 1))
+        command = sim_runtime.build_command(project, SCHEME, SIM_UDID, jobs, DEVICE_WAIT)
         try:
             return self.step("Compiling", command, 900)
         except BuildFailed as failure:
@@ -2088,6 +2093,7 @@ class Handler(BaseHTTPRequestHandler):
                     # GitHub hands out Macs with three cores and with five,
                     # and big animations are only smooth on the larger.
                     "cores": os.cpu_count() or 0,
+                    "runner": STARTUP,
                     "seconds_left": max(0, int(session_ends() - time.time())),
                     "video": VIDEO.codec is not None,
                     "pictures_per_second": PICTURES.per_second(),

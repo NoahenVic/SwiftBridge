@@ -14,6 +14,7 @@ const sent = [];
 const posts = [];
 const painted = [];
 let redraw, decoder, shape;
+let now = 100;
 const noop = () => {};
 function element(id) {
   if (!elements.has(id)) elements.set(id, {
@@ -33,11 +34,13 @@ const context = vm.createContext({
   location: { pathname: "/", protocol: "http:", host: "localhost" },
   addEventListener: (type, fn) => { handlers[type] = fn; },
   setInterval: noop, setTimeout: noop, clearTimeout: noop,
-  btoa, TextEncoder, performance,
+  btoa, TextEncoder, AbortController, URL, performance: { now: () => now },
   requestAnimationFrame(fn) { assert.equal(redraw, undefined); redraw = fn; return 1; },
   cancelAnimationFrame() { redraw = undefined; },
   fetch: async (path, request) => {
-    if (path === "/info") return { ok: true, json: async () => ({ width: 536, height: 778, mode: "window" }) };
+    if (path === "/info") return { ok: true, json: async () => ({
+      width: 536, height: 778, mode: "window", input_ping: true,
+    }) };
     if (request.method === "POST") {
       posts.push([path, JSON.parse(request.body)]);
       return { ok: true };
@@ -48,6 +51,7 @@ const context = vm.createContext({
     static OPEN = 1;
     constructor(url) { sockets.set(url, this); }
     send(message) { sent.push(message); }
+    close() { this.readyState = 3; }
   },
   EncodedVideoChunk: class {
     constructor(chunk) { this.type = chunk.type; }
@@ -61,8 +65,8 @@ const context = vm.createContext({
   },
 });
 
-function frame(displayWidth, displayHeight) {
-  const image = { displayWidth, displayHeight, close() { assert(!this.closed); this.closed = true; } };
+function frame(displayWidth, displayHeight, timestamp) {
+  const image = { displayWidth, displayHeight, timestamp, close() { assert(!this.closed); this.closed = true; } };
   decoder.output(image);
   return image;
 }
@@ -122,8 +126,68 @@ async function checkTyping() {
   sent.length = 0;
 }
 
+async function checkRecovery(stall) {
+  context.watchVideo();
+  context.openInput();
+  const socket = name => sockets.get("ws://localhost/" + name);
+  const pointer = type => handlers["surface.pointer" + type]({
+    clientX: 200, clientY: 400, pointerId: 99, button: 0, preventDefault: noop,
+  });
+  const start = () => {
+    socket("input").readyState = 1;
+    socket("input").onopen();
+    socket("video").onmessage({ data: JSON.stringify({ codec: "avc1.42001f", through_us: now * 1000 }) });
+    const obsolete = frame(536, 778, now * 1000 - 20);
+    assert(obsolete.closed && !redraw, "cached dependencies should never be painted on reconnect");
+    frame(536, 778, now * 1000);
+    repaint();
+  };
+  start();
+  const oldInput = socket("input"), oldVideo = socket("video"), oldDecoder = decoder;
+  const original = context.fetch;
+  let release, requests = 0;
+  context.fetch = () => new Promise(resolve => { release = resolve; requests++; });
+  const pending = context.loadInfo();
+  await context.loadInfo();
+  assert.equal(requests, 1, "overlapping /info calls while a runner is slow");
+  pointer("down");
+  pointer("move");
+  assert.deepEqual(sent.splice(0), ["d 0.50000 0.50000"]);
+  release({ ok: false, status: 504 });
+  await pending;
+  assert.equal(element("speed").textContent, "waiting for the Mac");
+  assert(!context.canAct() && element("video").hidden && !element("veil").hidden);
+  assert.equal(oldVideo.readyState, 3);
+  assert.equal(oldInput.readyState, 3);
+  assert.equal(oldDecoder.state, "closed");
+  now += stall;
+  pointer("down"); pointer("up");
+  handlers.paste({ clipboardData: { getData: () => "not delivered" }, preventDefault: noop });
+  context.fetch = original;
+  await context.loadInfo();
+  assert(!context.canAct(), "metadata alone must not enable stale input");
+  assert.notEqual(oldInput, socket("input"));
+  assert.notEqual(oldVideo, socket("video"));
+  oldVideo.onclose(); oldInput.onclose();
+  repaint();  // A move was queued before the disconnect.
+  start();
+  pointer("up");  // A release from the old socket must also be ignored.
+  assert.deepEqual(sent, []);
+  assert.deepEqual(posts, []);
+  assert(context.canAct() && element("veil").hidden);
+  pointer("down"); pointer("up");
+  assert.deepEqual(sent.splice(0), ["d 0.50000 0.50000", "u 0.50000 0.50000"]);
+  now += 4500;
+  context.checkInput();
+  assert.deepEqual(sent.splice(0), ["ping"]);
+  now += 105;
+  socket("input").onmessage({ data: "pong" });
+  assert.equal(vm.runInContext("inputTrip", context), 105);
+}
+
 async function check() {
   await vm.runInContext(script, context);
+  context.firstPicture();
   const setup = context.startupDetails({ cores: 5, startup: {
     started_at_ms: 1000, assigned_at_ms: 13000, queue_s: 9, install_s: 4, connect_ms: 1123 },
     runner: { compile_ms: 23300, boot_ms: 50500, parallel: true, xcode: "Xcode-27", helper: "cached" } }, 71000);
@@ -182,8 +246,13 @@ async function check() {
   socket.onclose();
   assert(pending.closed && !redraw && element("video").hidden);
   Object.assign(element("screen"), { naturalWidth: 536, naturalHeight: 778 }).onload();
+  assert.equal(shape, 692 / 624, "a late JPEG cannot replace video on disconnect");
+  vm.runInContext('picture = screen.src = "blob:recent"', context);
+  element("screen").onload();
   assert.equal(shape, 536 / 778);
-  console.log("Viewer typing, rotation, frame backlog and JPEG fallback passed.");
+  await checkRecovery(1500);
+  await checkRecovery(108000);
+  console.log("Viewer typing, rotation, backlog, JPEG fallback, 1.5 s and 108 s recovery passed.");
 }
 
 check().catch(error => { console.error(error); process.exitCode = 1; });

@@ -93,6 +93,54 @@ def check_typing():
 
 check_typing()
 
+
+def check_interruption():
+    window = agent.Window()
+    old, new = object(), object()
+    with patch.object(window, "mouse") as mouse:
+        window.live("d 0.1 0.2", old)
+        window.live("m 0.3 0.4", old)
+        window.live("d 0.5 0.6", new)
+        window.lift(old)
+        window.live("u 0.1 0.2", old)
+        window.live("m 0.3 0.4", old)
+        window.live("u 0.7 0.8", new)
+        window.lift(new)
+        assert [c.args for c in mouse.call_args_list] == [
+            ("down", .1, .2), ("move", .3, .4), ("up", .3, .4), ("down", .5, .6), ("up", .7, .8)]
+        handler = Mock(wfile=io.BytesIO())
+        with patch.object(agent, "DEVICE", window), \
+                patch.object(agent, "read_websocket", return_value=["ping", "d 0.2 0.5"]):
+            agent.Handler.take_input(handler)
+        assert handler.wfile.getvalue() == agent.websocket_frame(1, b"pong")
+        mouse.assert_called_with("up", .2, .5)
+        assert window.touch is None
+
+    # A timed-out helper may already have applied the command. Do not retry.
+    helper = window.input = Mock()
+    helper.poll.return_value = None
+    helper.stdout.fileno.return_value = 7
+    with patch.object(agent.select, "select", return_value=([], [], [])):
+        try:
+            window.send("key 51")
+            assert False, "stuck helper didn't time out"
+        except RuntimeError as error:
+            assert "did not answer" in str(error)
+    helper.kill.assert_called_once()
+    helper.stdin.write.assert_called_once_with("key 51\n")
+    helper.stdout.readline.assert_not_called()
+    for data in (b"\x81", b"\x81\xfe\x01", b"\x81\xff\x00", b"\x81\x81", b"\x81\x84abcdhi"):
+        assert list(agent.read_websocket(io.BytesIO(data))) == []
+    frames = agent.Frames()
+    frames.put(b"stale")
+    frames.produced -= 60
+    assert frames.after(0, 0) is None
+    frames.put(b"new")
+    assert frames.after(0, 0)[2] == b"new"
+
+
+check_interruption()
+
 # A slow socket must jump to a complete group, even during rotation. A
 # second socket that kept up must see every dependent frame in order.
 key = b"\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x65\x88"
@@ -133,10 +181,10 @@ def check_slow_socket():
                 for _ in range(29):
                     video.publish(delta)
             video.publish(key + b"recent")
-        elif len(packets) == 3:
+        elif len(packets) == 4:
             video.restart()
             video.publish(key + b"rotated")
-        elif len(packets) == 5:
+        elif len(packets) == 6:
             raise BrokenPipeError
 
     with tempfile.TemporaryDirectory() as work, patch.object(agent, "VIDEO", video), \
@@ -145,11 +193,43 @@ def check_slow_socket():
         handler.upgrade.return_value = True
         handler.wfile.write.side_effect = write
         agent.Handler.stream_video(handler)
-    assert [packet[0] for packet in packets] == [0x81, 0x82, 0x82, 0x81, 0x82]
-    assert packets[2].endswith(key + b"recent") and packets[4].endswith(key + b"rotated")
+    assert [packet[0] for packet in packets] == [0x81, 0x82, 0x81, 0x82, 0x81, 0x82]
+    assert json.loads(packets[2][2:])["first"] == 302
+    assert packets[3].endswith(key + b"recent") and packets[5].endswith(key + b"rotated")
 
 
 check_slow_socket()
+
+
+def check_resize_gap():
+    video = agent.Video()
+    video.publish(key)
+    video.publish(delta)
+    newest = video.latest_us
+    packets = []
+
+    def write(packet):
+        packets.append(packet)
+        if len(packets) == 3:
+            video.restart(resizing=True)
+        if packet[0] == 0x89:
+            video.publish(key + b"turned")
+        if len(packets) == 6:
+            raise BrokenPipeError
+
+    original = video.after
+    with patch.object(agent, "VIDEO", video), \
+            patch.object(video, "after", side_effect=lambda n, _: original(n, 0)), \
+            patch.object(agent.os.path, "exists", return_value=False):
+        handler = Mock()
+        handler.wfile.write.side_effect = write
+        agent.Handler.stream_video(handler)
+    assert [packet[0] for packet in packets] == [0x81, 0x82, 0x82, 0x89, 0x81, 0x82]
+    assert json.loads(packets[0][2:])["through_us"] == newest
+    assert packets[-1].endswith(key + b"turned")
+
+
+check_resize_gap()
 
 for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
     assert agent.window_profile(model, 3) == (30, 896)

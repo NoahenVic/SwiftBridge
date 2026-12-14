@@ -1,0 +1,182 @@
+// Loaded only for #benchmark. Use the disposable color demo from
+// tests/xcode_check.py. Keep measurements in this tab until the user saves
+// a report. Never include a session URL, screen contents, keys or coordinates.
+window.swiftBridgeBenchmark = (() => {
+  const grid = document.createElement("canvas");
+  grid.width = grid.height = 40;
+  const sample = grid.getContext("2d", { willReadFrequently: true });
+  sample.imageSmoothingEnabled = false;
+  const start = performance.now();
+  const clock = () => Math.round(performance.now() - start);
+  const network = navigator.connection;
+  const report = {
+    network: { type: network?.effectiveType, estimated_downlink_mbps: network?.downlink },
+    startup: {}, responses: [], reloads: [], interruptions: [], video: [],
+    frames: { received: 0, decoded: 0, painted: 0, missed_before_browser: 0 },
+  };
+  const frames = report.frames;
+  let source = null, stream = 0, sequence = 0, highest = 0, lastSample = 0, lastCounts = { ...frames };
+  let lastView = null, touch = null, outage = null, build = null;
+  const changes = [];
+
+  // The middle of the demo is red, green or blue. Its marker is yellow in
+  // portrait and cyan in landscape. Requiring both the marker and the
+  // colored area's geometry excludes a stretched old window during resize.
+  function view(canvas) {
+    sample.drawImage(canvas, 0, 0, 40, 40);
+    const data = sample.getImageData(0, 0, 40, 40).data;
+    const votes = [0, 0, 0], mask = new Uint8Array(1600);
+    let yellow = 0, cyan = 0;
+    for (let i = 0; i < 1600; i++) {
+      const x = i % 40, y = Math.floor(i / 40);
+      const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
+      if (x >= 10 && x < 30 && y >= 4 && y < 19 && g > 155) {
+        if (r > 155 && b < 100) yellow++;
+        if (b > 155 && r < 100) cyan++;
+      }
+      const color = r > Math.max(g, b) + 46 ? 1 : g > Math.max(r, b) + 46 ? 2 :
+        b > Math.max(r, g) + 46 ? 3 : 0;
+      mask[i] = color;
+      if (color && x >= 15 && x < 25 && y >= 15 && y < 25) votes[color - 1]++;
+    }
+    const majority = Math.max(...votes);
+    if (majority < 60) return null;
+    const channel = votes.indexOf(majority);
+    const rows = new Uint8Array(40), columns = new Uint8Array(40);
+    for (let i = 0; i < mask.length; i++) {
+      if (mask[i] !== channel + 1) continue;
+      rows[Math.floor(i / 40)]++;
+      columns[i % 40]++;
+    }
+    const width = Math.max(...rows) * canvas.width, height = Math.max(...columns) * canvas.height;
+    if (width === height || (width > height ? cyan < 3 || cyan <= yellow : yellow < 3 || yellow <= cyan))
+      return null;
+    return { color: ["red", "green", "blue"][channel], pose: width > height ? "landscape" : "portrait" };
+  }
+
+  function checkBuild() {
+    const times = build?.timings;
+    if (build?.state !== "ok" || build.did !== "built" || !times?.saved_at_ms) return;
+    const launch = times.launch_started_us ?? times.launched_us;
+    const before = changes.filter(item => item.at < times.saved_at_ms).pop();
+    const updated = changes.find(item => item.at >= times.saved_at_ms && item.stamp >= launch &&
+      item.color !== before?.color);
+    if (!before || !updated || report.reloads.some(item => item.build === build.finished)) return;
+    const total = updated.at - times.saved_at_ms;
+    const phases = {};
+    for (const [key, value] of Object.entries(times)) {
+      if (key.endsWith("_ms") && key !== "saved_at_ms" && Number.isFinite(value)) phases[key] = value;
+    }
+    report.reloads.push({ build: build.finished, ...phases, from: before.color, to: updated.color,
+      save_to_color_ms: total, under_10s: total < 10000 });
+  }
+
+  function session(info, trip) {
+    const { device, runtime, cores, runner, capture, startup, build: current } = info;
+    report.runner = { device, runtime, cores, ...runner, target_fps: capture?.rate };
+    if (Number.isFinite(trip)) report.network.info_round_trip_ms = Math.round(trip);
+    build = current;
+    checkBuild();
+    if (!startup) return;
+    const { started_at_ms, assigned_at_ms, ...durations } = startup;
+    Object.assign(report.startup, durations);
+    const first = changes[0];
+    if (first && first.at >= started_at_ms) {
+      report.startup.command_to_app_ms = first.at - started_at_ms;
+      if (first.at >= assigned_at_ms) report.startup.assignment_to_app_ms = first.at - assigned_at_ms;
+    }
+  }
+
+  function paint(canvas, stamp) {
+    frames.painted++;
+    const now = clock(), at = Date.now();
+    const current = view(canvas);
+    if (!current) return;
+    if (outage?.connected_ms !== undefined) {
+      outage.current_demo_ms = now;
+      outage.after_reconnection_ms = now - outage.connected_ms;
+      outage = null;
+    }
+    if (lastView?.pose === current.pose && lastView.color === current.color) return;
+    changes.push({ ...current, at, stamp });
+    if (changes.length > 200) changes.splice(1, 1);
+    checkBuild();
+    if (touch && now - touch.at <= 15000) {
+      const rotation = touch.pose !== current.pose;
+      const elapsed = now - touch.at;
+      const same = touch.stream === stream;
+      const action = { at_ms: touch.at, kind: rotation ? "rotation" : "tap",
+        from: rotation ? touch.pose : touch.color, to: rotation ? current.pose : current.color,
+        click_to_paint_ms: elapsed, same_socket: same, pass: rotation ? elapsed <= 500 && same : elapsed < 200 };
+      report.responses.push(action);
+      if (!rotation && report.startup.command_to_response_ms === undefined) {
+        const times = info?.startup;
+        if (times && at >= times.started_at_ms) {
+          report.startup.command_to_response_ms = at - times.started_at_ms;
+          report.startup.under_90s = at - times.started_at_ms < 90000;
+          if (at >= times.assigned_at_ms) report.startup.assignment_to_response_ms = at - times.assigned_at_ms;
+        }
+      }
+    }
+    lastView = current;
+    touch = null;
+  }
+
+  function tick(active, inputTrip, current) {
+    if (current) session(current);
+    const now = clock(), elapsed = now - lastSample;
+    if (elapsed < 100) return;
+    const counts = {};
+    for (const key of Object.keys(frames)) counts[key] = frames[key] - lastCounts[key];
+    report.video.push({ at_ms: now, duration_ms: elapsed, active: active && !document.hidden,
+      ...counts, fps: Math.round(counts.painted * 10000 / elapsed) / 10,
+      mac_fps: current?.video_frames_per_second, input_round_trip_ms: inputTrip });
+    lastCounts = { ...frames };
+    lastSample = now;
+  }
+
+  function snapshot() {
+    const active = report.video.filter(sample => sample.active);
+    const duration = active.reduce((sum, item) => sum + item.duration_ms, 0);
+    const drawn = active.reduce((sum, item) => sum + item.painted, 0);
+    return { ...report, duration_ms: clock(), video_connections: stream,
+      active_ms: duration, active_fps: duration ? Math.round(drawn * 10000 / duration) / 10 : null,
+      received_without_paint: Math.max(0, frames.received - frames.painted) };
+  }
+
+  const save = document.getElementById("benchmark");
+  save.hidden = false;
+  save.addEventListener("click", () => {
+    const file = new Blob([JSON.stringify(snapshot(), null, 2)], { type: "application/json" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(file);
+    link.download = "simulator-timings.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    save.blur();
+  });
+  return {
+    session, paint, tick, snapshot,
+    announce(first, socket) {
+      if (source !== socket) { stream++; source = socket; }
+      sequence = Number.isSafeInteger(first) ? first : 0;
+    },
+    received() {
+      frames.received++;
+      if (sequence) {
+        if (highest && sequence > highest + 1) frames.missed_before_browser += sequence - highest - 1;
+        highest = Math.max(sequence++, highest);
+      }
+    },
+    decoded() { frames.decoded++; },
+    click() { touch = lastView && { ...lastView, stream, at: clock() }; },
+    cancel() { touch = null; },
+    connection(lost) {
+      if (lost) {
+        touch = null;
+        outage = { lost_ms: clock() };
+        report.interruptions.push(outage);
+      } else if (outage) outage.connected_ms = clock();
+    },
+  };
+})();

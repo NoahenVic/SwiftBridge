@@ -265,6 +265,7 @@
   </div>
   <div class="group controls">
     <div class="cloud pill" id="left" hidden></div>
+    <button class="cloud" id="benchmark" title="Save local demo timings as JSON" hidden>Save timings</button>
     <button class="cloud" id="home" title="Go to the home screen">Home</button>
     <button class="cloud end" id="end" title="End the session and release the Mac">End session</button>
   </div>
@@ -306,15 +307,56 @@
   let live = null;       // the connection that carries touches as they happen
   let away = false;      // true while the Mac is not answering
   let firstPictureAt = null;
+  let infoBusy = false;
+  let videoStop = null;
+  let inputStop = null;
+  let waitingForPicture = true;
+  let pictureEpoch = 0;
+  let lastContact = 0;
+  let connectionLostAt = null;
+  let inputTrip = null;
+  let lastVideoTime = 0;
+  let lastVideoArrival = 0;
+  // Only the opt-in demo measures color changes. Regular sessions never
+  // read pixels back from the canvas or keep a trace of user interaction.
+  if (location.hash === "#benchmark") {
+    const script = document.createElement("script");
+    script.src = base + "benchmark.js";
+    document.head.appendChild(script);
+  }
+
+  function canAct() {
+    return !!info && !ended && !away && !waitingForPicture;
+  }
+
+  function waitForPicture() {
+    waitingForPicture = true;
+    pictureEpoch++;
+    screen.style.visibility = "hidden";
+    if (picture) URL.revokeObjectURL(picture);
+    picture = null;
+    element("veil-title").textContent = away ? "Waiting for the Mac" : "Reconnecting";
+    element("veil-text").textContent = "The session is still open. Waiting for a current picture.";
+    element("veil").hidden = false;
+  }
 
   // What the program on this computer answers when the Mac did not.
   const AWAY = 504;
   function setAway(now) {
     if (ended || away === now) return;
     away = now;
-    if (away) label("speed", "waiting for the Mac", "warn");
-    // Back, but nothing has been shown yet: there is no speed to give.
-    else if (frame === 0 && !videoLive) element("speed").hidden = true;
+    window.swiftBridgeBenchmark?.connection(now);
+    if (away) {
+      label("speed", "waiting for the Mac", "warn");
+      resetInput();
+      inputStop?.();
+      videoStop?.();
+      waitForPicture();
+    } else {
+      label("speed", "reconnecting", "warn");
+      watchVideo();
+      if (windowMode) openInput();
+    }
   }
 
   // Sets a status label's text and tone ("live", "warn" or none).
@@ -341,6 +383,9 @@
 
   function end(title, text) {
     ended = true;
+    resetInput();
+    inputStop?.();
+    videoStop?.();
     element("veil-title").textContent = title;
     element("veil-text").textContent = text;
     element("veil").hidden = false;
@@ -425,22 +470,55 @@
   }
 
   function firstPicture() {
-    if (firstPictureAt !== null || ended) return;
+    if (ended || away) return;
+    lastContact = performance.now();
+    waitingForPicture = false;
+    element("veil").hidden = true;
+    if (firstPictureAt !== null) return;
     firstPictureAt = Date.now();
     if (info) element("device").title = startupDetails(info, firstPictureAt);
   }
 
   screen.onload = () => {
-    if (!videoLive) firstPicture();
+    if (ended || away || videoLive || !picture || screen.src !== picture) return;
+    screen.style.visibility = "visible";
+    shown++;
+    firstPicture();
     if (windowMode && !videoLive) fitPicture(screen.naturalWidth, screen.naturalHeight);
   };
 
+  function noLocalReply() {
+    if (connectionLostAt === null) connectionLostAt = performance.now();
+    if (performance.now() - connectionLostAt > 240000) {
+      end("The session has ended", "Start a new one with `swiftbridge sim`.");
+    } else setAway(true);
+  }
+
   async function loadInfo() {
+    if (ended || infoBusy) return;
+    infoBusy = true;
+    const began = performance.now();
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), 10000);
     try {
-      const reply = await fetch(base + "info", { cache: "no-store" });
-      setAway(reply.status === AWAY);
-      if (!reply.ok) return;
-      info = await reply.json();
+      const reply = await fetch(base + "info", { cache: "no-store", signal: deadline.signal });
+      if (ended) return;
+      connectionLostAt = null;
+      if (!reply.ok) {
+        if (reply.status === AWAY && lastContact <= began) setAway(true);
+        return;
+      }
+      const update = await reply.json();
+      if (ended) return;
+      info = update;
+      window.swiftBridgeBenchmark?.session(info, performance.now() - began);
+      lastContact = performance.now();
+      setAway(false);
+      // Silence is expected on a still screen. If the Mac has advanced
+      // while this stream has not, get a fresh keyframe on a new socket.
+      if (videoLive && info.video_us > lastVideoTime && lastContact - lastVideoArrival > 5000) {
+        videoStop?.();
+      }
       secondsLeft = info.seconds_left;
       if (info.mode !== "window" || (!videoLive && !picture)) fitPicture(info.width, info.height);
       const name = [info.device, info.runtime].filter(Boolean).join(" · ");
@@ -456,7 +534,10 @@
       }
       showBuild(info.build);
     } catch (error) {
-      // Tried again on the next round.
+      if (!ended && lastContact <= began) noLocalReply();
+    } finally {
+      clearTimeout(timer);
+      infoBusy = false;
     }
   }
 
@@ -469,12 +550,13 @@
   // or its connection dropped. That passes, usually within a minute or two,
   // so the page keeps asking, and the program decides when to give up.
   async function watchScreen() {
-    let unanswered = 0;
     while (!ended) {
-      if (videoLive) {
+      if (videoLive || away) {
         await sleep(400);
         continue;
       }
+      const epoch = pictureEpoch;
+      const began = performance.now();
       let reply = null;
       try {
         reply = await fetch(base + "frame?after=" + frame, { cache: "no-store" });
@@ -484,26 +566,22 @@
       // A picture that arrives after the session ended must not undo the
       // "session ended" message.
       if (ended) return;
+      if (videoLive || epoch !== pictureEpoch) continue;
       if (!reply) {
-        unanswered += 1;
-        if (unanswered > 6) {
-          end("The session has ended", "Start a new one with `swiftbridge sim`.");
-          return;
-        }
+        if (lastContact <= began) noLocalReply();
         await sleep(500);
         continue;
       }
-      unanswered = 0;
-      setAway(reply.status === AWAY);
+      if (reply.status === AWAY && lastContact <= began) setAway(true);
       if (reply.status === 200) {
-        frame = Number(reply.headers.get("X-Frame")) || frame + 1;
         try {
-          const next = URL.createObjectURL(await reply.blob());
+          const blob = await reply.blob();
+          if (ended || videoLive || epoch !== pictureEpoch) continue;
+          frame = Number(reply.headers.get("X-Frame")) || frame + 1;
+          const next = URL.createObjectURL(blob);
           screen.src = next;
           if (picture) URL.revokeObjectURL(picture);
           picture = next;
-          shown += 1;
-          element("veil").hidden = true;
         } catch (error) {
           await sleep(500);
         }
@@ -517,7 +595,7 @@
   // message is one frame: a byte that is 1 for a key frame, eight bytes of
   // time, then the data. A text message names each new encoder's codec.
   function watchVideo() {
-    if (ended || !("VideoDecoder" in window)) return;
+    if (ended || away || videoStop || !("VideoDecoder" in window)) return;
     const address = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base + "video";
     const socket = new WebSocket(address);
     socket.binaryType = "arraybuffer";
@@ -527,6 +605,8 @@
     let config;
     let pending = null;
     let redraw = null;
+    let through = lastVideoTime;
+    const opening = setTimeout(() => { if (!decoder) stop(); }, 12000);
 
     function discard() {
       if (redraw !== null) cancelAnimationFrame(redraw);
@@ -540,6 +620,11 @@
     // Decode the entire dependency chain, but draw only the newest frame
     // for each browser repaint. This also handles a burst on a slow link.
     function display(image) {
+      window.swiftBridgeBenchmark?.decoded();
+      if (videoStop !== stop || image.timestamp < through || image.timestamp < lastVideoTime) {
+        image.close();
+        return;
+      }
       if (pending) pending.close();
       pending = image;
       if (redraw !== null) return;
@@ -548,7 +633,7 @@
         const next = pending;
         pending = null;
         try {
-          if (ended) return;
+          if (ended || away || videoStop !== stop) return;
           if (!videoLive || canvas.width !== next.displayWidth || canvas.height !== next.displayHeight) {
             canvas.width = next.displayWidth;
             canvas.height = next.displayHeight;
@@ -556,12 +641,15 @@
           }
           paint.drawImage(next, 0, 0);
           recordPaint(next.timestamp);
+          window.swiftBridgeBenchmark?.paint(canvas, next.timestamp);
+          if (Number.isFinite(next.timestamp)) lastVideoTime = next.timestamp;
+          lastVideoArrival = performance.now();
           firstPicture();
           shown += 1;
           if (!videoLive) {
             videoLive = true;
+            pictureEpoch++;
             canvas.hidden = false;
-            element("veil").hidden = true;
           }
         } finally {
           next.close();
@@ -570,15 +658,27 @@
     }
 
     socket.onmessage = (event) => {
+      if (videoStop !== stop || ended || away) return;
       if (typeof event.data === "string") {
         discard();
-        config = { codec: JSON.parse(event.data).codec, optimizeForLatency: true };
-        decoder = new VideoDecoder({ output: display, error: () => socket.close() });
-        decoder.configure(config);
+        clearTimeout(opening);
+        try {
+          const announcement = JSON.parse(event.data);
+          window.swiftBridgeBenchmark?.announce(announcement.first, socket);
+          through = Math.max(lastVideoTime, Number(announcement.through_us) || 0);
+          config = { codec: announcement.codec, optimizeForLatency: true };
+          const current = new VideoDecoder({
+            output: image => decoder === current ? display(image) : image.close(),
+            error: () => { if (decoder === current) stop(); },
+          });
+          decoder = current;
+          decoder.configure(config);
+        } catch { stop(); return; }
         needKey = true;
         return;
       }
       if (!decoder || decoder.state !== "configured") return;
+      window.swiftBridgeBenchmark?.received();
       const key = new DataView(event.data).getUint8(0) === 1;
       if (needKey && !key) return;
       // Only a key frame can replace unfinished decode work. In particular,
@@ -594,40 +694,92 @@
         data: new Uint8Array(event.data, 9),
       }));
     };
-    socket.onclose = () => {
+    function stop() {
+      if (videoStop !== stop) return;
+      videoStop = null;
+      clearTimeout(opening);
       const wasLive = videoLive;
       videoLive = false;
       canvas.hidden = true;
       discard();
-      if (!ended) setTimeout(watchVideo, wasLive ? 250 : 1500);
-    };
-    socket.onerror = () => socket.close();
+      socket.close();
+      if (ended || away) return;
+      if (wasLive) {
+        resetInput();
+        inputStop?.();
+        waitForPicture();
+      }
+      setTimeout(watchVideo, wasLive ? 250 : 1500);
+    }
+    videoStop = stop;
+    socket.onclose = socket.onerror = stop;
   }
 
   const socketBase = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base;
+  let pingAt = null;
+  let sentAt = 0;
+  function resetInput() {
+    press = pendingMove = finger = null;
+    wheel = 0;
+    clearTimeout(wheelTimer);
+    clearTimeout(typeTimer);
+    hideTouch();
+    if (pendingKey || typed || keyQueue.length) finishKey(false);
+    keyboard.value = "";
+    pingAt = null;
+  }
 
   // Live input: one connection that stays open, so a touch is on its way the
   // moment it happens instead of waiting for a request to be set up.
   function openInput() {
-    if (ended) return;
+    if (ended || away || inputStop) return;
     const socket = new WebSocket(socketBase + "input");
-    socket.onopen = () => { live = socket; };
+    const opening = setTimeout(() => { if (live !== socket) stop(); }, 12000);
+    socket.onopen = () => {
+      clearTimeout(opening);
+      if (inputStop === stop) live = socket;
+    };
     socket.onmessage = ({ data }) => {
-      if (live === socket && pendingKey === socket) finishKey(data === "typed");
+      if (live !== socket) return;
+      lastContact = performance.now();
+      if (data === "pong") {
+        if (pingAt !== null) inputTrip = Math.round(lastContact - pingAt);
+        pingAt = null;
+      } else if (pendingKey === socket) finishKey(data === "typed");
     };
-    socket.onclose = () => {
-      if (live === socket) live = null;
-      if (pendingKey === socket) finishKey(false);
-      if (!ended) setTimeout(openInput, 2000);
-    };
-    socket.onerror = () => socket.close();
+    function stop() {
+      if (inputStop !== stop) return;
+      inputStop = null;
+      clearTimeout(opening);
+      const connected = live === socket;
+      if (connected) {
+        live = null;
+        resetInput();
+      }
+      socket.close();
+      if (!ended && !away) setTimeout(openInput, connected ? 250 : 2000);
+    }
+    inputStop = stop;
+    socket.onclose = socket.onerror = stop;
   }
   function sendLive(text) {
-    if (!live || live.readyState !== WebSocket.OPEN) return false;
+    if (ended || away || !live || live.readyState !== WebSocket.OPEN) return false;
+    sentAt = performance.now();
     live.send(text);
     return true;
   }
-  setInterval(() => sendLive("p"), 20000);
+  function checkInput() {
+    if (!live || pendingKey || press || finger) return;
+    const now = performance.now();
+    if (pingAt !== null) {
+      if (now - pingAt > 8000) inputStop?.();
+    } else if (now - sentAt >= 4000) {
+      if (info?.input_ping) {
+        if (sendLive("ping")) pingAt = now;
+      } else if (now - sentAt >= 20000) sendLive("p");
+    }
+  }
+  setInterval(checkInput, 2000);
 
   const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
   const places = (value) => value.toFixed(5);
@@ -661,12 +813,14 @@
   let press = null;
   let pendingMove = null;
   function flushMove() {
-    if (pendingMove) sendLive("m " + places(pendingMove.x) + " " + places(pendingMove.y));
+    if (pendingMove && canAct()) sendLive("m " + places(pendingMove.x) + " " + places(pendingMove.y));
     pendingMove = null;
   }
   surface.addEventListener("pointerdown", (event) => {
-    if (!info || ended || event.button !== 0) return;
+    if (!canAct() || press || event.button !== 0) return;
+    window.swiftBridgeBenchmark?.click();
     event.preventDefault();
+    liftFinger();
     keyboard.focus({ preventScroll: true });
     flushTyped();
     surface.setPointerCapture(event.pointerId);
@@ -674,10 +828,10 @@
     showTouch(spot(event));
     // With live input the touch goes down now and follows the mouse.
     const sent = windowMode && sendLive("d " + places(at.x) + " " + places(at.y));
-    press = { at, time: performance.now(), live: sent };
+    press = { at, time: performance.now(), live: sent, pointer: event.pointerId };
   });
   surface.addEventListener("pointermove", (event) => {
-    if (!press) return;
+    if (!press || press.pointer !== event.pointerId) return;
     showTouch(spot(event));
     if (!press.live) return;
     const first = pendingMove === null;
@@ -685,7 +839,7 @@
     if (first) requestAnimationFrame(flushMove);
   });
   surface.addEventListener("pointerup", (event) => {
-    if (!press) return;
+    if (!press || press.pointer !== event.pointerId) return;
     hideTouch();
     const from = press.at;
     const to = point(event);
@@ -707,9 +861,11 @@
       });
     }
   });
-  surface.addEventListener("pointercancel", () => {
+  surface.addEventListener("pointercancel", (event) => {
+    if (!press || press.pointer !== event.pointerId) return;
+    window.swiftBridgeBenchmark?.cancel();
     if (press && press.live) sendLive("u " + places(press.at.x) + " " + places(press.at.y));
-    press = null;
+    press = pendingMove = null;
     hideTouch();
   });
 
@@ -723,7 +879,7 @@
     finger = null;
   }
   surface.addEventListener("wheel", (event) => {
-    if (!info || ended) return;
+    if (!canAct() || press) return;
     event.preventDefault();
     clearTimeout(wheelTimer);
     if (windowMode && live && !press) {
@@ -747,6 +903,7 @@
     }
     wheel += event.deltaY;
     wheelTimer = setTimeout(() => {
+      if (!canAct() || !wheel) return;
       const height = windowMode ? 1 : info.height;
       const width = windowMode ? 1 : info.width;
       const reach = height * 0.35;
@@ -786,15 +943,16 @@
     drainKeys();
   }
   function drainKeys() {
-    while (!ended && !pendingKey && keyQueue.length) {
+    while (canAct() && !pendingKey && keyQueue.length) {
       const { text, key } = keyQueue.shift();
       if (key) {
         if (!sendLive(key)) return finishKey(false);
       } else if (windowMode && sendLive("t " + encodeText(text))) {
         pendingKey = live;
       } else {
-        pendingKey = post("type", { text });
-        pendingKey.then(finishKey);
+        const request = post("type", { text });
+        pendingKey = request;
+        request.then(ok => { if (pendingKey === request) finishKey(ok); });
       }
     }
   }
@@ -824,7 +982,7 @@
     drainKeys();
   }
   function collectText(text) {
-    if (ended || !info || !text) return;
+    if (!canAct() || !text) return;
     inputError.hidden = true;
     typed += text;
     clearTimeout(typeTimer);
@@ -839,13 +997,14 @@
   });
   keyboard.addEventListener("compositionend", () => setTimeout(takeComposition, 0));
   addEventListener("paste", (event) => {
-    if (ended || !info || !event.clipboardData) return;
+    if (!event.clipboardData) return;
     event.preventDefault();
+    if (!canAct()) return;
     collectText(event.clipboardData.getData("text/plain"));
     flushTyped();
   });
   addEventListener("keydown", (event) => {
-    if (ended || !info || event.isComposing || event.key === "Dead" || event.key === "Process") return;
+    if (!canAct() || event.isComposing || event.key === "Dead" || event.key === "Process") return;
     const altGr = event.getModifierState?.("AltGraph") || (event.ctrlKey && event.altKey);
     if (event.metaKey || (!altGr && (event.ctrlKey || event.altKey))) return;
     if (Array.from(event.key).length === 1 ||
@@ -869,6 +1028,7 @@
 
   element("home").addEventListener("click", (event) => {
     event.currentTarget.blur();
+    if (!canAct()) return;
     if (!sendLive("h")) post("home");
   });
   element("end").addEventListener("click", async () => {
@@ -876,15 +1036,23 @@
     end("Session ended", "The Mac has been released. You can close this tab.");
   });
 
+  let speedAt = performance.now();
   setInterval(() => {
     if (ended) return;
+    const now = performance.now();
+    const fps = Math.round(shown * 1000 / Math.max(1, now - speedAt));
+    speedAt = now;
+    window.swiftBridgeBenchmark?.tick(videoLive && canAct(), inputTrip, info);
     // The speed means nothing until the first picture has arrived.
     if (away) {
       label("speed", "waiting for the Mac", "warn");
+    } else if (waitingForPicture && firstPictureAt) {
+      label("speed", "reconnecting", "warn");
     } else if (frame > 0 || videoLive) {
       // A window's video only sends a frame when something changed.
-      const speed = windowMode && videoLive && shown === 0 ? "still" : shown + " fps";
+      const speed = windowMode && videoLive && shown === 0 ? "still" : fps + " fps";
       label("speed", speed + (videoLive ? " · video" : ""));
+      element("speed").title = inputTrip === null ? "" : "Idle input round trip " + inputTrip + " ms";
     }
     shown = 0;
     if (secondsLeft !== null) {

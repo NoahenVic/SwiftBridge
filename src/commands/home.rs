@@ -150,6 +150,7 @@ pub fn run() -> Result<()> {
                 device: None,
                 no_open: false,
                 no_watch: false,
+                benchmark: false,
                 settle: false,
                 yes: false,
             })

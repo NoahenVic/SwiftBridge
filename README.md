@@ -204,6 +204,7 @@ swiftbridge build
 | `swiftbridge device "iPhone 17"` | Sets it by name; `--auto` goes back to the Mac's newest iPhone Pro |
 | `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
+| `swiftbridge sim --benchmark` | Measures the [color demo](docs/live-benchmarks.md) and offers a local timing report |
 | `swiftbridge sim --settle` | Opens the session only once the simulator lists and pictures its screen quickly; for a program that reads the screen |
 | `swiftbridge install` | Asks how to sign the newest `.ipa` and puts it [on your own iPhone](#on-your-own-iphone) over USB |
 | `swiftbridge install App.ipa` | The same, for an `.ipa` you name |
@@ -703,6 +704,12 @@ four minutes before it calls the session lost.
 
 A click shows a mark on the picture at once, before the simulator's own answer
 has made the trip.
+
+To check input and frame delivery locally, run `node tests/viewer_check.js`
+and optionally `python tests/browser_check.py` from the SwiftBridge checkout.
+The second check uses a temporary Chrome or Edge profile and real H.264
+decoding with synthetic frames. For measurements through the tunnel, see
+[Measuring a live session](docs/live-benchmarks.md).
 
 While a session is open, SwiftBridge watches your project. Save a file and the
 change is pushed, the app is rebuilt on the same Mac and launched again in the

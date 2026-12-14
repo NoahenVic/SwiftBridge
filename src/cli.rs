@@ -165,6 +165,10 @@ pub struct SimArgs {
     #[arg(long)]
     pub no_watch: bool,
 
+    /// Measure video and visible changes in the color demo (local report)
+    #[arg(long)]
+    pub benchmark: bool,
+
     /// Open the session only once the simulator lists and pictures its
     /// screen quickly, which a small Mac takes a minute or two to get to.
     /// For a program that reads the screen; the MCP server asks for it

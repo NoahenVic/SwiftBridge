@@ -254,11 +254,13 @@ class Frames:
         self.number = 0
         # When a viewer last asked for a picture.
         self.wanted = 0.0
+        self.produced = 0.0
 
     def put(self, data, kind="image/jpeg", encode=False):
         with self.changed:
             self.data, self.kind = data, kind
             self.number += 1
+            self.produced = time.monotonic()
             self.changed.notify_all()
         PICTURES.tick()
         if encode and kind == "image/jpeg":
@@ -280,6 +282,10 @@ class Frames:
         """Returns (number, kind, data) once a frame newer than `number` exists."""
         with self.changed:
             self.wanted = time.time()
+            # JPEG capture can be asleep for minutes while video is active.
+            # Restart it without exposing the last picture from before that.
+            if time.monotonic() - self.produced > 3:
+                number = max(number, self.number)
             if self.number <= number:
                 self.changed.wait(wait)
             if self.number <= number:
@@ -324,14 +330,18 @@ class Video:
         self.number = 0
         self.generation = 0
         self.began = time.monotonic()
+        self.latest_us = 0
+        self.resizing_until = 0
 
-    def restart(self):
+    def restart(self, resizing=False):
         """A new encoder needs a new decoder, even for the same codec.
         Keep the WebSocket open while the first key frame is on its way."""
         with self.changed:
             self.group.clear()
             self.codec = None
             self.generation += 1
+            self.latest_us = 0
+            self.resizing_until = time.monotonic() + 10 if resizing else 0
             self.changed.notify_all()
 
     def publish(self, frame):
@@ -364,6 +374,8 @@ class Video:
                 return
             self.group.append(message)
             self.number += 1
+            self.latest_us = microseconds
+            self.resizing_until = 0
             self.changed.notify_all()
 
     def after(self, number, wait):
@@ -889,6 +901,7 @@ class Window:
         self.capture = {"rate": rate}
         self.input = None
         self.pressed_at = 0.0
+        self.touch = None
         # One reading of the screen's elements at a time.
         self.reading = threading.Lock()
         # Whether the device has described its screen yet. It starts doing
@@ -989,7 +1002,7 @@ class Window:
         if len(data) != size:
             raise ValueError("short window frame")
         if (width, height) != (self.width, self.height):
-            VIDEO.restart()
+            VIDEO.restart(resizing=True)
             log(f"window resized to {width}x{height}")
         self.left, self.top, self.width, self.height = left, top, width, height
         if data:
@@ -1264,6 +1277,12 @@ class Window:
                 self.start_input()
             self.input.stdin.write(line + "\n")
             self.input.stdin.flush()
+            descriptor = self.input.stdout.fileno()
+            if isinstance(descriptor, int) and not select.select([descriptor], [], [], 8)[0]:
+                # The command might already have arrived. Discard only the
+                # stuck helper and let the next new command start a fresh one.
+                self.input.kill()
+                raise RuntimeError("the input helper did not answer")
             if self.input.stdout.readline().strip() != "ok":
                 raise RuntimeError("the simulator did not accept that")
 
@@ -1348,13 +1367,30 @@ class Window:
     def home(self):
         self.send(f"key {KEY_H} cmd+shift")
 
-    def live(self, message):
+    def lift(self, owner):
+        """Release only this socket's finger. A delayed close must never
+        interrupt a drag that has already started on a new connection."""
+        with self.lock:
+            if self.touch and self.touch[0] is owner:
+                _, x, y = self.touch
+                self.touch = None
+                self.mouse("up", x, y)
+
+    def live(self, message, owner=None):
         """Acts on one message from the viewer's live input connection."""
         parts = message.split(" ")
         verb = parts[0]
         if verb in ("d", "m", "u"):
             name = {"d": "down", "m": "move", "u": "up"}[verb]
-            self.mouse(name, fraction(parts[1]), fraction(parts[2]))
+            x, y = fraction(parts[1]), fraction(parts[2])
+            with self.lock:
+                if verb == "d":
+                    if self.touch:
+                        self.lift(self.touch[0])
+                elif not self.touch or self.touch[0] is not owner:
+                    return
+                self.touch = None if verb == "u" else (owner, x, y)
+                self.mouse(name, x, y)
         elif verb == "t":
             text = base64.b64decode(parts[1], validate=True).decode("utf-8")
             self.type(text)
@@ -1366,7 +1402,7 @@ class Window:
             self.send(f"key {code} {'+'.join(held)}".strip())
         elif verb == "h":
             self.home()
-        elif verb != "p":  # "p" only keeps the connection open
+        elif verb not in ("p", "ping"):
             raise ValueError("unknown input")
 
 
@@ -1805,6 +1841,8 @@ class Rebuild:
         # launch leaves no known-good installed commit to skip on a retry.
         self.built = ""
         self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 150)
+        with self.lock:
+            self.timings["launch_started_us"] = int((time.monotonic() - VIDEO.began) * 1_000_000)
         APP.launched(bundle, self.step("Launching", APP.launching(bundle), 90))
         with self.lock:
             self.timings["launched_us"] = int((time.monotonic() - VIDEO.began) * 1_000_000)
@@ -2031,12 +2069,14 @@ def read_websocket(stream):
         if len(head) < 2:
             return
         kind, size = head[0] & 0x0F, head[1] & 0x7F
-        if not head[1] & 0x80:
+        if not head[1] & 0x80 or not head[0] & 0x80:
             return  # A client must mask what it sends.
-        if size == 126:
-            size = struct.unpack(">H", stream.read(2))[0]
-        elif size == 127:
-            size = struct.unpack(">Q", stream.read(8))[0]
+        if size >= 126:
+            count = 2 if size == 126 else 8
+            length = stream.read(count)
+            if len(length) < count:
+                return
+            size = int.from_bytes(length, "big")
         if size > MAX_BODY:
             return
         mask = stream.read(4)
@@ -2096,6 +2136,9 @@ class Handler(BaseHTTPRequestHandler):
                     "runner": STARTUP,
                     "seconds_left": max(0, int(session_ends() - time.time())),
                     "video": VIDEO.codec is not None,
+                    "video_frames": VIDEO.number,
+                    "video_us": VIDEO.latest_us,
+                    "input_ping": DEVICE.mode == "window",
                     "pictures_per_second": PICTURES.per_second(),
                     "video_frames_per_second": ENCODED.per_second(),
                     "capture": DEVICE.capture,
@@ -2173,15 +2216,19 @@ class Handler(BaseHTTPRequestHandler):
             while not os.path.exists(STOP_FILE):
                 item = VIDEO.after(number, 2)
                 if item is None:
-                    if VIDEO.codec is None:
+                    if VIDEO.codec is None and time.monotonic() >= VIDEO.resizing_until:
                         break  # Let the viewer show JPEGs if capture failed.
                     self.wfile.write(websocket_frame(9, b""))
                     last_seen = time.time()
                     continue
+                previous = number
                 number, settings, message = item
-                if settings != named:
+                if settings != named or number > previous + 1:
                     named = settings
-                    announcement = json.dumps({"codec": named[1]}).encode()
+                    # The group may start well before the current picture.
+                    # Decode its dependencies but paint only the live edge.
+                    announcement = json.dumps({"codec": named[1], "through_us": VIDEO.latest_us,
+                                               "first": number}).encode()
                     self.wfile.write(websocket_frame(1, announcement))
                 self.wfile.write(websocket_frame(2, message))
                 last_seen = time.time()
@@ -2197,17 +2244,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "live input is not available"})
         if not self.upgrade():
             return
-        for message in read_websocket(self.rfile):
-            last_seen = time.time()
-            accepted = True
+        owner = object()
+        self.connection.settimeout(40)
+        try:
+            for message in read_websocket(self.rfile):
+                last_seen = time.time()
+                if message == "ping":
+                    self.wfile.write(websocket_frame(1, b"pong"))
+                    continue
+                accepted = True
+                try:
+                    DEVICE.live(message, owner)
+                except Exception:
+                    # Exceptions from decoders or subprocesses can include text.
+                    accepted = False
+                    log("input refused")
+                if message.startswith("t "):
+                    self.wfile.write(websocket_frame(1, b"typed" if accepted else b"refused"))
+        except OSError:
+            pass
+        finally:
             try:
-                DEVICE.live(message)
+                DEVICE.lift(owner)
             except Exception:
-                # Exceptions from decoders or subprocesses can include text.
-                accepted = False
-                log("input refused")
-            if message.startswith("t "):
-                self.wfile.write(websocket_frame(1, b"typed" if accepted else b"refused"))
+                log("could not end the interrupted touch")
 
     def do_POST(self):
         if not self.allowed():

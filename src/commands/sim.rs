@@ -54,6 +54,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
         &[
+            "2b72a33756f200c16d574ea398bea615e563af1a2069ae34ee7bad9202f077bc",
             "3008372b7fe75e8c8eb4f13e731c923064581a3a77e94285ad70243a731f2a21",
             "0feb3110379903608512ec8efb52965ba62cd2450fa1d7c17b61f4b30edd2162",
             "5dffc785aae5dc3f187f06444eb099a8127c0fc26a9b7b68c6a7f32136eb4c2c",
@@ -297,7 +298,10 @@ fn session(
         ended: AtomicBool::new(false),
         silence: Mutex::new(Silence::default()),
     });
-    let address = format!("http://{}/{}/", viewer.host, viewer.key);
+    let mut address = format!("http://{}/{}/", viewer.host, viewer.key);
+    if args.benchmark {
+        address.push_str("#benchmark");
+    }
 
     // How large a Mac GitHub handed out says a lot about how smooth the
     // session will be, so it is shown next to the device.
@@ -427,6 +431,7 @@ fn viewer_line(address: &str) -> String {
 /// address on this machine, with a key, counts.
 pub(crate) fn viewer_in(line: &str) -> Option<&str> {
     let address = line.split_once(VIEWER_LABEL)?.1.trim();
+    let address = address.strip_suffix("#benchmark").unwrap_or(address);
     let rest = address.strip_prefix("http://127.0.0.1:")?;
     let (port, key) = rest.strip_suffix('/')?.split_once('/')?;
     let valid = port.parse::<u16>().is_ok()
@@ -1137,7 +1142,10 @@ impl Remote {
     }
 
     fn get(&self, path: &str) -> Result<Reply> {
-        let request = self.agent.get(&format!("{}{path}", self.base));
+        let mut request = self.agent.get(&format!("{}{path}", self.base));
+        if path == "/info" {
+            request = request.timeout(Duration::from_secs(8));
+        }
         Self::read(request.set("Authorization", &self.bearer).call())
     }
 
@@ -1210,23 +1218,32 @@ impl Remote {
             .parse::<tungstenite::http::HeaderValue>()
             .context("the session token cannot be sent")?;
         request.headers_mut().insert("Authorization", bearer);
-        let (socket, _) =
-            tungstenite::connect(request).map_err(|err| anyhow!("not available yet: {err}"))?;
-        // Never block a relay forever on a silent tunnel. A still video
-        // stream has a ping every two seconds. Input reads only await replies.
-        use tungstenite::stream::MaybeTlsStream;
-        let tcp = match socket.get_ref() {
-            MaybeTlsStream::Plain(tcp) => tcp,
-            MaybeTlsStream::NativeTls(tls) => tls.get_ref(),
-            _ => return Ok(socket),
-        };
+        // Bound the TCP, TLS and WebSocket handshakes as well as later
+        // reads. A black-holed handshake used to strand a relay indefinitely.
+        use std::net::{TcpStream, ToSocketAddrs};
+        let host = request.uri().host().context("missing simulator host")?;
+        let port = request.uri().port_u16().unwrap_or(443);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let tcp = (host, port)
+            .to_socket_addrs()?
+            .find_map(|address| {
+                let left = deadline.checked_duration_since(Instant::now())?;
+                TcpStream::connect_timeout(&address, left.min(Duration::from_secs(3))).ok()
+            })
+            .context("the simulator connection timed out")?;
         tcp.set_nodelay(true)?;
-        tcp.set_read_timeout(Some(Duration::from_secs(if path == "/video" {
+        tcp.set_read_timeout(Some(Duration::from_secs(8)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
+        let connected = tcp.try_clone()?;
+        let (socket, _) = tungstenite::client_tls(request, tcp)
+            .map_err(|_| anyhow!("the simulator did not open the socket"))?;
+        // A still video stream has a ping every two seconds. A text paste
+        // may take longer than that while the simulator clipboard syncs.
+        connected.set_read_timeout(Some(Duration::from_secs(if path == "/video" {
             10
         } else {
             25
         })))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
         Ok(socket)
     }
 
@@ -1396,6 +1413,15 @@ fn handle(mut request: Request, viewer: &Viewer) {
             );
         }
         (Method::Get, "video") => return relay_video(request, viewer),
+        (Method::Get, "benchmark.js") => {
+            return send(
+                request,
+                200,
+                "text/javascript; charset=utf-8",
+                include_bytes!("../../templates/viewer_benchmark.js").to_vec(),
+                None,
+            );
+        }
         (Method::Get, "input") => return relay_input(request, viewer),
         (Method::Get, "info") => viewer.info(),
         (Method::Get, "elements") => viewer.remote.get("/elements"),
@@ -1463,14 +1489,20 @@ fn relay_video(request: Request, viewer: &Viewer) {
         return;
     };
 
+    let mut heard = Instant::now();
     while !viewer.ended.load(Ordering::Relaxed) {
         match agent.read() {
             Ok(message) if message.is_binary() || message.is_text() => {
+                if heard.elapsed() >= Duration::from_secs(2) {
+                    viewer.heard(true);
+                    heard = Instant::now();
+                }
                 if page.send(message).is_err() {
                     break;
                 }
             }
             Ok(message) if message.is_close() => break,
+            Ok(message) if message.is_ping() => viewer.heard(true),
             Ok(_) => {}
             Err(_) => break,
         }
@@ -1492,7 +1524,7 @@ fn relay_input(request: Request, viewer: &Viewer) {
                 if command.len() > MAX_INPUT {
                     break;
                 }
-                let needs_reply = command.starts_with("t ");
+                let needs_reply = command.starts_with("t ") || command == "ping";
                 if agent.send(tungstenite::Message::Text(command)).is_err() {
                     break;
                 }
@@ -1502,6 +1534,7 @@ fn relay_input(request: Request, viewer: &Viewer) {
                     let Some(ack) = input_reply(&mut agent) else {
                         break;
                     };
+                    viewer.heard(true);
                     if page.send(ack).is_err() {
                         break;
                     }
@@ -1523,7 +1556,7 @@ fn input_reply<S: std::io::Read + std::io::Write>(
     loop {
         match agent.read().ok()? {
             Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Text(answer) if matches!(answer.as_str(), "typed" | "refused") => {
+            Message::Text(answer) if matches!(answer.as_str(), "typed" | "refused" | "pong") => {
                 return Some(Message::Text(answer));
             }
             _ => return None,
@@ -1753,6 +1786,7 @@ mod tests {
         for (frame, expected) in [
             (&b"\x81\x05typed"[..], Some("typed")),
             (&b"\x81\x07refused"[..], Some("refused")),
+            (&b"\x81\x04pong"[..], Some("pong")),
             (&b"\x81\x07private"[..], None),
         ] {
             let mut socket =
@@ -1764,6 +1798,56 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn input_relay_keeps_a_touch_heartbeat_and_text_replies_in_order() {
+        use std::net::{TcpListener, TcpStream};
+        use tungstenite::Message;
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mac = host.local_addr().unwrap();
+        let proxy = Server::http("127.0.0.1:0").unwrap();
+        let local = proxy.server_addr().to_ip().unwrap();
+        let wait = Duration::from_secs(5);
+        let messages = ["d 0.5 0.2", "u 0.5 0.2", "ping", "t YQ=="];
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (stream, _) = host.accept().unwrap();
+                stream.set_read_timeout(Some(wait)).unwrap();
+                let mut agent = tungstenite::accept(stream).unwrap();
+                for expected in messages {
+                    let message = agent.read().unwrap().into_text().unwrap();
+                    assert_eq!(message, expected);
+                    match message.as_str() {
+                        "ping" => agent.send(Message::Text("pong".into())).unwrap(),
+                        "t YQ==" => agent.send(Message::Text("typed".into())).unwrap(),
+                        _ => {}
+                    }
+                }
+                assert!(agent.read().unwrap().is_close());
+            });
+            scope.spawn(move || {
+                let viewer = Viewer {
+                    remote: Remote::new(&format!("ws://{mac}"), "test"),
+                    startup: Value::Null,
+                    key: "test".into(),
+                    host: local.to_string(),
+                    ended: AtomicBool::new(false),
+                    silence: Mutex::new(Silence::default()),
+                };
+                handle(proxy.recv_timeout(wait).unwrap().unwrap(), &viewer);
+            });
+            let stream = TcpStream::connect(local).unwrap();
+            stream.set_read_timeout(Some(wait)).unwrap();
+            let (mut client, _) =
+                tungstenite::client(format!("ws://{local}/test/input"), stream).unwrap();
+            for command in messages {
+                client.send(Message::Text(command.into())).unwrap();
+            }
+            assert_eq!(client.read().unwrap().into_text().unwrap(), "pong");
+            assert_eq!(client.read().unwrap().into_text().unwrap(), "typed");
+            client.close(None).unwrap();
+        });
     }
 
     #[test]
@@ -1850,6 +1934,10 @@ mod tests {
     fn the_viewer_line_gives_its_address_back() {
         let address = "http://127.0.0.1:62647/279a8a12eea1e488f08e19b4/";
         assert_eq!(viewer_in(&viewer_line(address)), Some(address));
+        assert_eq!(
+            viewer_in(&viewer_line(&format!("{address}#benchmark"))),
+            Some(address)
+        );
         // Nothing but a keyed address on this machine is taken for one.
         assert_eq!(
             viewer_in("  \u{203a} Viewer  http://127.0.0.1:62647/"),
@@ -1864,6 +1952,23 @@ mod tests {
             None
         );
         assert_eq!(viewer_in("  \u{2713} Simulator ready  iPhone 17 Pro"), None);
+    }
+
+    #[test]
+    fn measuring_the_demo_never_enables_watching_or_opening_the_viewer() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+        for enabled in [false, true] {
+            let mut args = vec!["sb", "sim", "--no-watch", "--no-open"];
+            if enabled {
+                args.push("--benchmark");
+            }
+            let Some(Command::Sim(sim)) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected simulator");
+            };
+            assert!(sim.no_watch && sim.no_open);
+            assert_eq!(sim.benchmark, enabled);
+        }
     }
 
     #[test]

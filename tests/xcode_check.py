@@ -25,43 +25,8 @@ BUNDLE = "org.example.BridgeDemo"
 DEVICE = os.environ.get("DEMO_DEVICE", "")
 TEST_TEXT = "café België naïef 👋🏽 Azerty!? €@"
 
-# A tap in the middle must reach the app, not the Device Hub toolbar.
-VIEW = """
-import SwiftUI
-
-struct ContentView: View {
-    @State private var color = Color.red
-    @State private var text = ""
-    @State private var moving = false
-    @FocusState private var editing: Bool
-    var body: some View {
-        color.ignoresSafeArea()
-            .contentShape(Rectangle())
-            .overlay(alignment: .bottom) {
-                Circle().fill(.white).frame(width: 24, height: 24)
-                    .offset(x: moving ? 120 : -120, y: -50)
-                    .allowsHitTesting(false)
-                    .onAppear {
-                        withAnimation(.linear(duration: 1).repeatForever()) { moving = true }
-                    }
-            }
-            .onTapGesture { color = .green }
-            .simultaneousGesture(DragGesture().onEnded { _ in
-                color = .blue
-                editing = true
-            })
-            .overlay(alignment: .top) {
-                TextField("SwiftBridge demo", text: $text)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .focused($editing)
-                    .onChange(of: text) {
-                        if text == "__TEST_TEXT__" { color = .red; editing = false }
-                    }
-                    .padding()
-            }
-    }
-}
-""".replace("__TEST_TEXT__", TEST_TEXT)
+VIEW = Path(__file__).with_name("LiveDemo.swift").read_text(encoding="utf-8")
+assert TEST_TEXT in VIEW
 
 
 def sample(data, codec):

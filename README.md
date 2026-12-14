@@ -229,7 +229,21 @@ choice is saved as `device` in the app's `swiftbridge.toml`. If the requested
 model is missing, the Mac usually picks an available iPhone Pro and tells you.
 For `sb build --device "iPhone Duo"` it stops if the Duo is unavailable.
 That way a screenshot for the store always comes from the requested model.
-The command captures the Duo's outer display. Check both displays before submission.
+The default Duo build captures the outer display in `screenshot.png`. For
+both panels in one build, use an Xcode 27.1 or later runner with Device Hub
+and the Duo runtime installed.
+
+```powershell
+sb build --device "iPhone Duo" --both-displays
+```
+
+In the same build folder, `screenshot-outer.png` is the 1398 × 2034 outer
+screen and `screenshot-inner.png` is the 2007 × 2853 inner screen. The
+dimensions reverse in landscape. The original `screenshot.png` and JPEG
+preview still show the outer screen. SwiftBridge switches panels, brings
+the app forward and checks the size and brightness of each capture. Check
+the app content in both files before uploading them. The optional capture
+needs macOS Accessibility access for Device Hub's pose buttons.
 
 What the CLI remembers between runs (your apps, where new ones go, the
 simulator list, publishing settings and whether you agreed to the sideload

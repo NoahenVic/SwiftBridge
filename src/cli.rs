@@ -212,6 +212,10 @@ pub struct BuildArgs {
     #[arg(long, value_name = "NAME")]
     pub device: Option<String>,
 
+    /// Capture outer and inner screenshots on an iPhone Duo
+    #[arg(long)]
+    pub both_displays: bool,
+
     /// Also build for a real iPhone and bring back an unsigned .ipa, which
     /// a sideloading tool signs and installs
     #[arg(long)]

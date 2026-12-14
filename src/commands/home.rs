@@ -139,6 +139,7 @@ pub fn run() -> Result<()> {
             Action::Build { release, ipa } => build::run(BuildArgs {
                 release,
                 device: None,
+                both_displays: false,
                 ipa,
                 no_open: false,
                 yes: false,

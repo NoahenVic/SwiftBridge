@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -39,7 +41,10 @@ def available(data):
     runtimes = {}
     for entry in data.get("runtimes", []):
         key = entry.get("identifier", "")
-        match = re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-([0-9]+(?:-[0-9]+)*)", key)
+        # Some Xcode images have a separate iOS runtime for a particular
+        # model, e.g. iOS-27-2-iPhone19-4. Keep its full key for the device
+        # lookup but only the OS version for sorting and reporting.
+        match = re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-([0-9]+(?:-[0-9]+)*)(?:-iPhone[0-9]+-[0-9]+)?", key)
         if match and entry.get("isAvailable"):
             runtimes[key] = tuple(map(int, match[1].split("-")))
     if not runtimes:
@@ -161,6 +166,60 @@ def window(helper, udid):
     raise SimulatorError("no matching device window appeared before the timeout")
 
 
+def duo_shot(helper, udid, bundle, folder, name, port, size):
+    """Wait for a live panel, then bring the selected app forward on it."""
+    pose = "Closed" if name == "outer" else "Open"
+    command([helper, "pose", pose], 20, env=dict(os.environ, SCREEN_HOST="hub"))
+    target = folder / f"screenshot-{name}.png"
+    pending = folder / f".pending-{name}.png"
+    deadline = time.monotonic() + 45
+    launched = False
+    reason = "no picture"
+    while time.monotonic() < deadline:
+        try:
+            pending.unlink(missing_ok=True)
+            command(["xcrun", "simctl", "io", udid, "screenshot", f"--display={port}", str(pending)], 12)
+            with pending.open("rb") as file:
+                header = file.read(24)
+            if len(header) != 24 or not header.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+                raise SimulatorError("invalid PNG")
+            width, height = struct.unpack(">II", header[16:24])
+            if (min(width, height), max(width, height)) != size:
+                raise SimulatorError(f"expected {size[0]} × {size[1]} or landscape, got {width} × {height}")
+            # simctl succeeds even on a powered-off display. Check pixels
+            # before and after foregrounding the app, including in landscape.
+            command([helper, "lit", str(pending)], 8)
+        except (OSError, SimulatorError) as error:
+            reason = str(error)
+            time.sleep(1)
+            continue
+        if not launched:
+            command(["xcrun", "simctl", "launch", udid, bundle], 20)
+            launched = True
+            time.sleep(2)
+            continue
+        pending.replace(target)
+        print(f"Captured {name} display ({width} × {height})", flush=True)
+        return target
+    raise SimulatorError(f"no usable iPhone Duo {name} screenshot ({reason})")
+
+
+def screenshot(helper, udid, folder):
+    duo = os.environ.get("SIM_NAME") == "iPhone Duo"
+    if os.environ.get("BOTH_DISPLAYS") != "true":
+        # Older runtimes reject port arguments, Duo requires one.
+        port = ["--display=1"] if duo else []
+        command(["xcrun", "simctl", "io", udid, "screenshot", *port, str(folder / "screenshot.png")], 90)
+        return
+    if not duo:
+        raise SimulatorError("two displays require iPhone Duo")
+    bundle = os.environ["APP_BUNDLE_ID"]
+    window(helper, udid)
+    outer = duo_shot(helper, udid, bundle, folder, "outer", 1, (1398, 2034))
+    shutil.copyfile(outer, folder / "screenshot.png")
+    duo_shot(helper, udid, bundle, folder, "inner", 3, (2007, 2853))
+
+
 def main(action):
     if action == "pick":
         pick()
@@ -174,6 +233,8 @@ def main(action):
             print(f"Leaving the status bar unchanged ({error}).")
     elif action == "window":
         window(sys.argv[2], os.environ["SIM_UDID"])
+    elif action == "screenshot":
+        screenshot(sys.argv[2], os.environ["SIM_UDID"], Path("out"))
     else:
         raise SimulatorError(f"unknown command {action}")
 

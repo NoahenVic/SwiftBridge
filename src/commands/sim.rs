@@ -63,6 +63,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_screen.swift",
         include_str!("../../templates/sim_screen.swift"),
         &[
+            "aba6192f60db5916de8e5a402020a3b556bc2870088589cf951e4e2eb59ab0c4",
             "cb9d01548e472a22aa51f53e48372f8d6d6cb6c61b7a75f3518da0d3f6647e43",
             "65bec6692b85c6e16d9f436bc2f2ceb88f924d166116272ecebb0ce9b2f045f9",
             "eb4d2b1674cf062298a594bd6803eae8b6f31d2e70f5889bb110db72cc152db7",
@@ -682,10 +683,19 @@ pub(crate) fn forget_token(slug: &str) {
 /// Check the whole set before writing anything. A customized helper must
 /// stop the upgrade even if the workflow that depends on it is missing.
 fn install_session_files(dir: &Path) -> Result<usize> {
+    install_files(dir, &SESSION_FILES)
+}
+
+/// A dual-display build drives Device Hub without installing a live agent or tunnel.
+pub(super) fn install_screen_helper(dir: &Path) -> Result<usize> {
+    install_files(dir, &SESSION_FILES[2..])
+}
+
+fn install_files(dir: &Path, files: &[(&str, &str, &[&str])]) -> Result<usize> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
     let mut updates = Vec::new();
-    for (path, contents, previous) in SESSION_FILES {
+    for &(path, contents, previous) in files {
         let target = dir.join(path);
         build::check_generated_path(dir, &target)?;
         let exists = target.try_exists()?;

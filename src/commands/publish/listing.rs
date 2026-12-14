@@ -23,12 +23,31 @@ pub(super) fn check(apple: &Apple, app: &str, version: &str) {
             ui::warn(format!(
                 "Check iPhone Duo screenshots for {locale}. Could not confirm the {missing}."
             ));
-            ui::hint("Use `sb build --device \"iPhone Duo\"` to capture the outer display. Check each locale in App Store Connect.");
+            ui::hint(screenshot_hint(outer, inner));
         }
         Err(_) => ui::warn(
             "Could not verify iPhone Duo screenshots. Check the listing in App Store Connect.",
         ),
     }
+}
+
+fn screenshot_hint(outer: bool, inner: bool) -> &'static str {
+    match (outer, inner) {
+        (false, true) => "Run `sb build --device \"iPhone Duo\"` and check screenshot.png for the outer display.",
+        (true, false) => "Run `sb build --device \"iPhone Duo\" --both-displays` and check screenshot-inner.png.",
+        (false, false) => "Run `sb build --device \"iPhone Duo\" --both-displays` and check screenshot-outer.png and screenshot-inner.png.",
+        (true, true) => "Check each locale in App Store Connect.",
+    }
+}
+
+#[test]
+fn screenshot_advice_matches_the_missing_panels() {
+    let outer = screenshot_hint(false, true);
+    assert!(outer.contains("screenshot.png") && !outer.contains("--both-displays"));
+    let inner = screenshot_hint(true, false);
+    assert!(inner.contains("--both-displays") && inner.contains("screenshot-inner.png"));
+    let both = screenshot_hint(false, false);
+    assert!(both.contains("screenshot-outer.png") && both.contains("screenshot-inner.png"));
 }
 
 pub(super) fn ratings(apple: &Apple, app: &str) -> Result<bool> {

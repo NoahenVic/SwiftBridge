@@ -26,6 +26,10 @@ on:
         description: Simulator name (leave empty for the newest iPhone)
         required: false
         default: ""
+      both_displays:
+        description: Capture both displays on iPhone Duo
+        type: boolean
+        default: false
       runner:
         description: Runner label
         required: false
@@ -48,6 +52,7 @@ jobs:
       SCHEME: ${{ inputs.scheme }}
       CONFIGURATION: ${{ inputs.configuration }}
       DEVICE: ${{ inputs.device }}
+      BOTH_DISPLAYS: ${{ inputs.both_displays }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -80,6 +85,16 @@ jobs:
         run: |
           xcodebuild -version
           python3 .github/swiftbridge/sim_runtime.py pick
+
+      - name: Prepare Duo controls
+        if: inputs.both_displays
+        timeout-minutes: 3
+        run: |
+          if [ "$SIM_NAME" != "iPhone Duo" ] || [ ! -f .github/swiftbridge/sim_screen.swift ]; then
+            echo 'error: Run sb build --device "iPhone Duo" --both-displays to install the Duo controls.'
+            exit 1
+          fi
+          swiftc -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift
 
       - name: Compile
         run: |
@@ -115,22 +130,17 @@ jobs:
           xcrun simctl install "$SIM_UDID" "$APP"
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"
+          echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
 
       - name: Capture screenshot
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: |
           sleep 8
           # A new runtime can take a minute to answer cosmetic requests
           # right after boot. Let the app start before changing the clock.
           python3 .github/swiftbridge/sim_runtime.py status-bar
           mkdir -p out
-          # A fresh Duo has two LCDs. simctl needs an explicit port even
-          # for its primary (outer) display. Older runtimes reject the port.
-          if [ "$SIM_NAME" = "iPhone Duo" ]; then
-            xcrun simctl io "$SIM_UDID" screenshot --display=1 out/screenshot.png
-          else
-            xcrun simctl io "$SIM_UDID" screenshot out/screenshot.png
-          fi
+          python3 .github/swiftbridge/sim_runtime.py screenshot "$RUNNER_TEMP/sim_screen"
           # A smaller copy as well, which is the one handed to an AI agent.
           sips -s format jpeg -s formatOptions 70 -Z 1400 out/screenshot.png \
             --out out/screenshot.jpg > /dev/null 2>&1 || true

@@ -1,6 +1,7 @@
 """Offline checks for the simulator steps shared by builds and live sessions."""
 import json
 import os
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -20,6 +21,65 @@ def device(name, udid="ABC", state="Booted", available=True):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_device_specific_duo_runtime_is_found_without_changing_the_os_version(self):
+        names = [IOS + "27-1", IOS + "27-2-iPhone19-4", IOS + "27-3-unavailable"]
+        data = {"runtimes": [{"identifier": key, "isAvailable": True} for key in names],
+                "devices": {key: [device("iPhone Duo", key)] for key in names}}
+        self.assertEqual(runtime.select(runtime.available(data), "iPhone DUO"),
+                         (device("iPhone Duo", names[1]), "iOS 27.2"))
+
+    def test_single_screenshot_needs_no_screen_helper_or_port_on_older_devices(self):
+        for model in ["iPad Pro 13-inch (M5)", "iPhone 17 Pro", "iPhone Duo"]:
+            with patch.dict(os.environ, SIM_NAME=model, BOTH_DISPLAYS="false"), \
+                    patch.object(runtime, "command") as run:
+                runtime.screenshot("unused", "ABC", Path("out"))
+                ports = ["--display=1"] if model == "iPhone Duo" else []
+                run.assert_called_once_with(["xcrun", "simctl", "io", "ABC", "screenshot",
+                                              *ports, str(Path("out/screenshot.png"))], 90)
+        with patch.dict(os.environ, SIM_NAME="iPad", BOTH_DISPLAYS="true"):
+            with self.assertRaisesRegex(runtime.SimulatorError, "require iPhone Duo"):
+                runtime.screenshot("unused", "ABC", Path("out"))
+
+    def test_duo_waits_for_each_lit_panel_and_keeps_the_default_outer_path(self):
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        outer = png + struct.pack(">II", 1398, 2034)
+        inner = png + struct.pack(">II", 2853, 2007)
+        shots = iter([outer, outer, outer, inner, inner, inner])
+        events = []
+        def fake(args, timeout, **kwargs):
+            if args[:2] == ["helper", "pose"]:
+                self.assertEqual(kwargs["env"]["SCREEN_HOST"], "hub")
+                events.append(args[2])
+            elif args[:2] == ["helper", "lit"]:
+                if events[-1] == "--display=3" and events.count("--display=3") == 2:
+                    raise runtime.SimulatorError("display is black")
+            elif args[:5] == ["xcrun", "simctl", "io", "ABC", "screenshot"]:
+                events.append(args[5])
+                Path(args[-1]).write_bytes(next(shots))
+            else:
+                self.assertEqual(args, ["xcrun", "simctl", "launch", "ABC", "example.App"])
+                events.append("launch")
+
+        with tempfile.TemporaryDirectory() as work, \
+                patch.dict(os.environ, SIM_NAME="iPhone Duo", BOTH_DISPLAYS="true", APP_BUNDLE_ID="example.App"), \
+                patch.object(runtime, "window") as window, patch.object(runtime, "command", side_effect=fake), \
+                patch.object(runtime.time, "sleep"):
+            folder = Path(work)
+            runtime.screenshot("helper", "ABC", folder)
+            window.assert_called_once_with("helper", "ABC")
+            self.assertEqual(events, ["Closed", "--display=1", "launch", "--display=1",
+                                      "Open", "--display=3", "--display=3", "--display=3", "launch", "--display=3"])
+            self.assertEqual((folder / "screenshot.png").read_bytes(), outer)
+            self.assertEqual((folder / "screenshot-outer.png").read_bytes(), outer)
+            self.assertEqual((folder / "screenshot-inner.png").read_bytes(), inner)
+
+    def test_duo_times_out_instead_of_accepting_an_unusable_picture(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(runtime, "command"), \
+                patch.object(runtime.time, "sleep"), patch.object(runtime.time, "monotonic", side_effect=[0, 1, 46]):
+            with self.assertRaisesRegex(runtime.SimulatorError, "no usable iPhone Duo inner"):
+                runtime.duo_shot("helper", "ABC", "app", Path(work), "inner", 3, (2007, 2853))
+            self.assertFalse((Path(work) / "screenshot-inner.png").exists())
+
     def test_build_and_session_keep_the_requested_model_on_the_newest_matching_runtime(self):
         ipad, phone = "iPad Pro 13-inch (M5)", "iPhone 17 Pro"
         keys = [IOS + "26-5", IOS + "27-1"]

@@ -17,7 +17,7 @@ use std::path::Path;
 
 /// What the Mac picks when no simulator is named.
 pub const AUTOMATIC: &str = "the newest iPhone Pro";
-const DUO: &str = "iPhone Duo";
+pub(super) const DUO: &str = "iPhone Duo";
 
 pub fn run(args: DeviceArgs) -> Result<()> {
     let dir = std::env::current_dir().context("cannot read the current folder")?;

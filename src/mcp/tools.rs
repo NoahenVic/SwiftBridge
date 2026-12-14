@@ -186,7 +186,7 @@ pub fn list() -> Value {
             "build",
             "Build the app",
             "Builds the app on a macOS runner and runs it once in the iOS Simulator. Commits the project's changes and pushes them to its GitHub repository first. Answers with the compiler's errors when the build fails, and with a screenshot of the running app when it succeeds. A build takes 2 to 5 minutes. If it is still running after the wait, call build_status. With `ipa` it also brings back an unsigned .ipa for a real iPhone. Tell the user where the file is and leave signing and installation to them. They can choose automatic or manual signing with `swiftbridge install` in their own terminal. There is no tool for this. Never ask for signing files or credentials.",
-            json!({ "project": project, "release": { "type": "boolean", "description": "Build the Release configuration instead of Debug." }, "ipa": { "type": "boolean", "description": "Also build for a real iPhone and bring back an unsigned .ipa. Adds a second compile to the build. Leave out unless the user wants the app on their own phone." }, "device": device, "create_repository": repository, "wait_seconds": wait }),
+            json!({ "project": project, "release": { "type": "boolean", "description": "Build the Release configuration instead of Debug." }, "ipa": { "type": "boolean", "description": "Also build for a real iPhone and bring back an unsigned .ipa. Adds a second compile to the build. Leave out unless the user wants the app on their own phone." }, "device": device, "both_displays": { "type": "boolean", "description": "For iPhone Duo, also save separate outer and inner screenshots. The preview remains the outer display." }, "create_repository": repository, "wait_seconds": wait }),
             &[],
             false,
         ),
@@ -611,6 +611,9 @@ impl Tools {
         }
         if flag(args, "ipa", false) {
             command.push("--ipa".to_string());
+        }
+        if flag(args, "both_displays", false) {
+            command.push("--both-displays".to_string());
         }
         if let Some(device) = text(args, "device") {
             command.extend(["--device".to_string(), device.to_string()]);

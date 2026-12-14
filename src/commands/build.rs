@@ -31,7 +31,11 @@ pub(super) const RUNTIME: &str = include_str!("../../templates/sim_runtime.py");
 // Only upgrade exact copies of the previous release or the Xcode 27 preview.
 const V08_WORKFLOW: &str = "e03081063a0d847de24002761fad4c9bfa109ccb71080def45ae8bc4efe6cf95";
 const PREVIEW_WORKFLOW: &str = "3c1dfa65dcf44e8d56f15e0e92a3e839237645a7a71cd174d7018c5526cc9096";
-const PREVIEW_RUNTIME: &str = "1eba1ccb845d3a55f05d892a3fba582074f9ccd026848753caeb737cabddcfcc";
+const OUTER_WORKFLOW: &str = "7229647538be49016df9f9fe923209ac86ccda8b99fee78cf23c80bf7f9b0c03";
+const PREVIEW_RUNTIMES: &[&str] = &[
+    "1eba1ccb845d3a55f05d892a3fba582074f9ccd026848753caeb737cabddcfcc",
+    "ba6217818129b9058c1120cde70fff78bcd4a6c889b7f508738d6bc478a72c8a",
+];
 /// Where that workflow can be read, for copying a step out of it by hand.
 const WORKFLOW_ONLINE: &str =
     "https://github.com/NoahenVic/SwiftBridge/blob/main/templates/workflow.yml";
@@ -70,6 +74,9 @@ pub fn run(args: BuildArgs) -> Result<()> {
     if !device.is_empty() {
         config::validate_device(&device)?;
     }
+    if args.both_displays && !device.eq_ignore_ascii_case(device::DUO) {
+        bail!("Use `sb build --device \"iPhone Duo\" --both-displays` to capture both displays.");
+    }
     crate::memory::remember_app(&dir);
 
     let what = if args.ipa {
@@ -95,7 +102,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
     }
     // Before the source is synced, so that a workflow replaced here is
     // pushed with everything else.
-    ensure_workflow(&dir, args.ipa)?;
+    ensure_workflow(&dir, args.ipa, args.both_displays)?;
 
     let slug = ensure_repository(&dir, &cfg, args.yes)?;
     let branch = sync_source(&dir)?;
@@ -112,6 +119,9 @@ pub fn run(args: BuildArgs) -> Result<()> {
     // `ipa`.
     if args.ipa {
         fields.push("ipa=true".to_string());
+    }
+    if args.both_displays {
+        fields.push("both_displays=true".to_string());
     }
     let mut attempt = 1;
     let (run, live, conclusion) = loop {
@@ -210,7 +220,8 @@ pub(super) fn install_runtime(dir: &Path) -> Result<bool> {
             return Ok(false);
         }
         anyhow::ensure!(
-            format!("{:x}", Sha256::digest(current.as_bytes())) == PREVIEW_RUNTIME,
+            PREVIEW_RUNTIMES
+                .contains(&format!("{:x}", Sha256::digest(current.as_bytes())).as_str()),
             "Review your changes to {RUNTIME_FILE} before updating the build workflow."
         );
         fs::write(&path, RUNTIME)?;
@@ -227,22 +238,35 @@ pub(super) fn install_runtime(dir: &Path) -> Result<bool> {
 
 /// Refresh generated projects before showing the changes to sync. Customized
 /// workflows keep the existing opt-in replacement for old IPA builds.
-fn ensure_workflow(dir: &Path, ipa: bool) -> Result<()> {
+fn ensure_workflow(dir: &Path, ipa: bool, both_displays: bool) -> Result<()> {
     use sha2::{Digest, Sha256};
     let path = dir.join(".github/workflows").join(WORKFLOW);
     let text = fs::read_to_string(&path)
         .context("cannot read the build workflow")?
         .replace("\r\n", "\n");
-    if text == CURRENT_WORKFLOW {
-        install_runtime(dir)?;
-        return Ok(());
-    }
     let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-    if digest == V08_WORKFLOW || digest == PREVIEW_WORKFLOW {
+    let generated = text == CURRENT_WORKFLOW
+        || matches!(
+            digest.as_str(),
+            V08_WORKFLOW | PREVIEW_WORKFLOW | OUTER_WORKFLOW
+        );
+    if generated {
         check_generated_path(dir, &path)?;
+    }
+    if both_displays {
+        anyhow::ensure!(
+            generated || text.lines().any(|line| line.trim() == "both_displays:"),
+            "This customized workflow has no both_displays input. Merge the Duo screenshot steps from {WORKFLOW_ONLINE} before using --both-displays."
+        );
+        super::sim::install_screen_helper(dir)?;
+    } else if generated {
         install_runtime(dir)?;
-        fs::write(&path, CURRENT_WORKFLOW)?;
-        ui::info("Updated the generated build workflow for simulator runtimes and iPhone Duo screenshots.");
+    }
+    if generated {
+        if text != CURRENT_WORKFLOW {
+            fs::write(&path, CURRENT_WORKFLOW)?;
+            ui::info("Updated the generated build workflow for simulator runtimes and iPhone Duo screenshots.");
+        }
         return Ok(());
     }
     if !ipa || packages_ipa(&text) {
@@ -812,6 +836,21 @@ fn succeed(
         live.clear();
         return Err(err);
     }
+    if args.both_displays
+        && ![
+            "screenshot.png",
+            "screenshot-outer.png",
+            "screenshot-inner.png",
+        ]
+        .iter()
+        .all(|name| out_dir.join(name).is_file())
+    {
+        live.clear();
+        bail!(
+            "The build did not return both iPhone Duo screenshots. Check the capture step at {}.",
+            run.url
+        );
+    }
     live.finish(
         Mood::Success,
         "Build succeeded",
@@ -834,7 +873,21 @@ fn succeed(
         rows.push(("Toolchain", xcode.to_string()));
     }
     rows.push(("Time", ui::duration(total)));
-    if screenshot.exists() {
+    if args.both_displays {
+        for (label, file) in [
+            ("Outer", "screenshot-outer.png"),
+            ("Inner", "screenshot-inner.png"),
+        ] {
+            let path = out_dir.join(file);
+            rows.push((
+                label,
+                path.strip_prefix(dir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+            ));
+        }
+    } else if screenshot.exists() {
         let shown = screenshot.strip_prefix(dir).unwrap_or(&screenshot);
         rows.push(("Screenshot", shown.display().to_string()));
     }
@@ -1274,6 +1327,32 @@ mod tests {
     }
 
     #[test]
+    fn duo_capture_installs_only_its_controls_and_leaves_custom_files_alone() {
+        let dir = std::env::temp_dir().join(format!("swiftbridge-duo-{}", std::process::id()));
+        let path = dir.join(".github/workflows/swiftbridge.yml");
+        let helper = dir.join(".github/swiftbridge/sim_screen.swift");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "name: Customized\n").unwrap();
+        let err = ensure_workflow(&dir, false, true).unwrap_err();
+        assert!(err.to_string().contains("both_displays"));
+        assert!(!helper.exists() && !dir.join(RUNTIME_FILE).exists());
+        fs::write(&path, CURRENT_WORKFLOW).unwrap();
+        ensure_workflow(&dir, false, false).unwrap();
+        assert!(!helper.exists());
+        ensure_workflow(&dir, false, true).unwrap();
+        assert!(fs::read_to_string(&helper)
+            .unwrap()
+            .contains("func selectPose"));
+        assert!(!dir.join(".github/swiftbridge/sim_agent.py").exists());
+        assert!(!dir.join(".github/workflows/swiftbridge-sim.yml").exists());
+        fs::write(&helper, "// local changes").unwrap();
+        ensure_workflow(&dir, false, false).unwrap();
+        assert!(ensure_workflow(&dir, false, true).is_err());
+        assert_eq!(fs::read_to_string(&helper).unwrap(), "// local changes");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn build_and_sim_preserve_edits_to_the_shared_runtime() {
         let dir = std::env::temp_dir().join(format!("swiftbridge-runtime-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -1281,11 +1360,11 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let customized = format!("# local edits\n{CURRENT_WORKFLOW}");
         fs::write(&path, &customized).unwrap();
-        ensure_workflow(&dir, false).unwrap();
+        ensure_workflow(&dir, false, false).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), customized);
         assert!(!dir.join(RUNTIME_FILE).exists());
         fs::write(&path, CURRENT_WORKFLOW).unwrap();
-        ensure_workflow(&dir, false).unwrap();
+        ensure_workflow(&dir, false, false).unwrap();
         assert!(!install_runtime(&dir).unwrap());
         fs::write(dir.join(RUNTIME_FILE), "# edited").unwrap();
         assert!(install_runtime(&dir).is_err());

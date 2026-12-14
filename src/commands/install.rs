@@ -829,6 +829,7 @@ pub fn from_menu(dir: &Path, ipa: Option<PathBuf>, method: Signing) -> Result<Mo
             build::run(BuildArgs {
                 release: true,
                 device: None,
+                both_displays: false,
                 ipa: true,
                 no_open: false,
                 yes: false,

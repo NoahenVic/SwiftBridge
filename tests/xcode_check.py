@@ -400,14 +400,24 @@ def check(work):
     run("workflow.yml", "Boot simulator")
     run("sim.yml", "Install and launch", 300)
     os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))
-    run("workflow.yml", "Capture screenshot", 180)
+    os.environ["BOTH_DISPLAYS"] = "true" if DEVICE == "iPhone Duo" else "false"
+    run("workflow.yml", "Capture screenshot", 300)
     print(json.loads(Path("out/build.json").read_text()))
     screenshot = Path("out/screenshot.png").read_bytes()
     assert screenshot.startswith(b"\x89PNG")
     if DEVICE == "iPhone Duo":
-        rgb = counts(screenshot, "png_pipe")
-        print("Duo primary display", rgb)
-        assert rgb[0] >= 60, "The Duo's outer display did not show the demo."
+        assert screenshot == Path("out/screenshot-outer.png").read_bytes()
+        for panel, size in [("outer", [1398, 2034]), ("inner", [2007, 2853])]:
+            png = Path(f"out/screenshot-{panel}.png").read_bytes()
+            dims = sorted(int.from_bytes(png[i:i+4], "big") for i in [16, 20])
+            assert dims == size, (panel, dims)
+            rgb = counts(png, "png_pipe")
+            print(f"Duo {panel} display", dims, rgb)
+            assert rgb[0] >= 60, f"The Duo's {panel} display did not show the demo."
+        # Exercise rotation on the original folded device.
+        subprocess.run(["./sim_screen", "pose", "Closed"], check=True, timeout=20)
+    else:
+        assert not list(Path("out").glob("screenshot-*.png"))
     run("sim.yml", "Open the Simulator window", 360)
     check_session()
     subprocess.run(["xcrun", "simctl", "shutdown", os.environ["SIM_UDID"]], timeout=180, check=True)

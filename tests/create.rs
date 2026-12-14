@@ -35,6 +35,33 @@ fn create(folder: &Path, args: &[&str]) -> (bool, String) {
 }
 
 #[test]
+fn requesting_both_displays_on_an_ipad_stops_before_github() {
+    let folder = workspace("duo");
+    let (ok, log) = create(&folder, &["Demo"]);
+    assert!(ok, "{log}");
+    let app = folder.join("Demo");
+    let out = Command::new(env!("CARGO_BIN_EXE_sb"))
+        .args([
+            "build",
+            "--device",
+            "iPad Pro 13-inch (M5)",
+            "--both-displays",
+        ])
+        .current_dir(&app)
+        .env("SWIFTBRIDGE_HOME", folder.join("home"))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("iPhone Duo"),
+        "{out:?}"
+    );
+    assert!(!app.join(".github/swiftbridge/sim_screen.swift").exists());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn the_demo_template_writes_the_whole_app() {
     let folder = workspace("demo");
     let (succeeded, printed) = create(&folder, &["Skyline", "--template", "demo"]);

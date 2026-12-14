@@ -12,6 +12,8 @@
 //                                    window, then the display's width and height
 //   sim_screen stream ID RATE EDGE   sends H.264 frames of that window
 //   sim_screen serve                 takes input commands, one per line
+//   sim_screen pose Closed|Open      selects the Duo display in Device Hub
+//   sim_screen lit PNG               rejects a powered-off display
 //   sim_screen elements              prints what is in the device window, as
 //                                    macOS accessibility describes it, in JSON
 //
@@ -24,6 +26,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -569,14 +572,7 @@ func axFrame(_ position: AnyObject?, _ size: AnyObject?) -> CGRect? {
     return CGRect(origin: origin, size: extent)
 }
 
-/// Everything macOS accessibility says is in the device window: the window's
-/// own buttons and, among them, what the app on the device shows. The
-/// Simulator passes the device's accessibility on to the Mac, so nothing has
-/// to be installed on the device for this.
-///
-/// Elements come in the order they are met, each with how deep it lies, and
-/// with positions in points on the Mac's screen, as the mouse uses them.
-func screenElements() -> [String: Any]? {
+func accessibleWindow() -> (AXUIElement, AXUIElement)? {
     guard let window = deviceWindow() else { return nil }
     let app = AXUIElementCreateApplication(window.process)
     AXUIElementSetMessagingTimeout(app, 3)
@@ -596,6 +592,71 @@ func screenElements() -> [String: Any]? {
         }
     }
     guard let root = top else { return nil }
+    return (app, root)
+}
+
+// Only touch a host control beside the other pose buttons. Never search
+// inside the app, where an unrelated button can also be called "Open".
+func selectPose(_ label: String) {
+    guard deviceHub, deviceName == "iPhone Duo", AXIsProcessTrusted(),
+          ["Closed", "Open"].contains(label) else { fail("Duo requires Device Hub and Accessibility") }
+    let deadline = Date().addingTimeInterval(12)
+    func find(_ node: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth < 12, Date() < deadline,
+              axText(axValue(node, "AXSubrole")) != deviceScreen,
+              let children = axValue(node, "AXChildren") as? [AXUIElement] else { return nil }
+        var buttons: [String: AXUIElement] = [:]
+        for child in children where axText(axValue(child, "AXRole")) == "AXButton" {
+            buttons[axText(axValue(child, "AXDescription"))] = child
+        }
+        if buttons["Closed"] != nil, buttons["Open"] != nil { return buttons[label] }
+        for child in children {
+            if let button = find(child, depth: depth + 1) { return button }
+        }
+        return nil
+    }
+    repeat {
+        if let (_, root) = accessibleWindow(), let button = find(root, depth: 0) {
+            // An already-selected pose can be disabled. The caller still
+            // checks the actual panel before accepting a screenshot.
+            if axFlag(axValue(button, "AXEnabled")) == false { return }
+            guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+            else { fail("Device Hub did not accept the Duo pose") }
+            return
+        }
+        usleep(250_000)
+    } while Date() < deadline
+    fail("could not find the Duo pose controls in Device Hub")
+}
+
+func isLit(_ path: String) -> Bool {
+    let url = URL(fileURLWithPath: path) as CFURL
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceThumbnailMaxPixelSize: 96
+    ]
+    guard let source = CGImageSourceCreateWithURL(url, nil),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+          let bitmap = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
+                                 bytesPerRow: 64, space: CGColorSpaceCreateDeviceGray(),
+                                 bitmapInfo: CGImageAlphaInfo.none.rawValue)
+    else { return false }
+    bitmap.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+    guard let data = bitmap.data else { return false }
+    return withExtendedLifetime(bitmap) {
+        UnsafeRawBufferPointer(start: data, count: 64 * 64).contains { $0 > 4 }
+    }
+}
+
+/// Everything macOS accessibility says is in the device window: the window's
+/// own buttons and, among them, what the app on the device shows. The
+/// Simulator passes the device's accessibility on to the Mac, so nothing has
+/// to be installed on the device for this.
+///
+/// Elements come in the order they are met, each with how deep it lies, and
+/// with positions in points on the Mac's screen, as the mouse uses them.
+func screenElements() -> [String: Any]? {
+    guard let (app, root) = accessibleWindow() else { return nil }
 
     let names = [
         "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
@@ -802,6 +863,11 @@ case "serve":
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
+case "pose":
+    guard arguments.count == 3 else { fail("usage: sim_screen pose Closed|Open") }
+    selectPose(arguments[2])
+case "lit":
+    guard arguments.count == 3, isLit(arguments[2]) else { fail("display is black or unreadable") }
 case "elements":
     guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
     guard JSONSerialization.isValidJSONObject(seen),
@@ -809,5 +875,5 @@ case "elements":
     else { fail("what is on the screen could not be written down") }
     FileHandle.standardOutput.write(data)
 default:
-    fail("usage: sim_screen check | display | window | serve | elements")
+    fail("usage: sim_screen check | display | window | serve | pose | lit | elements")
 }

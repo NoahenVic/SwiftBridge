@@ -145,16 +145,7 @@ pub fn run() -> Result<()> {
                 yes: false,
             })
             .map(|_| Mood::Success),
-            Action::Live => sim::run(SimArgs {
-                minutes: 10,
-                device: None,
-                no_open: false,
-                no_watch: false,
-                benchmark: false,
-                settle: false,
-                yes: false,
-            })
-            .map(|_| Mood::Calm),
+            Action::Live => sim::run(SimArgs::default()).map(|_| Mood::Calm),
             Action::Install(method) => install::from_menu(&dir, ipa.map(|(_, path)| path), method),
             Action::Publish => publish::run(Default::default()).map(|_| Mood::Calm),
             Action::Screenshot(path) => {

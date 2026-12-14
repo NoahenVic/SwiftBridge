@@ -202,7 +202,9 @@ swiftbridge build
 | `swiftbridge build --ipa` | Also builds for a real iPhone and brings back an unsigned `.ipa`; see [On your own iPhone](#on-your-own-iphone) |
 | `swiftbridge device` | Chooses the simulator this app runs on, from a list, and remembers it |
 | `swiftbridge device "iPhone 17"` | Sets it by name; `--auto` goes back to the Mac's newest iPhone Pro |
-| `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
+| `swiftbridge sim` | Opens a live simulator, reusing a matching session in an interactive terminal |
+| `swiftbridge sim --resume` | Reopens a running viewer without requesting a new Mac |
+| `swiftbridge sim --fresh` | Starts a new session even if one is already running |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge sim --benchmark` | Measures the [color demo](docs/live-benchmarks.md) and offers a local timing report |
 | `swiftbridge sim --settle` | Opens the session only once the simulator lists and pictures its screen quickly; for a program that reads the screen |
@@ -632,10 +634,28 @@ retrying. Handle export compliance, external invitations and any
 
 ## Live simulator (prototype)
 
-`swiftbridge sim` builds your app, starts an iOS simulator on the Mac and
-opens a viewer in your browser. Click to tap, drag to swipe, scroll with
-the wheel or type on your keyboard. The controls around the device depend
-on the Xcode version.
+Run `sb sim` in your app's folder. The first run builds your app, starts an
+iOS simulator on a Mac and opens a viewer in your browser. Click to tap,
+drag to swipe, scroll with the wheel or type on your keyboard.
+
+**Closed the tab?** Leave the original terminal running and run
+`sb sim --resume` from a second terminal in the same folder and branch.
+It asks the original process to open its viewer again. It never pushes
+files or starts a GitHub run. If startup is still in progress, it points
+you to the original terminal. The original watcher and time limit stay
+in effect. After **End session**, Ctrl+C, expiry or three idle minutes,
+you need a new session.
+
+In an interactive terminal, plain `sb sim` also checks for an existing
+session. The checkout, repository, branch, scheme, runner and configured
+device must match. Automatic reopening applies to sessions with a watcher,
+the default device selection and automatic browser opening. Use
+`sb sim --fresh` to replace a session. A new run can use GitHub Actions
+minutes and cancels the previous session for that repository.
+
+Scripts and commands with startup options such as `--minutes` or `--device`
+keep requesting a new session. Use `--resume` by itself. Benchmark and
+`--settle` sessions, including sessions managed by MCP, stay separate.
 
 SwiftBridge checks the available runtimes before building. It gives the
 device three minutes to boot and reports missing or stopped simulators
@@ -772,6 +792,9 @@ How it stays private:
   as a repository secret, never printed, and deleted when the session ends.
 - The viewer talks only to the CLI on your own machine; the token never reaches
   the browser.
+- A temporary file in SwiftBridge's settings folder lets a second terminal
+  request that the original process reopen its viewer. It contains neither
+  the address key that controls the viewer nor the Mac's session token.
 - A rebuild always takes the code from your repository. Nothing to build or
   run is accepted through the tunnel.
 

@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use console::style;
 use serde_json::Value;
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
+
+mod resume;
 
 const WORKFLOW: &str = "swiftbridge-sim.yml";
 const ARTIFACT: &str = "swiftbridge-session";
@@ -128,11 +130,23 @@ pub fn run(args: SimArgs) -> Result<()> {
     if !device.is_empty() {
         config::validate_device(&device)?;
     }
-    let minutes = args.minutes.clamp(1, 30);
-    crate::memory::remember_app(&dir);
+    let minutes = args.minutes.unwrap_or(10).clamp(1, 30);
 
     ui::title("sim", &format!("{} · live simulator", cfg.app.name));
     println!();
+    let interactive = ui::is_interactive() && std::io::stdout().is_terminal();
+    if args.resume || resume::automatic(&args, interactive) {
+        if resume::reopen(&dir, &cfg, args.resume)? {
+            return Ok(());
+        }
+        if args.resume {
+            return Err(ui::hinted(
+                "No active simulator found for this project and branch",
+                "Keep the original terminal open. Run 'sb sim' to start a new session.",
+            ));
+        }
+    }
+    crate::memory::remember_app(&dir);
     build::check_runner(&cfg.build.runner);
 
     if !proc::exec("gh", &["auth", "status"], None)?.ok {
@@ -186,16 +200,41 @@ pub fn run(args: SimArgs) -> Result<()> {
             "Session",
         )?;
 
+        // A benchmark must measure a fresh start. MCP owns its settled
+        // sessions and already has a command for opening their viewer.
+        let slot = if args.benchmark || args.settle {
+            None
+        } else {
+            resume::Slot::new(&dir, &cfg, &slug, &branch, &run.id)
+        };
         // However this ends, the Mac must be released and the token removed.
         {
-            let (slug, id) = (slug.clone(), run.id.clone());
-            ui::set_interrupt_hook(Some(Box::new(move || release(&slug, &id, true))));
+            let (slug, id, slot) = (slug.clone(), run.id.clone(), slot.clone());
+            ui::set_interrupt_hook(Some(Box::new(move || {
+                if let Some(slot) = &slot {
+                    slot.clear();
+                }
+                release(&slug, &id, true)
+            })));
         }
         let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
         let may_retry = attempt < build::RUNNER_ATTEMPTS;
         let result = session(
-            &dir, &slug, &branch, &run, &token, &args, &device, live, may_retry, started,
+            &dir,
+            &slug,
+            &branch,
+            &run,
+            &token,
+            &args,
+            &device,
+            live,
+            may_retry,
+            started,
+            slot.as_ref(),
         );
+        if let Some(slot) = slot {
+            slot.clear();
+        }
         ui::set_interrupt_hook(None);
 
         // GitHub sometimes has no Mac to give. The token is still in place,
@@ -239,6 +278,7 @@ fn session(
     live: Live,
     may_retry: bool,
     started: SystemTime,
+    slot: Option<&resume::Slot>,
 ) -> Result<bool> {
     let watched = match build::watch(slug, run, &live, Some(OPEN_STEP)) {
         Ok(watched) => watched,
@@ -294,10 +334,21 @@ fn session(
     };
     let mut startup = startup_times(run, &job, started);
     startup["connect_ms"] = (connecting.elapsed().as_millis() as u64).into();
+    let seconds = info["seconds_left"].as_u64().unwrap_or(600);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let automatic = args.device.is_none() && !args.no_watch && !args.no_open;
     let viewer = Arc::new(Viewer {
         remote: remote.clone(),
         startup,
         key: random_hex(12)?,
+        resume: slot.and_then(|slot| match slot.publish(port, seconds, automatic) {
+            Ok(nonce) => Some(nonce),
+            Err(_) => {
+                // This session can still run. Do not leave it marked as starting.
+                slot.clear();
+                None
+            }
+        }),
         host: format!("127.0.0.1:{port}"),
         ended: AtomicBool::new(false),
         silence: Mutex::new(Silence::default()),
@@ -343,6 +394,11 @@ fn session(
         live.println(format!("  {} {note}", style("!").yellow().bold()));
     }
     live.println(viewer_line(&address));
+    if viewer.resume.is_some() {
+        live.println(ui::info_line(
+            "Reopen the viewer from this folder with 'sb sim --resume'.",
+        ));
+    }
     live.println(format!(
         "    {}",
         style("End it from the viewer, or press Ctrl+C here.").dim()
@@ -366,8 +422,6 @@ fn session(
     }
     let mut busy: Option<String> = None;
 
-    let seconds = info["seconds_left"].as_u64().unwrap_or(600);
-    let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut lost = false;
     while !viewer.ended.load(Ordering::Relaxed) && Instant::now() < deadline {
         let silent = viewer.silent_for();
@@ -406,6 +460,7 @@ fn session(
         }
     }
 
+    viewer.ended.store(true, Ordering::Relaxed);
     watching.store(false, Ordering::Relaxed);
     if lost {
         live.println(ui::fail_line(format!(
@@ -1293,6 +1348,8 @@ struct Viewer {
     startup: Value,
     /// Random part of the viewer's address.
     key: String,
+    /// A separate ticket can only ask this process to reopen its viewer.
+    resume: Option<String>,
     /// The only `Host` header accepted.
     host: String,
     ended: AtomicBool,
@@ -1398,6 +1455,9 @@ fn handle(mut request: Request, viewer: &Viewer) {
         .headers()
         .iter()
         .any(|h| h.field.equiv("Host") && h.value.as_str() == viewer.host);
+    if right_host && resume::accepts(&request, viewer.resume.as_deref()) {
+        return resume::answer(request, viewer, |url| build::try_open(url.as_ref()).is_ok());
+    }
     let url = request.url().to_string();
     let prefix = format!("/{}/", viewer.key);
     let Some(rest) = url.strip_prefix(&prefix).filter(|_| right_host) else {
@@ -1844,6 +1904,7 @@ mod tests {
                     remote: Remote::new(&format!("ws://{mac}"), "test"),
                     startup: Value::Null,
                     key: "test".into(),
+                    resume: None,
                     host: local.to_string(),
                     ended: AtomicBool::new(false),
                     silence: Mutex::new(Silence::default()),

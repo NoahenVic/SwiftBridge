@@ -147,11 +147,19 @@ pub struct DeviceArgs {
     pub auto: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct SimArgs {
-    /// Longest the session may stay open, in minutes (1 to 30)
-    #[arg(long, value_name = "N", default_value_t = 10)]
-    pub minutes: u32,
+    /// Reopen this project's running viewer without starting a new session
+    #[arg(long, exclusive = true)]
+    pub resume: bool,
+
+    /// Start a new session even if a matching viewer is running
+    #[arg(long)]
+    pub fresh: bool,
+
+    /// Longest a new session may stay open, in minutes (1 to 30, default 10)
+    #[arg(long, value_name = "N")]
+    pub minutes: Option<u32>,
 
     /// Simulator to run on, for example "iPhone 16 Pro"
     #[arg(long, value_name = "NAME")]

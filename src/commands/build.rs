@@ -1032,6 +1032,10 @@ pub(crate) fn open_file(path: &Path) {
 
 /// Opens a file or a web address with whatever the system uses for it.
 pub(crate) fn open(target: &std::ffi::OsStr) {
+    let _ = try_open(target);
+}
+
+pub(crate) fn try_open(target: &std::ffi::OsStr) -> std::io::Result<()> {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -1039,12 +1043,13 @@ pub(crate) fn open(target: &std::ffi::OsStr) {
     } else {
         "xdg-open"
     };
-    let _ = Command::new(program)
+    Command::new(program)
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .map(|_| ())
 }
 
 /// Fetches the log of the steps that failed. Empty when it cannot be read.

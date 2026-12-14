@@ -35,6 +35,31 @@ fn create(folder: &Path, args: &[&str]) -> (bool, String) {
 }
 
 #[test]
+fn resume_without_an_active_session_cannot_start_a_new_one() {
+    let folder = workspace("resume");
+    let (ok, log) = create(&folder, &["Demo"]);
+    assert!(ok, "{log}");
+    let app = folder.join("Demo");
+    let output = Command::new(env!("CARGO_BIN_EXE_sb"))
+        .args(["sim", "--resume"])
+        .current_dir(&app)
+        .env("SWIFTBRIDGE_HOME", folder.join("unused"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(message.contains("No active simulator"), "{message}");
+    assert!(!folder.join("unused").exists());
+    assert!(!app.join(".github/workflows/swiftbridge-sim.yml").exists());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn requesting_both_displays_on_an_ipad_stops_before_github() {
     let folder = workspace("duo");
     let (ok, log) = create(&folder, &["Demo"]);

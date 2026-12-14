@@ -108,21 +108,24 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 
 /// Where the file is kept: `SWIFTBRIDGE_HOME` when set, otherwise the place
 /// this system keeps a program's settings.
-fn file() -> Option<PathBuf> {
+pub(crate) fn directory() -> Option<PathBuf> {
     let from = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
-    let folder = from("SWIFTBRIDGE_HOME")
+    from("SWIFTBRIDGE_HOME")
         .or_else(|| {
             from("APPDATA")
                 .filter(|_| cfg!(windows))
                 .map(|base| base.join("SwiftBridge"))
         })
         .or_else(|| from("XDG_CONFIG_HOME").map(|base| base.join("swiftbridge")))
-        .or_else(|| from("HOME").map(|base| base.join(".config").join("swiftbridge")))?;
-    Some(folder.join("memory.json"))
+        .or_else(|| from("HOME").map(|base| base.join(".config").join("swiftbridge")))
+}
+
+fn file() -> Option<PathBuf> {
+    Some(directory()?.join("memory.json"))
 }
 
 /// Reads the file. `None` means it is there but cannot be understood, which

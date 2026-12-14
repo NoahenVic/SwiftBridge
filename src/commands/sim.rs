@@ -52,6 +52,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
         &[
+            "5dffc785aae5dc3f187f06444eb099a8127c0fc26a9b7b68c6a7f32136eb4c2c",
             "be54fa66bb99e842b4f6623b75caadd482cd249f80369d52a2420c831a599149",
             "1f06701856695fb22caec770db74989919f23963d196b51b69409d88b3173068",
             "c8036119d03682e44a5e030792819361f703d7a477af6e7b4bef8f885120c256",
@@ -63,6 +64,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_screen.swift",
         include_str!("../../templates/sim_screen.swift"),
         &[
+            "1fa6b94e664acfe53596abc4130fbfb11fbc796fb5a51d8a4ca73fb8c0f04b9b",
             "aba6192f60db5916de8e5a402020a3b556bc2870088589cf951e4e2eb59ab0c4",
             "cb9d01548e472a22aa51f53e48372f8d6d6cb6c61b7a75f3518da0d3f6647e43",
             "65bec6692b85c6e16d9f436bc2f2ceb88f924d166116272ecebb0ce9b2f045f9",
@@ -77,8 +79,8 @@ const VIEWER: &str = include_str!("../../templates/viewer.html");
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 /// The largest request body accepted from the viewer page.
 const MAX_BODY: usize = 4096;
-/// The longest input message passed on from the viewer page.
-const MAX_INPUT: usize = 1024;
+/// "t " and 200 four-byte Unicode scalars in base64.
+const MAX_INPUT: usize = 2 + 4 * (200_usize * 4).div_ceil(3);
 /// How long the Mac may go without answering before the session counts as
 /// lost. A small Mac that loses its connection is back within a minute or
 /// two: measured, 17 to 108 seconds. So this is generous.
@@ -959,6 +961,21 @@ impl Remote {
         request.headers_mut().insert("Authorization", bearer);
         let (socket, _) =
             tungstenite::connect(request).map_err(|err| anyhow!("not available yet: {err}"))?;
+        // Never block a relay forever on a silent tunnel. A still video
+        // stream has a ping every two seconds. Input reads only await replies.
+        use tungstenite::stream::MaybeTlsStream;
+        let tcp = match socket.get_ref() {
+            MaybeTlsStream::Plain(tcp) => tcp,
+            MaybeTlsStream::NativeTls(tls) => tls.get_ref(),
+            _ => return Ok(socket),
+        };
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(if path == "/video" {
+            10
+        } else {
+            25
+        })))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
         Ok(socket)
     }
 
@@ -1208,9 +1225,23 @@ fn relay_input(request: Request, viewer: &Viewer) {
     };
     while !viewer.ended.load(Ordering::Relaxed) {
         match page.read() {
-            Ok(message) if message.is_text() && message.len() <= MAX_INPUT => {
-                if agent.send(message).is_err() {
+            Ok(tungstenite::Message::Text(command)) => {
+                if command.len() > MAX_INPUT {
                     break;
+                }
+                let needs_reply = command.starts_with("t ");
+                if agent.send(tungstenite::Message::Text(command)).is_err() {
+                    break;
+                }
+                // Text may be refused (for example if the simulator clipboard
+                // did not sync). Never retry it or echo the user's text.
+                if needs_reply {
+                    let Some(ack) = input_reply(&mut agent) else {
+                        break;
+                    };
+                    if page.send(ack).is_err() {
+                        break;
+                    }
                 }
             }
             Ok(message) if message.is_close() => break,
@@ -1220,6 +1251,21 @@ fn relay_input(request: Request, viewer: &Viewer) {
     }
     let _ = page.close(None);
     let _ = agent.close(None);
+}
+
+fn input_reply<S: std::io::Read + std::io::Write>(
+    agent: &mut tungstenite::WebSocket<S>,
+) -> Option<tungstenite::Message> {
+    use tungstenite::Message;
+    loop {
+        match agent.read().ok()? {
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Text(answer) if matches!(answer.as_str(), "typed" | "refused") => {
+                return Some(Message::Text(answer));
+            }
+            _ => return None,
+        }
+    }
 }
 
 type PageSocket = tungstenite::WebSocket<Box<dyn tiny_http::ReadWrite + Send>>;
@@ -1297,6 +1343,31 @@ mod tests {
         assert!(!from_tunnel(503, "application/json"));
         assert!(!from_tunnel(200, "text/html"));
         assert!(!from_tunnel(401, "application/json"));
+    }
+
+    #[test]
+    fn maximum_unicode_text_fits_and_only_known_replies_reach_the_browser() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::io::Cursor;
+        use tungstenite::{protocol::Role, WebSocket};
+        assert_eq!(
+            format!("t {}", STANDARD.encode("🚀".repeat(200))).len(),
+            MAX_INPUT
+        );
+        for (frame, expected) in [
+            (&b"\x81\x05typed"[..], Some("typed")),
+            (&b"\x81\x07refused"[..], Some("refused")),
+            (&b"\x81\x07private"[..], None),
+        ] {
+            let mut socket =
+                WebSocket::from_raw_socket(Cursor::new(frame.to_vec()), Role::Client, None);
+            assert_eq!(
+                input_reply(&mut socket)
+                    .map(|m| m.into_text().unwrap())
+                    .as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]

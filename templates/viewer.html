@@ -227,6 +227,10 @@
     filter: drop-shadow(0 8px 14px rgba(6, 50, 120, 0.35));
   }
   .errors[hidden] { display: none; }
+  /* A real edit target lets the OS compose accents, IME text and emoji.
+     Its value is cleared as soon as the composition is committed. */
+  #keyboard { position: fixed; left: -2px; top: 0; width: 1px; height: 1px; opacity: 0; }
+  #input-error { text-align: center; padding: 6px; background: var(--cloud); color: var(--storm); }
 
   footer {
     position: relative;
@@ -279,6 +283,8 @@
   </div>
 </main>
 <pre class="errors" id="errors" hidden></pre>
+<textarea id="keyboard" aria-label="Type into the simulator" autocapitalize="off" autocomplete="off" spellcheck="false" tabindex="-1"></textarea>
+<div id="input-error" role="alert" hidden>Text input could not be confirmed. Check the field before trying again.</div>
 <footer id="hint">Click to tap, drag to swipe, scroll to scroll, and type to use the keyboard. This is a remote simulator, so expect a short delay.</footer>
 
 <script>
@@ -321,13 +327,14 @@
   async function post(path, body) {
     if (ended) return;
     try {
-      await fetch(base + path, {
+      const reply = await fetch(base + path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body || {}),
       });
+      return reply.ok;
     } catch (error) {
-      // A lost touch is not worth interrupting the user for.
+      return false;
     }
   }
 
@@ -543,8 +550,12 @@
     if (ended) return;
     const socket = new WebSocket(socketBase + "input");
     socket.onopen = () => { live = socket; };
+    socket.onmessage = ({ data }) => {
+      if (live === socket && pendingKey === socket) finishKey(data === "typed");
+    };
     socket.onclose = () => {
       if (live === socket) live = null;
+      if (pendingKey === socket) finishKey(false);
       if (!ended) setTimeout(openInput, 2000);
     };
     socket.onerror = () => socket.close();
@@ -594,6 +605,8 @@
   surface.addEventListener("pointerdown", (event) => {
     if (!info || ended || event.button !== 0) return;
     event.preventDefault();
+    keyboard.focus({ preventScroll: true });
+    flushTyped();
     surface.setPointerCapture(event.pointerId);
     const at = point(event);
     showTouch(spot(event));
@@ -690,38 +703,106 @@
     ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
   };
   const encodeText = (text) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+  const keyboard = element("keyboard");
+  const inputError = element("input-error");
+  const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null;
   let typed = "";
   let typeTimer = null;
+  const keyQueue = [];
+  let pendingKey = null;
+
+  // Keep the text, navigation and editing keys in order, even if a paste
+  // needs several requests. A missing reply is never a reason to type twice.
+  function finishKey(ok) {
+    pendingKey = null;
+    if (!ok) {
+      inputError.hidden = false;
+      keyQueue.length = 0;
+      typed = "";
+      return;
+    }
+    drainKeys();
+  }
+  function drainKeys() {
+    while (!ended && !pendingKey && keyQueue.length) {
+      const { text, key } = keyQueue.shift();
+      if (key) {
+        if (!sendLive(key)) return finishKey(false);
+      } else if (windowMode && sendLive("t " + encodeText(text))) {
+        pendingKey = live;
+      } else {
+        pendingKey = post("type", { text });
+        pendingKey.then(finishKey);
+      }
+    }
+  }
   function flushTyped() {
     clearTimeout(typeTimer);
-    const text = typed.slice(0, 200);
-    typed = typed.slice(200);
-    if (!text) return;
-    // The pictures-only route takes Enter and Backspace as characters.
-    if (!(windowMode && sendLive("t " + encodeText(text)))) post("type", { text });
-    if (typed) flushTyped();
+    if (!typed) return;
+    // The agent counts Unicode code points, not UTF-16 code units. Keep
+    // grapheme clusters together too, including a hand and its skin tone.
+    const text = typed.replace(/\r\n/g, "\n");
+    typed = "";
+    const pieces = [];
+    let part = "", length = 0;
+    for (const piece of segmenter ? segmenter.segment(text) : text) {
+      const character = segmenter ? piece.segment : piece;
+      const size = Array.from(character).length;
+      if (size > 200) { inputError.hidden = false; return; }
+      if (length + size > 200) {
+        pieces.push({ text: part });
+        part = "";
+        length = 0;
+      }
+      part += character;
+      length += size;
+    }
+    if (part) pieces.push({ text: part });
+    for (const piece of pieces) keyQueue.push(piece);
+    drainKeys();
   }
+  function collectText(text) {
+    if (ended || !info || !text) return;
+    inputError.hidden = true;
+    typed += text;
+    clearTimeout(typeTimer);
+    typeTimer = setTimeout(flushTyped, windowMode ? 40 : 180);
+  }
+  function takeComposition() {
+    collectText(keyboard.value);
+    keyboard.value = "";
+  }
+  keyboard.addEventListener("input", (event) => {
+    if (!event.isComposing) takeComposition();
+  });
+  keyboard.addEventListener("compositionend", () => setTimeout(takeComposition, 0));
+  addEventListener("paste", (event) => {
+    if (ended || !info || !event.clipboardData) return;
+    event.preventDefault();
+    collectText(event.clipboardData.getData("text/plain"));
+    flushTyped();
+  });
   addEventListener("keydown", (event) => {
-    if (ended || !info || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key.length === 1) {
+    if (ended || !info || event.isComposing || event.key === "Dead" || event.key === "Process") return;
+    const altGr = event.getModifierState?.("AltGraph") || (event.ctrlKey && event.altKey);
+    if (event.metaKey || (!altGr && (event.ctrlKey || event.altKey))) return;
+    if (Array.from(event.key).length === 1 ||
+        (segmenter && Array.from(segmenter.segment(event.key)).length === 1)) {
       event.preventDefault();
-      typed += event.key;
-      clearTimeout(typeTimer);
-      typeTimer = setTimeout(flushTyped, windowMode ? 40 : 180);
+      collectText(event.key);
       return;
     }
     if (windowMode && live && event.key in KEY_CODES) {
       event.preventDefault();
       flushTyped();
-      sendLive("k " + KEY_CODES[event.key]);
+      keyQueue.push({ key: "k " + KEY_CODES[event.key] + (event.shiftKey ? " shift" : "") });
+      drainKeys();
       return;
     }
     const character = { Enter: "\n", Backspace: "\b" }[event.key];
     if (character === undefined) return;
     event.preventDefault();
-    typed += character;
-    clearTimeout(typeTimer);
-    typeTimer = setTimeout(flushTyped, 180);
+    collectText(character);
   });
 
   element("home").addEventListener("click", (event) => {

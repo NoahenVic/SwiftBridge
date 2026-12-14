@@ -290,7 +290,7 @@ pub fn list() -> Value {
         tool(
             "sim_type",
             "Type text",
-            "Types text into the field that has the keyboard, as a hardware keyboard would. Tap the field first. A line break in the text presses Return. With `replace`, what the field holds is removed first; with `replace` and no text, the field is only emptied. iOS treats it as typing: it may capitalise the first letter of a field or correct a word, as it does for a person, and on a busy Mac the letters can arrive some seconds after this tool has answered. sim_elements shows what the field holds.",
+            "Types into the focused field. Tap it first. A line break presses Return. With `replace`, the field is cleared first. Omit text to clear it only. Accents and emoji may use the simulator clipboard. iOS may ask for paste permission, capitalise or correct a word. Use test data and check the field with sim_elements before retrying.",
             json!({
                 "text": { "type": "string", "description": "The text to type, up to 2000 characters." },
                 "replace": { "type": "boolean", "description": "Empty the field before typing, so that the text replaces what it holds." },
@@ -942,6 +942,12 @@ impl Tools {
             bail!("`text` is needed: what to type. To only empty the field, set `replace` and leave the text out.");
         }
         let length = typed.chars().count();
+        if typed
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{8}'))
+        {
+            bail!("The text contains an unsupported control character. No input was sent.");
+        }
         if length > LONGEST_TEXT {
             bail!("That is {length} characters; one call types {LONGEST_TEXT} at most.");
         }

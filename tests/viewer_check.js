@@ -9,12 +9,17 @@ const html = readFileSync(join(__dirname, "../templates/viewer.html"), "utf8");
 const script = html.split("<script>")[1].split("</script>")[0];
 const elements = new Map();
 const sockets = new Map();
+const handlers = {};
+const sent = [];
+const posts = [];
 const painted = [];
 let redraw, decoder, shape;
 const noop = () => {};
 function element(id) {
   if (!elements.has(id)) elements.set(id, {
-    addEventListener: noop, classList: { add: noop },
+    addEventListener: (type, fn) => { handlers[id + "." + type] = fn; },
+    classList: { add: noop, remove: noop }, focus: noop, style: {}, value: "",
+    setPointerCapture: noop, getBoundingClientRect: () => ({ top: 0, left: 0, width: 400, height: 800 }),
     getContext: () => ({ drawImage: frame => painted.push(frame) }),
   });
   return elements.get(id);
@@ -26,14 +31,23 @@ const context = vm.createContext({
   },
   window: { VideoDecoder: true },
   location: { pathname: "/", protocol: "http:", host: "localhost" },
-  addEventListener: noop, setInterval: noop, setTimeout: noop,
+  addEventListener: (type, fn) => { handlers[type] = fn; },
+  setInterval: noop, setTimeout: noop, clearTimeout: noop,
+  btoa, TextEncoder, performance,
   requestAnimationFrame(fn) { assert.equal(redraw, undefined); redraw = fn; return 1; },
   cancelAnimationFrame() { redraw = undefined; },
-  fetch: async path => path === "/info"
-    ? { ok: true, json: async () => ({ width: 536, height: 778, mode: "window" }) }
-    : new Promise(noop),
+  fetch: async (path, request) => {
+    if (path === "/info") return { ok: true, json: async () => ({ width: 536, height: 778, mode: "window" }) };
+    if (request.method === "POST") {
+      posts.push([path, JSON.parse(request.body)]);
+      return { ok: true };
+    }
+    return new Promise(noop);
+  },
   WebSocket: class {
+    static OPEN = 1;
     constructor(url) { sockets.set(url, this); }
+    send(message) { sent.push(message); }
   },
   EncodedVideoChunk: class {
     constructor(chunk) { this.type = chunk.type; }
@@ -59,8 +73,58 @@ function repaint() {
   draw();
 }
 
+async function checkTyping() {
+  const socket = sockets.get("ws://localhost/input");
+  socket.readyState = 1;
+  socket.onopen();
+  const key = (key, modifiers) => handlers.keydown({ key, preventDefault: noop, ...modifiers });
+  const paste = text => handlers.paste({ clipboardData: { getData: () => text }, preventDefault: noop });
+  const decoded = message => Buffer.from(message.slice(2), "base64").toString("utf8");
+  const ack = (data = "typed") => socket.onmessage({ data });
+  key("c"); key("a"); key("f"); key("é");
+  key(" ", {}); key("Z"); key("!"); key("@", { ctrlKey: true, altKey: true });
+  key("👋🏽"); key("Dead"); key("a", { ctrlKey: true });
+  key("Enter", { isComposing: true });
+  element("keyboard").value = " België naïef";
+  handlers["keyboard.input"]({ isComposing: true });
+  handlers["keyboard.input"]({ isComposing: false });
+  key("Backspace"); key("ArrowLeft"); key("Enter");
+  assert.equal(sent.length, 1);
+  assert.equal(decoded(sent[0]), "café Z!@👋🏽 België naïef");
+  assert.equal(element("keyboard").value, "");
+  ack();
+  assert.deepEqual(sent.splice(1), ["k 51", "k 123", "k 36"]);
+  sent.length = 0;
+
+  // Neither split this emoji at 200 code points nor silently lose the
+  // largest possible UTF-8 message to the local relay's old 1024-byte cap.
+  paste("a".repeat(199) + "👋🏽" + "🚀".repeat(198));
+  assert.equal(decoded(sent[0]), "a".repeat(199));
+  ack();
+  assert.equal(decoded(sent[1]), "👋🏽" + "🚀".repeat(198));
+  assert.equal(sent[1].length, 1070);
+  ack();
+  paste("é".repeat(401));
+  ack("refused");
+  assert.equal(sent.length, 3);
+  assert.equal(element("input-error").hidden, false);
+  paste("test");
+  socket.onclose();
+  assert.equal(element("input-error").hidden, false);
+  assert.equal(posts.length, 0, "a lost acknowledgement must not cause a second paste");
+
+  // HTTP fallback keeps parts in order too.
+  paste("café ".repeat(41));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(posts.map(([path]) => path), ["/type", "/type"]);
+  assert.equal(posts.map(([, body]) => body.text).join(""), "café ".repeat(41));
+  posts.length = 0;
+  sent.length = 0;
+}
+
 async function check() {
   await vm.runInContext(script, context);
+  await checkTyping();
   const socket = sockets.get("ws://localhost/video");
   const configure = () => socket.onmessage({ data: JSON.stringify({ codec: "avc1.42001f" }) });
   const send = key => socket.onmessage({ data: Uint8Array.of(key, 0, 0, 0, 0, 0, 0, 1, 0, 7).buffer });
@@ -98,7 +162,7 @@ async function check() {
   assert(pending.closed && !redraw && element("video").hidden);
   Object.assign(element("screen"), { naturalWidth: 536, naturalHeight: 778 }).onload();
   assert.equal(shape, 536 / 778);
-  console.log("Viewer rotation, frame backlog and JPEG fallback passed.");
+  console.log("Viewer typing, rotation, frame backlog and JPEG fallback passed.");
 }
 
 check().catch(error => { console.error(error); process.exitCode = 1; });

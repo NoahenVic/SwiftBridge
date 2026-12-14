@@ -6,6 +6,7 @@ describing its screen is waited for.
 
 Prints "ok" when everything holds. `cargo test` runs it (tests/agent.rs).
 """
+import base64
 import importlib.util
 import io
 import json
@@ -21,6 +22,75 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
 spec = importlib.util.spec_from_file_location("sim_agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
+
+
+def check_typing():
+    window = agent.Window()
+    strings = ["café", "België", "naïef", "👋🏽", "Ça va? Azerty! €@# ~", "e\u0301", "👩‍💻"]
+    with patch.object(agent, "SIM_UDID", "test-device"), patch.object(agent.time, "sleep"), \
+            patch.object(window, "send") as send, patch.object(agent.subprocess, "run") as run:
+        for text in strings:
+            data = text.encode("utf-8")
+            run.side_effect = [Mock(returncode=0, stdout=b""), Mock(returncode=0, stdout=data)]
+            window.live("t " + base64.b64encode(data).decode())
+            copied, read = run.call_args_list
+            assert copied.args[0] == ["xcrun", "simctl", "pbcopy", "test-device"]
+            assert copied.kwargs["input"] == data and copied.kwargs["capture_output"]
+            assert read.args[0] == ["xcrun", "simctl", "pbpaste", "test-device"]
+            send.assert_called_once_with("chord 9 cmd")
+            run.reset_mock()
+            send.reset_mock()
+        # A successful command can still leave the previous text on the
+        # device. Never paste until it matches, always return the Mac board.
+        data = strings[1].encode()
+        for synced in (True, False):
+            stale = Mock(returncode=0, stdout=b"old")
+            run.side_effect = [stale, stale, stale, Mock(returncode=0, stdout=data) if synced else stale, stale]
+            try:
+                window.type(strings[1])
+                assert synced
+            except RuntimeError as err:
+                assert not synced and strings[1] not in str(err)
+            calls = [call.args[0] for call in send.call_args_list]
+            assert calls[0] == "clip " + base64.b64encode(data).decode() and calls[-1] == "unclip"
+            assert ("chord 9 cmd" in calls) == synced
+            send.reset_mock()
+        window.type("aZ@!\r\n\t\b")
+        window.live("k 123 shift")
+        assert [c.args[0] for c in send.call_args_list] == [
+            "text YVpAIQ==", "key 36", "key 48", "key 51", "key 123 shift"]
+        send.reset_mock()
+        for invalid in ("", "a" * 201, "private\x00", "private\ud800", None):
+            try:
+                window.type(invalid)
+                raise AssertionError("invalid input accepted")
+            except ValueError as err:
+                assert "private" not in str(err)
+        send.assert_not_called()
+    driver = agent.WebDriver()
+    with patch.object(driver, "post") as post:
+        driver.type(strings[3])
+        post.assert_called_once_with("/wda/keys", {"value": list(strings[3])})
+
+    # Neither HTTP nor live failures may echo typed content in logs or replies.
+    handler = Mock(path="/type", wfile=io.BytesIO())
+    handler.act.side_effect = lambda path, body: agent.Handler.act(handler, path, body)
+    handler.upgrade.return_value = handler.allowed.return_value = True
+    payload = json.dumps({"text": "private"}).encode()
+    handler.rfile = io.BytesIO(payload)
+    handler.headers = {"Content-Length": str(len(payload))}
+    messages = ["t " + base64.b64encode(b"private").decode(), "t YQ=="]
+    with patch.object(agent, "DEVICE", window), patch.object(agent, "log") as log, \
+            patch.object(window, "send", side_effect=[RuntimeError("private"), RuntimeError("private"), None]), \
+            patch.object(agent, "read_websocket", return_value=messages):
+        agent.Handler.do_POST(handler)
+        assert handler.reply.call_args.args[0] == 502 and "private" not in str(handler.reply.call_args)
+        agent.Handler.take_input(handler)
+        assert handler.wfile.getvalue() == agent.websocket_frame(1, b"refused") + agent.websocket_frame(1, b"typed")
+        assert "private" not in str(log.call_args_list) and messages[0] not in str(log.call_args_list)
+
+
+check_typing()
 
 # A slow socket must jump to a complete group, even during rotation. A
 # second socket that kept up must see every dependent frame in order.

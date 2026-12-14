@@ -23,6 +23,7 @@ TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 NAME = "BridgeDemo"
 BUNDLE = "org.example.BridgeDemo"
 DEVICE = os.environ.get("DEMO_DEVICE", "")
+TEST_TEXT = "café België naïef 👋🏽 Azerty!? €@"
 
 # A tap in the middle must reach the app, not the Device Hub toolbar.
 VIEW = """
@@ -54,13 +55,13 @@ struct ContentView: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .focused($editing)
                     .onChange(of: text) {
-                        if text.contains("bridge") { color = .red; editing = false }
+                        if text == "__TEST_TEXT__" { color = .red; editing = false }
                     }
                     .padding()
             }
     }
 }
-"""
+""".replace("__TEST_TEXT__", TEST_TEXT)
 
 
 def sample(data, codec):
@@ -363,7 +364,9 @@ def check_session():
             return
         expect("tap", 1, ("tap", {"x": .5, "y": .5}))
         expect("swipe", 2, ("swipe", {"x1": .5, "y1": .6, "x2": .5, "y2": .4}))
-        expect("keyboard input", 0, ("type", {"text": "bridge"}))
+        # Send once: a retry could duplicate a paste or hide a missing character.
+        request("type", {"text": TEST_TEXT})
+        expect("exact Unicode keyboard input", 0)
         asked = request("reload", {})["build"]
         deadline = time.monotonic() + 420
         while time.monotonic() < deadline:

@@ -709,10 +709,16 @@ How it works on the runner:
   viewer skip older pictures. The browser decodes the video with WebCodecs
   and fits the viewer to each new frame size. Until video starts, and
   in a browser without WebCodecs, the viewer shows single pictures instead.
-- Your clicks and keys travel the other way over a second WebSocket, and a
-  small helper replays them as mouse and keyboard events on the Mac. Typing
-  uses the keys of a US keyboard; characters that have no key there are
-  skipped.
+- Click a field to type, use an input method or paste text. SwiftBridge uses
+  the characters produced by your keyboard layout. Return, Tab, Backspace
+  and navigation keys remain key events. If input fails, check the field
+  before retrying. The viewer never automatically resends unconfirmed text.
+- On the window route, text containing accents or emoji goes through the
+  simulator clipboard. SwiftBridge checks its contents before sending Paste.
+  Device Hub may mirror the runner's clipboard, in which case SwiftBridge
+  borrows an empty or plain-text clipboard and restores it if unchanged.
+  iOS can ask for paste permission and apps can restrict paste. Use test
+  data and verify the field, especially in forms that apply autocorrection.
 - If a device window is unavailable or macOS refuses recording or input, the
   session falls back to [WebDriverAgent](https://github.com/appium/WebDriverAgent),
   which is slower to start and to respond.

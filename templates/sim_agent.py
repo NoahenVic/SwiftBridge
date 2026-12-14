@@ -208,6 +208,15 @@ KEYS_BY_CHARACTER = {"\n": KEY_RETURN, "\r": KEY_RETURN, "\t": KEY_TAB, "\b": KE
 MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
 
 
+def checked_text(text):
+    """Validate before sending a prefix. Never put the input in an error."""
+    if not isinstance(text, str) or not 0 < len(text) <= MAX_TEXT:
+        raise ValueError("text must be 1 to 200 characters")
+    if re.search(r"[\x00-\x07\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]", text):
+        raise ValueError("text contains an unsupported control or invalid Unicode")
+    return text.replace("\r\n", "\n")
+
+
 def log(message):
     print(time.strftime("%H:%M:%S"), message, flush=True)
 
@@ -858,7 +867,7 @@ class Window:
     mode = "window"
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.id = 0
         # The part of the screen that is recorded: the window, as far as it
         # is on the display.
@@ -1274,20 +1283,50 @@ class Window:
             self.mouse("move", x1 + (x2 - x1) * along, y1 + (y2 - y1) * along)
         self.mouse("up", x2, y2)
 
+    def paste(self, data):
+        """Paste only if this simulator can read back the exact UTF-8 bytes."""
+        if not SIM_UDID:
+            raise RuntimeError("no selected simulator for paste")
+
+        def clipboard(action, content=None):
+            # Keep text out of argv, exceptions and the runner's logs.
+            result = subprocess.run(
+                ["xcrun", "simctl", action, SIM_UDID], input=content, capture_output=True,
+                timeout=4, env=dict(os.environ, LANG="en_US.UTF-8"),
+            )
+            return result.stdout if result.returncode == 0 else None
+
+        mirrored = clipboard("pbcopy", data) is None or clipboard("pbpaste") != data
+        if mirrored:
+            # Device Hub can mirror the host over a successful simctl pbcopy.
+            # Borrow a plain text clipboard only until the paste is delivered.
+            self.send("clip " + base64.b64encode(data).decode())
+        try:
+            if mirrored:
+                for delay in (0.1, 0.25, 0.5):
+                    time.sleep(delay)
+                    if clipboard("pbpaste") == data:
+                        break
+                else:
+                    raise RuntimeError("the simulator pasteboard did not accept the text")
+            self.send("chord 9 cmd")
+            # Do not let a following paste replace the data before Cmd+V.
+            time.sleep(0.25)
+        finally:
+            if mirrored:
+                self.send("unclip")
+
     def type(self, text):
-        """Types text, pressing the real keys for Return, Tab and Backspace."""
-        written = ""
-        for character in text:
-            code = KEYS_BY_CHARACTER.get(character)
-            if code is None:
-                written += character
-                continue
-            if written:
-                self.send("text " + base64.b64encode(written.encode()).decode())
-                written = ""
-            self.send(f"key {code}")
-        if written:
-            self.send("text " + base64.b64encode(written.encode()).decode())
+        """Type printable keys, paste Unicode runs, and preserve editing keys."""
+        text = checked_text(text)
+        with self.lock:
+            for part in re.split(r"([\r\n\t\b])", text):
+                if part in KEYS_BY_CHARACTER:
+                    self.send(f"key {KEYS_BY_CHARACTER[part]}")
+                elif part and part.isascii():
+                    self.send("text " + base64.b64encode(part.encode()).decode())
+                elif part:
+                    self.paste(part.encode())
 
     def clear(self):
         """Empties the field that has the keyboard: everything in it is
@@ -1308,8 +1347,6 @@ class Window:
             self.mouse(name, fraction(parts[1]), fraction(parts[2]))
         elif verb == "t":
             text = base64.b64decode(parts[1], validate=True).decode("utf-8")
-            if not 0 < len(text) <= MAX_TEXT:
-                raise ValueError("text must be 1 to 200 characters")
             self.type(text)
         elif verb == "k":
             code = int(parts[1])
@@ -1422,7 +1459,7 @@ class WebDriver:
         self.touch((x1, y1), (x2, y2), milliseconds)
 
     def type(self, text):
-        self.post("/wda/keys", {"value": list(text)})
+        self.post("/wda/keys", {"value": list(checked_text(text))})
 
     def clear(self):
         """Empties the field that has the keyboard."""
@@ -2101,12 +2138,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         for message in read_websocket(self.rfile):
             last_seen = time.time()
+            accepted = True
             try:
                 DEVICE.live(message)
-            except (IndexError, ValueError) as error:
-                log(f"input refused: {error}")
-            except Exception as error:
-                log(f"input failed: {error}")
+            except Exception:
+                # Exceptions from decoders or subprocesses can include text.
+                accepted = False
+                log("input refused")
+            if message.startswith("t "):
+                self.wfile.write(websocket_frame(1, b"typed" if accepted else b"refused"))
 
     def do_POST(self):
         if not self.allowed():
@@ -2115,7 +2155,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return self.reply(400, {"error": "bad length"})
-        if length > MAX_BODY:
+        if not 0 <= length <= MAX_BODY:
             return self.reply(413, {"error": "too large"})
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -2123,8 +2163,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("expected an object")
             self.act(urlparse(self.path).path, body)
         except (KeyError, TypeError, ValueError) as error:
+            if urlparse(self.path).path == "/type":
+                return self.reply(400, {"error": "expected 1 to 200 supported text characters"})
             self.reply(400, {"error": str(error)})
         except Exception as error:
+            if urlparse(self.path).path == "/type":
+                return self.reply(502, {"error": "text input failed; check the field before retrying"})
             log(f"{self.path} failed: {error}")
             self.reply(502, {"error": "the simulator did not accept that"})
 
@@ -2142,10 +2186,7 @@ class Handler(BaseHTTPRequestHandler):
                 milliseconds,
             )
         elif path == "/type":
-            text = str(body["text"])
-            if not 0 < len(text) <= MAX_TEXT:
-                raise ValueError("text must be 1 to 200 characters")
-            DEVICE.type(text)
+            DEVICE.type(body["text"])
         elif path == "/clear":
             DEVICE.clear()
         elif path == "/home":

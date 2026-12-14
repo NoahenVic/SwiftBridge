@@ -20,7 +20,8 @@
 // Input commands give positions in points on the Mac's screen:
 //   down X Y | move X Y | up X Y     the mouse button, for taps and drags
 //   key CODE [cmd+shift+alt+ctrl]    one key, by its macOS key code
-//   text BASE64                      text to type, as UTF-8 in base64
+//   text BASE64                      printable ASCII to type, as UTF-8 in base64
+//   clip BASE64 | unclip             temporary pasteboard for a mirrored simulator
 
 import AppKit
 import ApplicationServices
@@ -353,13 +354,16 @@ func mouse(_ type: CGEventType, _ at: CGPoint) {
     event.post(tap: .cghidEventTap)
 }
 
-func key(_ code: CGKeyCode, _ flags: CGEventFlags) {
-    for down in [true, false] {
-        guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { continue }
+func key(_ code: CGKeyCode, _ flags: CGEventFlags) -> Bool {
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+    else { return false }
+    for event in [down, up] {
         event.flags = flags
         event.post(tap: .cghidEventTap)
         usleep(8_000)
     }
+    return true
 }
 
 /// The key that types each character on a US keyboard, which is the layout
@@ -380,50 +384,63 @@ let shiftedKeys: [Character: CGKeyCode] = [
     "?": 44, ">": 47, "~": 50,
 ]
 
-/// Presses or releases the Shift key itself. Marking a key press as shifted
-/// is not enough: the Simulator goes by which keys are held down.
-func holdShift(_ down: Bool) {
-    let shift: CGKeyCode = 56
-    guard let event = CGEvent(keyboardEventSource: source, virtualKey: shift, keyDown: down) else { return }
-    event.flags = down ? .maskShift : []
-    event.post(tap: .cghidEventTap)
-    usleep(8_000)
-}
-
 /// Presses or releases one key, with the keys that are held at that moment.
-func hold(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
-    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+@discardableResult
+func hold(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) -> Bool {
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return false }
     event.flags = flags
     event.post(tap: .cghidEventTap)
     usleep(8_000)
+    return true
 }
 
-/// Types what it can and returns how many characters had no key.
-func typeText(_ text: String) -> Int {
-    var skipped = 0
-    var shifted = false
+/// Validate the whole run first. The agent sends non-ASCII runs by paste.
+func typeText(_ text: String) -> Bool {
+    guard !text.isEmpty, text.utf8.allSatisfy({ (32...126).contains($0) }) else { return false }
+    var strokes: [(CGKeyCode, Bool)] = []
     for character in text {
-        var code = plainKeys[character]
-        var needsShift = false
-        if code == nil {
-            needsShift = true
-            code = shiftedKeys[character]
-            if code == nil, character.isUppercase, let lower = character.lowercased().first {
-                code = plainKeys[lower]
-            }
-        }
-        guard let found = code else {
-            skipped += 1
-            continue
-        }
+        let lower = Character(character.lowercased())
+        guard let code = plainKeys[lower] ?? shiftedKeys[character] else { return false }
+        strokes.append((code, lower != character || shiftedKeys[character] != nil))
+    }
+    var shifted = false
+    defer { if shifted { hold(56, false, []) } }
+    for (code, needsShift) in strokes {
         if needsShift != shifted {
-            holdShift(needsShift)
+            guard hold(56, needsShift, needsShift ? .maskShift : []) else { return false }
             shifted = needsShift
         }
-        key(found, shifted ? .maskShift : [])
+        guard key(code, shifted ? .maskShift : []) else { return false }
     }
-    if shifted { holdShift(false) }
-    return skipped
+    return true
+}
+
+// Some Device Hub versions mirror the Mac clipboard over the simulator's.
+// Only borrow an empty or plain-text board. Never undo somebody else's copy.
+var borrowed: (change: Int, previous: String?)?
+
+func restoreClipboard() {
+    guard let saved = borrowed else { return }
+    borrowed = nil
+    let board = NSPasteboard.general
+    guard board.changeCount == saved.change else { return }
+    board.clearContents()
+    if let previous = saved.previous { board.setString(previous, forType: .string) }
+}
+
+func borrowClipboard(_ text: String) -> Bool {
+    let board = NSPasteboard.general
+    let items = board.pasteboardItems ?? []
+    guard borrowed == nil, items.count <= 1,
+          items.first?.types.allSatisfy({ $0 == .string || $0.rawValue == "NSStringPboardType" }) ?? true
+    else { return false }
+    let previous = board.string(forType: .string)
+    if !items.isEmpty && previous == nil { return false }
+    board.clearContents()
+    let written = board.setString(text, forType: .string)
+    borrowed = (board.changeCount, previous)
+    if !written { restoreClipboard() }
+    return written
 }
 
 func perform(_ line: String) -> Bool {
@@ -461,7 +478,7 @@ func perform(_ line: String) -> Bool {
             }
         }
         bringForward()
-        key(CGKeyCode(code), flags)
+        return key(CGKeyCode(code), flags)
     case "chord":
         // A key pressed while others are held, as a person presses Cmd+A on
         // the device's keyboard. The Simulator goes by which keys are held
@@ -481,22 +498,26 @@ func perform(_ line: String) -> Bool {
         }
         bringForward()
         var flags = CGEventFlags()
+        var sent = true
         for (modifier, flag) in held {
             flags.insert(flag)
-            hold(modifier, true, flags)
+            if !hold(modifier, true, flags) { sent = false; break }
         }
-        key(CGKeyCode(code), flags)
+        if sent { sent = key(CGKeyCode(code), flags) }
         for (modifier, flag) in held.reversed() {
             flags.remove(flag)
-            hold(modifier, false, flags)
+            if !hold(modifier, false, flags) { sent = false }
         }
-    case "text":
+        return sent
+    case "unclip":
+        restoreClipboard()
+    case "text", "clip":
         guard parts.count > 1, let data = Data(base64Encoded: parts[1]),
               let text = String(data: data, encoding: .utf8)
         else { return false }
+        if verb == "clip" { return borrowClipboard(text) }
         bringForward()
-        let skipped = typeText(text)
-        if skipped > 0 { note("\(skipped) character(s) have no key on a US keyboard") }
+        return typeText(text)
     default:
         return false
     }
@@ -858,6 +879,7 @@ case "stream":
     }
     dispatchMain()
 case "serve":
+    defer { restoreClipboard() }
     if deviceHub { bringForward() }
     while let line = readLine() {
         print(perform(line) ? "ok" : "bad")

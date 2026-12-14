@@ -106,7 +106,15 @@ def check(workflow):
     for template in ("sim.yml", "workflow.yml"):
         other = Path(workflow).with_name(template).read_text(encoding="utf-8")
         body = step(other, "Generate Xcode project").splitlines()[1:-1]
-        assert textwrap.dedent("\n".join(body)).strip() == generate.strip(), template
+        setup = textwrap.dedent("\n".join(body)).strip()
+        if template == "sim.yml":
+            # Only the generate invocation differs. The download and SHA
+            # check must remain identical, including for pinned generators.
+            setup, cache = setup.split("xcodegen --version\n", 1)
+            assert 'xcodegen generate --use-cache --cache-path "$RUNNER_TEMP/sim-xcodegen.cache"' in cache
+            assert 'if [ -f .xcodegen-version ]; then\n  xcodegen generate\n' in cache
+            setup += "xcodegen --version\nxcodegen generate"
+        assert setup == generate.strip(), template
     app = {"PRODUCT_TYPE": "com.apple.product-type.application",
            "PRODUCT_BUNDLE_IDENTIFIER": "be.demo.App"}
     bash = shutil.which("bash")

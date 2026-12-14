@@ -279,8 +279,6 @@ def check_session():
     git("clone", "-q", "--local", ".", "editor")
     git("remote", "add", "origin", str(Path("editor").resolve()))
     source = Path("editor/Sources") / NAME / "ContentView.swift"
-    source.write_text(VIEW.replace("color = Color.red", "color = Color.green"))
-    git("-C", "editor", "commit", "-qam", "Start the demo in green")
 
     token = secrets.token_hex(32)
     env = dict(os.environ, SESSION_TOKEN=token, GITHUB_REF_NAME="demo",
@@ -296,6 +294,36 @@ def check_session():
             return json.load(response)
 
     last_frame = -1
+
+    def save(color):
+        edited = VIEW.replace("color = Color.red", "color = Color." + color)
+        began = time.monotonic()
+        source.write_text(edited)
+        git("-C", "editor", "commit", "-qam", "Start the demo in " + color)
+        body = {"id": secrets.token_hex(12), "saved_at_ms": source.stat().st_mtime_ns // 1_000_000,
+                "sync_ms": round((time.monotonic() - began) * 1000)}
+        number = request("reload", body)["build"]
+        assert request("reload", body)["build"] == number, "Reload was not idempotent"
+        return number, began
+
+    def rebuilt(change, success=True):
+        number, began = change
+        deadline = began + 420
+        while time.monotonic() < deadline:
+            result = request("info")["build"]
+            if result["finished"] >= number:
+                print("Local Mac reload", number, result["state"], result["timings"])
+                assert result["finished"] == number
+                if success:
+                    assert result["state"] == "ok" and result["did"] == "built", result
+                    assert all(stage in result["timings"] for stage in
+                               ["fetch_ms", "project_ms", "compile_ms", "install_ms", "launch_ms"])
+                else:
+                    assert result["state"] == "failed" and not result["mac"] and result["errors"], result
+                assert (Path("Sources") / NAME / "ContentView.swift").read_text() == source.read_text()
+                return
+            time.sleep(.5)
+        raise AssertionError("The live rebuild did not finish in seven minutes.")
 
     def expect(name, channel, gesture=None):
         nonlocal last_frame
@@ -367,18 +395,16 @@ def check_session():
         # Send once: a retry could duplicate a paste or hide a missing character.
         request("type", {"text": TEST_TEXT})
         expect("exact Unicode keyboard input", 0)
-        asked = request("reload", {})["build"]
-        deadline = time.monotonic() + 420
-        while time.monotonic() < deadline:
-            result = request("info")["build"]
-            if result["finished"] >= asked:
-                assert result["state"] == "ok" and result["did"] == "built", result
-                break
-            time.sleep(3)
-        else:
-            raise AssertionError("The live rebuild did not finish in seven minutes.")
-        assert (Path("Sources") / NAME / "ContentView.swift").read_text() == source.read_text()
-        expect("live rebuild", 1)
+        rebuilt(save("green"))
+        expect("first live rebuild", 1)
+        save("red")
+        save("yellow")
+        rebuilt(save("blue"))
+        expect("latest of three rapid edits", 2)
+        rebuilt(save("missingColor"), success=False)
+        expect("running app after compiler error", 2)
+        rebuilt(save("green"))
+        expect("recovery in the same session", 1)
     finally:
         if agent.poll() is None:
             os.killpg(agent.pid, signal.SIGTERM)
@@ -392,14 +418,14 @@ def check(work):
                       TEAM="TEAM000001", CONFIGURATION="Debug", DEVICE=DEVICE, VERSION="1.0.0")
     demo()
     run("publish.yml", "Check the iOS SDK")
-    run("publish.yml", "Generate the Xcode project")
+    run("sim.yml", "Generate Xcode project")
     run("workflow.yml", "Pick a simulator")
     if DEVICE:
         assert os.environ["SIM_NAME"] == DEVICE, "The requested model is missing."
     subprocess.run(["swiftc", "-O", "-o", "sim_screen", ".github/swiftbridge/sim_screen.swift"],
                    check=True, timeout=180)
     Path("helper.done").touch()
-    run("workflow.yml", "Compile", 600)
+    run("sim.yml", "Compile", 600)
     run("workflow.yml", "Boot simulator")
     run("sim.yml", "Install and launch", 300)
     os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))

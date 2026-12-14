@@ -467,6 +467,20 @@ pub(crate) fn sync_source(dir: &Path) -> Result<String> {
 /// Commits whatever changed and pushes it. Returns the branch, the short
 /// commit id and how many files changed.
 pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
+    sync_on_branch(dir, None, |_| false)
+}
+
+/// During a live session only sync the branch the Mac is fetching. If a
+/// connection fails, retry the same checked object rather than staging again.
+pub(super) fn sync_on_branch(
+    dir: &Path,
+    expected: Option<&str>,
+    mut retry: impl FnMut(&str) -> bool,
+) -> Result<(String, String, usize)> {
+    let branch = proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))?;
+    if expected.is_some_and(|name| name != branch) {
+        bail!("the project changed branches while the simulator was open");
+    }
     ensure_ignored(dir)?;
     signing_files::check_files(dir)?;
     proc::run("git", &["add", "-A"], Some(dir))?;
@@ -503,32 +517,42 @@ pub(crate) fn commit_and_push(dir: &Path) -> Result<(String, String, usize)> {
     if !head.ok {
         bail!("there is nothing to build yet: the project has no files");
     }
-    let branch = proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))?;
+    if expected.is_some()
+        && proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))? != branch
+    {
+        bail!("the project changed branches during sync");
+    }
     let sha = proc::run("git", &["rev-parse", "--short", &head.stdout], Some(dir))?;
     signing_files::check_history(dir, &head.stdout, &branch)?;
 
     // Send only the commit we checked, even if an editor commits during sync.
-    let push = proc::exec(
-        "git",
-        &[
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
-            "push",
-            "--quiet",
-            "--no-follow-tags",
-            "origin",
-            &format!("{}:refs/heads/{branch}", head.stdout),
-        ],
-        Some(dir),
-    )?;
-    if !push.ok {
+    loop {
+        let push = proc::exec(
+            "git",
+            &[
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.helper=!gh auth git-credential",
+                "push",
+                "--quiet",
+                "--no-follow-tags",
+                "origin",
+                &format!("{}:refs/heads/{branch}", head.stdout),
+            ],
+            Some(dir),
+        )?;
+        if push.ok {
+            break;
+        }
         if keeps_email_private(&push.stderr) {
             return Err(ui::hinted(
                 "GitHub refused the push: it would publish an email address you keep private",
                 private_email_advice(noreply_address().as_deref()),
             ));
+        }
+        if retry(&push.stderr) {
+            continue;
         }
         return Err(ui::hinted(
             "Could not push your code to GitHub",

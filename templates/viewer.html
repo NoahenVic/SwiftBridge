@@ -350,21 +350,49 @@
     element("left").hidden = true;
   }
 
+  // The Mac marks relaunch on the same monotonic clock as its H.264 frames.
+  // Only timestamps are kept, since the report can arrive after the paint.
+  // A first frame may still be a launch screen. It is not proof of an edit.
+  const paints = [];
+  function recordPaint(timestamp) {
+    if (!Number.isFinite(timestamp)) return;
+    paints.push({ timestamp, at: Date.now() });
+    if (paints.length > 900) paints.splice(0, 120);
+  }
+
+  function buildDetails(timing) {
+    if (!timing) return "";
+    const stages = { detection_ms: "File detection", sync_ms: "Git sync", queue_ms: "Mac queue",
+      fetch_ms: "Fetch", project_ms: "Project generation", compile_ms: "Compilation",
+      install_ms: "Installation", launch_ms: "Relaunch" };
+    const lines = Object.entries(stages).filter(([key]) => Number.isFinite(timing[key]))
+      .map(([key, title]) => title + " " + timing[key] + " ms");
+    if (timing.saved_at_ms && paints.length && paints[0].timestamp < timing.launched_us) {
+      const next = paints.find(frame => frame.timestamp >= timing.launched_us);
+      if (next && next.at >= timing.saved_at_ms)
+        lines.push("Save to first frame after launch " + (next.at - timing.saved_at_ms) + " ms");
+    }
+    return lines.join("\n");
+  }
+
   // A change saved on the user's machine is rebuilt inside the session. This
   // shows how that is going, and the compiler's words when it fails.
   function showBuild(build) {
     const errors = element("errors");
     if (!build || !build.asked) return;
+    element("build").title = buildDetails(build.timings);
     if (build.state === "building") {
       label("build", "rebuilding · " + (build.stage || "starting").toLowerCase(), "warn");
     } else if (build.state === "failed") {
       // The Mac says when a failure was its own doing and not the code's.
       label("build", build.mac ? "not rebuilt" : "did not build", "bad");
     } else {
-      label("build", "updated in " + Math.round(build.seconds) + " s", "live");
+      const status = build.did === "started" ? "app restarted" : build.did === "" ? "up to date"
+        : "rebuilt in " + Number(build.seconds).toFixed(1) + " s";
+      label("build", status, "live");
     }
     errors.hidden = build.state !== "failed";
-    if (build.state === "failed") errors.textContent = (build.errors || []).join("\n");
+    errors.textContent = errors.hidden ? "" : (build.errors || []).join("\n");
   }
 
   // Follow the picture on screen. An /info request sent before the device
@@ -495,6 +523,7 @@
             if (windowMode) fitPicture(canvas.width, canvas.height);
           }
           paint.drawImage(next, 0, 0);
+          recordPaint(next.timestamp);
           shown += 1;
           if (!videoLive) {
             videoLive = true;

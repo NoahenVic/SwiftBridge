@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const WORKFLOW: &str = "swiftbridge-sim.yml";
@@ -42,6 +42,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/workflows/swiftbridge-sim.yml",
         include_str!("../../templates/sim.yml"),
         &[
+            "b0b26bdf13945d4505fbd98813aad5a8dc6145c2fb38df5eb66a6beab4c86d95",
             "9cca796ca7619c61d0165b9d5da3ced988aceacf97c999dd174b2f260c540638",
             "015dc4de54389d3aa9db4c8f72ca0c8bdfbd9aa748c19cac5b45b0fe66c170cc",
             "60a52805f819ade92620959c3d31d838ead3e94fa4a82d0bb6957e5446be16ea",
@@ -52,6 +53,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
         &[
+            "0feb3110379903608512ec8efb52965ba62cd2450fa1d7c17b61f4b30edd2162",
             "5dffc785aae5dc3f187f06444eb099a8127c0fc26a9b7b68c6a7f32136eb4c2c",
             "be54fa66bb99e842b4f6623b75caadd482cd249f80369d52a2420c831a599149",
             "1f06701856695fb22caec770db74989919f23963d196b51b69409d88b3173068",
@@ -102,9 +104,9 @@ pub(crate) const APP_STOPPED: &str = "stopped";
 /// this command and reads the address from that line.
 const VIEWER_LABEL: &str = "Viewer  ";
 /// How often the project is checked for changes while a session is open.
-const WATCH_EVERY: Duration = Duration::from_millis(1200);
+const WATCH_EVERY: Duration = Duration::from_millis(600);
 /// Time an editor is given to finish saving before a change is sent.
-const SETTLE: Duration = Duration::from_millis(500);
+const SETTLE: Duration = Duration::from_millis(180);
 /// The longest a rebuild inside the session is waited for.
 const REBUILD_LIMIT: Duration = Duration::from_secs(900);
 
@@ -183,7 +185,9 @@ pub fn run(args: SimArgs) -> Result<()> {
         }
         let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
         let may_retry = attempt < build::RUNNER_ATTEMPTS;
-        let result = session(&dir, &slug, &run, &token, &args, &device, live, may_retry);
+        let result = session(
+            &dir, &slug, &branch, &run, &token, &args, &device, live, may_retry,
+        );
         ui::set_interrupt_hook(None);
 
         // GitHub sometimes has no Mac to give. The token is still in place,
@@ -219,6 +223,7 @@ impl std::error::Error for NoRunner {}
 fn session(
     dir: &Path,
     slug: &str,
+    branch: &str,
     run: &Run,
     token: &str,
     args: &SimArgs,
@@ -329,7 +334,8 @@ fn session(
             style("Save a file and the app is rebuilt in this session.").dim()
         ));
         let (dir, remote, watching) = (dir.to_path_buf(), remote.clone(), Arc::clone(&watching));
-        thread::spawn(move || watch_source(&dir, &remote, &watching, &tell));
+        let branch = branch.to_owned();
+        thread::spawn(move || watch_source(&dir, &branch, &remote, &watching, &tell));
     }
     let mut busy: Option<String> = None;
 
@@ -419,76 +425,199 @@ enum Update {
     Mood(Mood),
 }
 
-/// The project's uncommitted changes as git lists them, or `None` when git
-/// could not be asked. Ignored files never show up here.
-fn pending_changes(dir: &Path) -> Option<String> {
-    let out = proc::exec("git", &["status", "--porcelain"], Some(dir)).ok()?;
-    out.ok.then(|| out.stdout.trim().to_string())
+/// Git alone gives the same status on consecutive writes to the same file.
+/// Use its list (so ignored files stay ignored) and stat only those paths.
+#[derive(Debug, PartialEq)]
+struct Pending {
+    branch: String,
+    entries: String,
+    files: Vec<Option<(SystemTime, u64)>>,
 }
 
-/// Watches the project while a session is open. Each change is pushed to
-/// GitHub, and the session is asked to rebuild the app from it.
-fn watch_source(dir: &Path, remote: &Remote, watching: &AtomicBool, tell: &Sender<Update>) {
-    // The changes that last failed to go through. They are not tried again
-    // until something else changes, so one failure is reported once.
-    let mut failed: Option<String> = None;
+impl Pending {
+    fn saved(&self) -> Option<SystemTime> {
+        self.files
+            .iter()
+            .flatten()
+            .map(|(time, _)| *time)
+            .max()
+            .filter(|time| time.elapsed().is_ok_and(|age| age < REBUILD_LIMIT))
+    }
+}
+
+fn pending_changes(dir: &Path) -> Option<Pending> {
+    let out = proc::run(
+        "git",
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
+        Some(dir),
+    )
+    .ok()?;
+    let (header, entries) = out.split_once('\0')?;
+    let branch = header.strip_prefix("## ")?.split("...").next()?.to_owned();
+    let files = entries
+        .split_terminator('\0')
+        .map(|record| {
+            let file = dir.join(record.get(3..)?).symlink_metadata().ok()?;
+            Some((file.modified().ok()?, file.len()))
+        })
+        .collect();
+    Some(Pending {
+        branch,
+        entries: entries.to_owned(),
+        files,
+    })
+}
+
+fn transient_push(error: &str) -> bool {
+    let message = error.to_ascii_lowercase();
+    [
+        "could not resolve host",
+        "failed to connect",
+        "connection reset",
+        "connection timed out",
+        "operation timed out",
+        "network is unreachable",
+        "http 502",
+        "http 503",
+        "http 504",
+        "returned error: 502",
+        "returned error: 503",
+        "returned error: 504",
+    ]
+    .iter()
+    .any(|cause| message.contains(cause))
+}
+
+/// One watcher syncs local saves. One worker follows the latest revision on
+/// the Mac, even if a previous build or a call through the tunnel is stalled.
+fn watch_source(
+    dir: &Path,
+    branch: &str,
+    remote: &Remote,
+    watching: &AtomicBool,
+    tell: &Sender<Update>,
+) {
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        scope.spawn(move || follow_builds(receive, remote, watching, tell));
+        watch_saves(dir, branch, watching, tell, send);
+    });
+}
+
+fn watch_saves(
+    dir: &Path,
+    branch: &str,
+    watching: &AtomicBool,
+    tell: &Sender<Update>,
+    send: Sender<Synced>,
+) {
+    let mut failed = None;
     while watching.load(Ordering::Relaxed) {
         thread::sleep(WATCH_EVERY);
         let Some(pending) = pending_changes(dir) else {
             continue;
         };
-        if pending.is_empty() {
+        if pending.entries.is_empty() || pending.branch != branch {
             failed = None;
             continue;
         }
-        if failed.as_deref() == Some(pending.as_str()) {
+        if failed.as_ref() == Some(&pending) {
             continue;
         }
         thread::sleep(SETTLE);
-        if !watching.load(Ordering::Relaxed) {
-            break;
+        if !watching.load(Ordering::Relaxed) || pending_changes(dir).as_ref() != Some(&pending) {
+            continue;
         }
-
         let _ = tell.send(Update::Mood(Mood::Waiting));
-        let result = rebuild(dir, remote, watching, tell);
-        let _ = tell.send(Update::Busy(None));
-        match result {
-            Ok(true) => {
-                failed = None;
-                let _ = tell.send(Update::Mood(Mood::Success));
+        let _ = tell.send(Update::Busy(Some("Sending your changes".into())));
+        let began = Instant::now();
+        let mut pause = 1;
+        let result = build::sync_on_branch(dir, Some(branch), |err| {
+            if !transient_push(err) || began.elapsed() >= LOST_AFTER {
+                return false;
             }
-            Ok(false) => {
+            let _ = tell.send(Update::Busy(Some(
+                "Waiting for GitHub to accept your changes".into(),
+            )));
+            for _ in 0..pause {
+                if !watching.load(Ordering::Relaxed) {
+                    return false;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+            pause = (pause * 2).min(8);
+            // A new save will sync this commit and the newer one together.
+            watching.load(Ordering::Relaxed)
+                && pending_changes(dir).is_some_and(|p| p.branch == branch && p.entries.is_empty())
+        });
+        match result {
+            Ok(revision) => {
                 failed = None;
-                let _ = tell.send(Update::Mood(Mood::Failure));
+                if send
+                    .send(Synced::new(revision, began, pending.saved()))
+                    .is_err()
+                {
+                    break;
+                }
             }
             Err(err) => {
                 failed = Some(pending);
-                let _ = tell.send(Update::Line(ui::fail_line(format!(
-                    "Could not update the simulator  {}",
-                    style(err).dim()
-                ))));
-                let _ = tell.send(Update::Mood(Mood::Failure));
+                report_sync_error(tell, err);
             }
         }
     }
 }
 
-/// Sends the project's changes to the session and waits for the app to be
-/// rebuilt there. Returns whether the new code built.
-fn rebuild(
-    dir: &Path,
-    remote: &Remote,
+fn report_sync_error(tell: &Sender<Update>, err: anyhow::Error) {
+    let _ = tell.send(Update::Busy(None));
+    let _ = tell.send(Update::Line(ui::fail_line(format!(
+        "Could not update the simulator  {}",
+        style(err).dim()
+    ))));
+    let _ = tell.send(Update::Mood(Mood::Failure));
+}
+
+fn follow_builds(
+    receive: mpsc::Receiver<Synced>,
+    remote: &dyn Ask,
     watching: &AtomicBool,
     tell: &Sender<Update>,
-) -> Result<bool> {
-    let going = || watching.load(Ordering::Relaxed);
+) {
     let doing = |what: &str| {
         let _ = tell.send(Update::Busy(Some(what.to_string())));
     };
-    let Some(rebuilt) = send_changes(dir, remote, &going, &doing)? else {
-        return Ok(true);
-    };
+    let mut next = None;
+    while let Some(change) = next.take().or_else(|| receive.recv().ok()) {
+        let mut going = || {
+            if let Some(newest) = receive.try_iter().last() {
+                next = Some(newest);
+            }
+            next.is_none() && watching.load(Ordering::Relaxed)
+        };
+        let result = follow(change, remote, &mut going, &doing);
+        if !going() {
+            continue;
+        }
+        match result {
+            Ok(Some(rebuilt)) => {
+                let _ = tell.send(Update::Busy(None));
+                let _ = tell.send(Update::Mood(report_rebuild(rebuilt, tell)));
+            }
+            Ok(None) => {}
+            Err(err) => report_sync_error(tell, err),
+        }
+    }
+}
 
+fn report_rebuild(rebuilt: Rebuilt, tell: &Sender<Update>) -> Mood {
     let detail = style(rebuilt.what()).dim();
     if rebuilt.errors.is_empty() {
         let what = match (rebuilt.built, rebuilt.restarted) {
@@ -497,7 +626,7 @@ fn rebuild(
             (false, false) => "Nothing had changed".to_string(),
         };
         let _ = tell.send(Update::Line(ui::ok_line(format!("{what}  {detail}"))));
-        return Ok(true);
+        return Mood::Success;
     }
     let _ = tell.send(Update::Line(ui::fail_line(format!(
         "{}  {detail}",
@@ -513,7 +642,7 @@ fn rebuild(
                 .dim()
         )));
     }
-    Ok(false)
+    Mood::Failure
 }
 
 /// How a rebuild inside a session went.
@@ -562,6 +691,30 @@ impl Rebuilt {
     }
 }
 
+struct Synced {
+    revision: (String, String, usize),
+    began: Instant,
+    timings: Value,
+}
+
+impl Synced {
+    fn new(revision: (String, String, usize), began: Instant, saved: Option<SystemTime>) -> Self {
+        let sync = began.elapsed();
+        let mut timings = serde_json::json!({"sync_ms": sync.as_millis()});
+        if let Some(saved) = saved {
+            if let (Ok(epoch), Ok(age)) = (saved.duration_since(UNIX_EPOCH), saved.elapsed()) {
+                timings["saved_at_ms"] = (epoch.as_millis() as u64).into();
+                timings["detection_ms"] = (age.saturating_sub(sync).as_millis() as u64).into();
+            }
+        }
+        Self {
+            revision,
+            began,
+            timings,
+        }
+    }
+}
+
 /// Commits and pushes the project's changes, asks the session to rebuild the
 /// app from them and waits until it has. `going` says whether the result is
 /// still wanted, and `doing` is told what is happening. Returns `None` when
@@ -574,13 +727,36 @@ pub(crate) fn send_changes(
 ) -> Result<Option<Rebuilt>> {
     let began = Instant::now();
     doing("Sending your changes");
-    let (branch, sha, changed) = build::commit_and_push(dir)?;
+    let revision = build::commit_and_push(dir)?;
+    follow(
+        Synced::new(revision, began, None),
+        agent,
+        &mut || going(),
+        doing,
+    )
+}
 
+fn follow(
+    change: Synced,
+    agent: &dyn Ask,
+    going: &mut dyn FnMut() -> bool,
+    doing: &dyn Fn(&str),
+) -> Result<Option<Rebuilt>> {
+    let Synced {
+        revision: (branch, sha, changed),
+        began,
+        mut timings,
+    } = change;
+    timings["id"] = random_hex(12)?.into();
+    let body = serde_json::to_vec(&timings)?;
     // The Mac can be out of reach for a moment, and the change is already on
     // GitHub by now, so it is asked until it answers.
     let asked = Instant::now();
     let reply = loop {
-        match agent.post("/reload", b"{}") {
+        if !going() {
+            return Ok(None);
+        }
+        match agent.post("/reload", &body) {
             Ok(reply) if reply.status != AWAY => break reply,
             Err(err) if asked.elapsed() >= LOST_AFTER => return Err(err),
             Ok(_) if asked.elapsed() >= LOST_AFTER => {
@@ -591,7 +767,12 @@ pub(crate) fn send_changes(
                     return Ok(None);
                 }
                 doing("Waiting for the Mac to take your changes");
-                thread::sleep(Duration::from_secs(2));
+                for _ in 0..8 {
+                    thread::sleep(Duration::from_millis(250));
+                    if !going() {
+                        return Ok(None);
+                    }
+                }
             }
         }
     };
@@ -602,7 +783,8 @@ pub(crate) fn send_changes(
     let number = serde_json::from_slice::<Value>(&reply.body)
         .ok()
         .and_then(|reply| reply["build"].as_u64())
-        .unwrap_or(0);
+        .filter(|number| *number > 0)
+        .context("the Mac did not give this rebuild a number")?;
 
     let report = loop {
         if !going() {
@@ -611,7 +793,10 @@ pub(crate) fn send_changes(
         if began.elapsed() > REBUILD_LIMIT {
             bail!("the rebuild did not finish");
         }
-        thread::sleep(Duration::from_millis(600));
+        thread::sleep(Duration::from_millis(500));
+        if !going() {
+            return Ok(None);
+        }
         let Ok(reply) = agent.get("/info") else {
             continue;
         };
@@ -1313,6 +1498,113 @@ fn join_sockets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_distinguishes_saves_to_the_same_path_and_respects_git() {
+        let root = std::env::temp_dir().join(format!("sb-save-{}", random_hex(12).unwrap()));
+        fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| proc::run("git", args, Some(&root)).unwrap();
+        git(&["init", "--quiet", "-b", "demo"]);
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&[
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "user.email=demo@example.invalid",
+            "commit",
+            "-qm",
+            "Start",
+        ]);
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(root.join("build/out.txt"), "running").unwrap();
+        assert!(pending_changes(&root).unwrap().entries.is_empty());
+        let path = root.join("Belgische cafés.swift");
+        fs::write(&path, "red").unwrap();
+        let initial = pending_changes(&root).unwrap();
+        assert_eq!(initial.branch, "demo");
+        assert!(initial.saved().is_some());
+        assert_eq!(initial.files.len(), 1);
+        fs::write(&path, "blue").unwrap();
+        let next = pending_changes(&root).unwrap();
+        assert_eq!(initial.entries, next.entries);
+        assert_ne!(initial, next);
+        assert!(build::sync_on_branch(&root, Some("other"), |_| false).is_err());
+        assert_eq!(pending_changes(&root).unwrap(), next);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn change(sha: &str) -> Synced {
+        let saved = SystemTime::now() - Duration::from_secs(2);
+        Synced::new(("demo".into(), sha.into(), 1), Instant::now(), Some(saved))
+    }
+
+    fn answer(status: u16, body: &str) -> Reply {
+        Reply {
+            status,
+            kind: "application/json".into(),
+            frame: None,
+            app: None,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_stalled_request_yields_to_the_latest_save_without_replaying_the_queue() {
+        use std::cell::RefCell;
+        struct Interrupted {
+            saves: RefCell<Option<Sender<Synced>>>,
+            requests: RefCell<Vec<Value>>,
+        }
+        impl Ask for Interrupted {
+            fn post(&self, path: &str, body: &[u8]) -> Result<Reply> {
+                assert_eq!(path, "/reload");
+                self.requests
+                    .borrow_mut()
+                    .push(serde_json::from_slice(body)?);
+                if let Some(saves) = self.saves.take() {
+                    saves.send(change("two")).unwrap();
+                    saves.send(change("three")).unwrap();
+                    return Ok(answer(AWAY, "{}"));
+                }
+                Ok(answer(200, r#"{"build":2}"#))
+            }
+            fn get(&self, path: &str) -> Result<Reply> {
+                assert_eq!(path, "/info");
+                Ok(answer(200, r#"{"build":{"finished":2,"did":"built"}}"#))
+            }
+        }
+        let (send, receive) = mpsc::channel();
+        send.send(change("one")).unwrap();
+        let agent = Interrupted {
+            saves: RefCell::new(Some(send)),
+            requests: RefCell::default(),
+        };
+        let (tell, updates) = mpsc::channel();
+        follow_builds(receive, &agent, &AtomicBool::new(true), &tell);
+        let requests = agent.requests.into_inner();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0]["id"], requests[1]["id"]);
+        assert_eq!(requests[0]["id"].as_str().unwrap().len(), 24);
+        assert!(requests[1]["detection_ms"].as_u64().unwrap() >= 1900);
+        assert!(requests
+            .iter()
+            .all(|body| body.get("branch").is_none() && body.get("sha").is_none()));
+        let lines: Vec<_> = updates
+            .try_iter()
+            .filter_map(|u| match u {
+                Update::Line(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("demo@three"));
+        assert!(transient_push(
+            "fatal: unable to access: Could not resolve host: github.com"
+        ));
+        assert!(!transient_push("non-fast-forward"));
+        assert!(!transient_push("denied (403)"));
+    }
 
     #[test]
     fn silence_lasts_from_the_first_failure_to_the_next_answer() {

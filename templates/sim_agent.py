@@ -1609,6 +1609,11 @@ class Rebuild:
     def __init__(self):
         self.lock = threading.Lock()
         self.asked = 0        # rebuilds asked for so far
+        self.covering = 0     # the request the single worker is processing
+        self.recent = {}      # a retried POST must not trigger another build
+        self.queued = time.monotonic()
+        self.latest = {}
+        self.timings = {}
         self.finished = 0     # the newest request that a finished build covers
         self.state = "idle"   # idle, building, ok or failed
         self.stage = ""
@@ -1623,16 +1628,32 @@ class Rebuild:
         # had stopped and was only started again, or nothing.
         self.did = ""
 
-    def ask(self):
+    def ask(self, request=None):
         """Asks for a rebuild and returns its number. A request that arrives
-        during a build is covered by one more build after it."""
+        during a build is covered by one more build after it. Older clients
+        send {}. Only an opaque ID and timings are accepted from the client,
+        never commands, source, paths or git refs."""
+        request = request or {}
+        key = request.get("id")
+        if key is not None and (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{24}", key)):
+            raise ValueError("invalid reload id")
+        latest = {name: request[name] for name in ("saved_at_ms", "detection_ms", "sync_ms")
+                  if type(request.get(name)) is int and 0 <= request[name] < 2**53}
         with self.lock:
+            if key in self.recent:
+                return self.recent[key]
             self.asked += 1
             number = self.asked
+            if key is not None:
+                self.recent[key] = number
+                if len(self.recent) > 32:
+                    del self.recent[next(iter(self.recent))]
+            self.latest, self.queued = latest, time.monotonic()
             if self.state == "building":
                 return number
             self.state = "building"
             self.stage = "Starting"
+            self.errors, self.mac, self.did, self.timings = [], False, "", {}
         threading.Thread(target=self.work, daemon=True).start()
         return number
 
@@ -1644,6 +1665,7 @@ class Rebuild:
                 "state": self.state,
                 "stage": self.stage,
                 "seconds": self.seconds,
+                "timings": dict(self.timings),
                 "errors": list(self.errors),
                 "mac": self.mac,
                 "did": self.did,
@@ -1652,8 +1674,10 @@ class Rebuild:
     def work(self):
         while True:
             with self.lock:
-                covering = self.asked
-            began = time.time()
+                began = time.monotonic()
+                self.covering = self.asked
+                self.did = ""
+                self.timings = dict(self.latest, queue_ms=round((began - self.queued) * 1000))
             try:
                 self.build()
                 state, errors, mac = "ok", [], False
@@ -1661,17 +1685,26 @@ class Rebuild:
                 state, errors, mac = "failed", failure.lines, failure.mac
             except Exception as error:
                 state, errors, mac = "failed", [str(error)[:300]], False
-            log(f"rebuild {covering}: {state} after {time.time() - began:.1f} s")
+            elapsed = time.monotonic() - began
             with self.lock:
-                self.seconds = round(time.time() - began, 1)
-                self.finished = covering
+                if self.asked != self.covering:
+                    # Do not publish a stale success or a stale compiler error.
+                    log(f"rebuild {self.covering}: superseded after {elapsed:.1f} s")
+                    continue
+                self.seconds = round(elapsed, 1)
+                self.finished = self.covering
                 self.errors = errors
                 self.mac = mac
-                if self.asked == covering:
-                    self.state = state
-                    self.stage = ""
-                    return
-                # More changes arrived during this build: build once more.
+                self.state = state
+                self.stage = ""
+                stages = " ".join(f"{key}={value}" for key, value in self.timings.items()
+                                  if key.endswith("_ms") and key != "saved_at_ms")
+            log(f"rebuild {self.covering}: {state} after {elapsed:.1f} s ({stages})")
+            return
+
+    def superseded(self):
+        with self.lock:
+            return self.asked > self.covering
 
     def check_simulator(self):
         try:
@@ -1682,6 +1715,7 @@ class Rebuild:
     def step(self, stage, command, timeout):
         with self.lock:
             self.stage = stage
+        began = time.monotonic()
         try:
             # At low priority, so the work takes only what drawing, recording
             # and sending the screen leave over. On a Mac with three cores a
@@ -1693,6 +1727,12 @@ class Rebuild:
             )
         except subprocess.TimeoutExpired:
             raise BuildFailed([f"{stage} took longer than {timeout} seconds"], mac=True)
+        finally:
+            key = {"git": "fetch_ms", "xcodegen": "project_ms", "xcodebuild": "compile_ms",
+                   "xcrun": "install_ms" if stage == "Installing" else "launch_ms"}.get(command[0])
+            if key:
+                with self.lock:
+                    self.timings[key] = self.timings.get(key, 0) + round((time.monotonic() - began) * 1000)
         if done.returncode != 0:
             if command[:2] == ["xcrun", "simctl"]:
                 self.check_simulator()
@@ -1709,6 +1749,8 @@ class Rebuild:
             120,
         )
         self.step("Fetching your changes", ["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], 60)
+        if self.superseded():
+            return
         # A request can arrive twice: when its answer is lost on the way back,
         # it is sent again. The code is then the same as what is running, and
         # building it once more would only restart the app under the user.
@@ -1724,7 +1766,12 @@ class Rebuild:
                 log("rebuild: this code is already running")
             return
         if os.path.exists(os.path.join(WORKSPACE, "project.yml")):
-            self.step("Generating the Xcode project", ["xcodegen", "generate", "--quiet"], 120)
+            generate = ["xcodegen", "generate", "--quiet"]
+            if not os.path.isfile(os.path.join(WORKSPACE, ".xcodegen-version")):
+                generate += ["--use-cache", "--cache-path", os.path.join(APP_FILES, "sim-xcodegen.cache")]
+            self.step("Generating the Xcode project", generate, 120)
+        if self.superseded():
+            return
         projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
         if not projects:
             raise BuildFailed(["no Xcode project was found in the repository root"])
@@ -1742,8 +1789,15 @@ class Rebuild:
             raise BuildFailed(["the build produced no .app bundle"])
         with open(os.path.join(apps[0], "Info.plist"), "rb") as file:
             bundle = plistlib.load(file)["CFBundleIdentifier"]
+        if self.superseded():
+            return
+        # Once installation has begun, always finish the launch. A failed
+        # launch leaves no known-good installed commit to skip on a retry.
+        self.built = ""
         self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 150)
         APP.launched(bundle, self.step("Launching", APP.launching(bundle), 90))
+        with self.lock:
+            self.timings["launched_us"] = int((time.monotonic() - VIDEO.began) * 1_000_000)
         self.built, self.did = commit, "built"
 
     def compile(self, project):
@@ -1759,7 +1813,8 @@ class Rebuild:
             "xcodebuild", "-project", project, "-scheme", SCHEME,
             "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
             "-destination-timeout", str(DEVICE_WAIT),
-            "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
+            "-derivedDataPath", "build", "-jobs", str(max(1, min(8, (os.cpu_count() or 3) - 1))),
+            "-quiet", "CODE_SIGNING_ALLOWED=NO", "COMPILER_INDEX_STORE_ENABLE=NO", "build",
         ]
         try:
             return self.step("Compiling", command, 900)
@@ -2204,7 +2259,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("rate 1-60, scale 25-100, quality 5-90")
             DEVICE.tune(capture)
         elif path == "/reload":
-            return self.reply(200, {"ok": True, "build": REBUILD.ask()})
+            return self.reply(200, {"ok": True, "build": REBUILD.ask(body)})
         elif path == "/stop":
             end_session()
         else:

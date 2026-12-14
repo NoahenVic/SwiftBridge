@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 # The agent is loaded from the templates folder, which is to stay as it is.
@@ -835,6 +836,80 @@ for build, state, mac in (
     assert (told["state"], told["mac"], told["finished"]) == (state, mac, rebuild.asked), told
     assert bool(told["errors"]) == (state == "failed"), told
 agent.log = real_log
+
+
+def check_live_saves(folder):
+    root = Path(folder)
+    (root / "project.yml").touch()
+    (root / "Demo.xcodeproj").mkdir()
+    app = root / "build/Build/Products/Debug-iphonesimulator/Demo.app"
+    app.mkdir(parents=True)
+    (app / "Info.plist").write_bytes(agent.plistlib.dumps({"CFBundleIdentifier": "example.demo"}))
+    rebuild = agent.Rebuild()
+    rebuild.commit = Mock(side_effect=["first", "latest", "bad", "recovered"])
+    commands = []
+
+    def run(command, **options):
+        assert command[:3] == ["nice", "-n", "15"]
+        commands.append(command[3:])
+        if command[3] == "xcodebuild":
+            assert command[command.index("-jobs") + 1] == "2"
+            assert "COMPILER_INDEX_STORE_ENABLE=NO" in command
+            if rebuild.covering == 1:
+                # Typing continued during the first compile. A lost
+                # response to an old request must not supersede the latest.
+                assert rebuild.ask({"id": "b" * 24}) == 2
+                assert rebuild.ask({"id": "c" * 24, "sync_ms": 56, "saved_at_ms": 1000,
+                                    "detection_ms": 180, "sha": "ignored"}) == 3
+                assert rebuild.ask({"id": "a" * 24}) == 1
+                assert rebuild.report()["finished"] == 0
+            if rebuild.covering == 4:
+                return Ran(65, NO_CODE)
+        return Ran(0, "example.demo: 123")
+
+    with patch.object(agent, "WORKSPACE", folder), patch.object(agent, "BRANCH", "main"), \
+            patch.object(agent, "SCHEME", "Demo"), patch.object(agent, "SIM_UDID", "test"), \
+            patch.object(agent.os, "cpu_count", return_value=3), patch.object(agent, "log"), \
+            patch.object(agent.threading, "Thread") as thread, patch.object(agent, "APP") as running, \
+            patch.object(agent.subprocess, "run", side_effect=run):
+        running.launching.return_value = ["xcrun", "simctl", "launch", "test", "example.demo"]
+        assert rebuild.ask({"id": "a" * 24}) == 1
+        rebuild.work()
+        thread.assert_called_once()
+        report = rebuild.report()
+        assert report["state"] == "ok" and report["finished"] == 3 and rebuild.built == "latest", report
+        assert len([c for c in commands if c[0] == "xcodebuild"]) == 2
+        assert len([c for c in commands if c[:3] == ["xcrun", "simctl", "install"]]) == 1
+        running.launched.assert_called_once()
+        timings = report["timings"]
+        assert timings["sync_ms"] == 56 and timings["detection_ms"] == 180 and "sha" not in timings
+        assert all(timings[k] >= 0 for k in ("queue_ms", "fetch_ms", "project_ms", "compile_ms",
+                                              "install_ms", "launch_ms", "launched_us"))
+        assert "--use-cache" in next(c for c in commands if c[0] == "xcodegen")
+        assert rebuild.ask({"id": "c" * 24}) == 3 and rebuild.report() == report
+        (root / ".xcodegen-version").touch()
+        commands.clear()
+        assert rebuild.ask({}) == 4
+        rebuild.work()
+        report = rebuild.report()
+        assert report["state"] == "failed" and report["errors"] and not report["did"]
+        assert rebuild.built == "latest" and running.launched.call_count == 1
+        assert ["xcodegen", "generate", "--quiet"] in commands
+        assert rebuild.ask() == 5
+        assert not rebuild.report()["errors"]
+        rebuild.work()
+        assert rebuild.report()["state"] == "ok" and rebuild.built == "recovered"
+        assert running.launched.call_count == 2
+        for value in (42, "", "refs/heads/main", ["a" * 24]):
+            try:
+                rebuild.ask({"id": value})
+                assert False, "bad request ID was accepted"
+            except ValueError:
+                pass
+
+
+with tempfile.TemporaryDirectory() as work:
+    check_live_saves(work)
 
 
 # Before a session opens for someone who reads the screen's list, the device

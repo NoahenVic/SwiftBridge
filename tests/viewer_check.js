@@ -125,6 +125,20 @@ async function checkTyping() {
 async function check() {
   await vm.runInContext(script, context);
   await checkTyping();
+  context.showBuild({ asked: 1, state: "failed", errors: ["demo.swift:3: error"] });
+  assert.equal(element("errors").textContent, "demo.swift:3: error");
+  context.showBuild({ asked: 2, state: "building", stage: "Compiling" });
+  assert(element("errors").hidden && !element("errors").textContent);
+  const saved = Date.now() - 1500;
+  const result = { asked: 2, state: "ok", seconds: 1.1, did: "built",
+    timings: { detection_ms: 99, compile_ms: 500, saved_at_ms: saved, launched_us: 45 } };
+  context.recordPaint(40);
+  context.showBuild(result);
+  assert(!element("build").title.includes("first frame"));
+  context.recordPaint(50);
+  context.showBuild(result);
+  assert.match(element("build").title, /File detection 99 ms\nCompilation 500 ms\nSave to first frame after launch \d+ ms/);
+  assert.equal(element("build").textContent, "rebuilt in 1.1 s");
   const socket = sockets.get("ws://localhost/video");
   const configure = () => socket.onmessage({ data: JSON.stringify({ codec: "avc1.42001f" }) });
   const send = key => socket.onmessage({ data: Uint8Array.of(key, 0, 0, 0, 0, 0, 0, 1, 0, 7).buffer });

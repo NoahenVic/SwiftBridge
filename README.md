@@ -697,6 +697,17 @@ change is pushed, the app is rebuilt on the same Mac and launched again in the
 simulator, so you see it without starting a new session. Compiler errors show
 up in the terminal and in the viewer. Pass `--no-watch` to turn this off.
 
+The watcher follows the branch that opened the session. It keeps checking
+for edits during a build. The Mac compiles one revision at a time and
+skips installing a superseded build when a newer request is already in.
+After a compiler error the running app stays available while you fix it.
+
+Hover over the build status in the viewer for timings, including detection,
+Git sync, compilation and relaunch. The time on the status itself covers
+the Mac's work. When an edit has a recent file timestamp and video was
+already playing, the tooltip also measures from that save to the first
+frame after launch. A launch screen can appear before the changed view.
+
 How it works on the runner:
 
 - SwiftBridge opens the booted device in [Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)

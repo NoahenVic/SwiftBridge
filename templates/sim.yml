@@ -143,7 +143,13 @@ jobs:
             export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
             echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
             xcodegen --version
-            xcodegen generate
+            # Keep the generated project stable between edits. A project
+            # pinning its own generator keeps that version's original flags.
+            if [ -f .xcodegen-version ]; then
+              xcodegen generate
+            else
+              xcodegen generate --use-cache --cache-path "$RUNNER_TEMP/sim-xcodegen.cache"
+            fi
           fi
 
       - name: Pick a simulator
@@ -234,6 +240,7 @@ jobs:
             -derivedDataPath build \
             -quiet \
             CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             build
 
       - name: Boot simulator

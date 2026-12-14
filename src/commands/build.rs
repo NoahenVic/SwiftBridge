@@ -31,6 +31,7 @@ pub(super) const RUNTIME: &str = include_str!("../../templates/sim_runtime.py");
 // Only upgrade exact copies of the previous release or the Xcode 27 preview.
 const V08_WORKFLOW: &str = "e03081063a0d847de24002761fad4c9bfa109ccb71080def45ae8bc4efe6cf95";
 const PREVIEW_WORKFLOW: &str = "3c1dfa65dcf44e8d56f15e0e92a3e839237645a7a71cd174d7018c5526cc9096";
+const PREVIEW_RUNTIME: &str = "1eba1ccb845d3a55f05d892a3fba582074f9ccd026848753caeb737cabddcfcc";
 /// Where that workflow can be read, for copying a step out of it by hand.
 const WORKFLOW_ONLINE: &str =
     "https://github.com/NoahenVic/SwiftBridge/blob/main/templates/workflow.yml";
@@ -199,15 +200,21 @@ pub(super) fn check_generated_path(dir: &Path, path: &Path) -> Result<()> {
 }
 
 pub(super) fn install_runtime(dir: &Path) -> Result<bool> {
+    use sha2::{Digest, Sha256};
     use std::io::Write;
     let path = dir.join(RUNTIME_FILE);
     check_generated_path(dir, &path)?;
     if path.try_exists()? {
+        let current = fs::read_to_string(&path)?.replace("\r\n", "\n");
+        if current == RUNTIME {
+            return Ok(false);
+        }
         anyhow::ensure!(
-            fs::read_to_string(&path)?.replace("\r\n", "\n") == RUNTIME,
+            format!("{:x}", Sha256::digest(current.as_bytes())) == PREVIEW_RUNTIME,
             "Review your changes to {RUNTIME_FILE} before updating the build workflow."
         );
-        return Ok(false);
+        fs::write(&path, RUNTIME)?;
+        return Ok(true);
     }
     fs::create_dir_all(path.parent().unwrap())?;
     fs::OpenOptions::new()

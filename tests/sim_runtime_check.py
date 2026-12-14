@@ -20,6 +20,32 @@ def device(name, udid="ABC", state="Booted", available=True):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_build_and_session_keep_the_requested_model_on_the_newest_matching_runtime(self):
+        ipad, phone = "iPad Pro 13-inch (M5)", "iPhone 17 Pro"
+        keys = [IOS + "26-5", IOS + "27-1"]
+        data = {
+            "runtimes": [{"identifier": key, "isAvailable": True} for key in keys],
+            "devices": {
+                keys[0]: [device(ipad, "old-pad"), device(phone, "old-phone")],
+                keys[1]: [device("iPhone 18 Pro"), device(ipad, "pad"), device(phone, "phone")],
+            },
+        }
+        for workflow in ("sim.yml", "workflow.yml"):
+            script = (Path(runtime.__file__).parent / workflow).read_text()
+            self.assertIn("DEVICE: ${{ inputs.device }}", script)
+            self.assertIn("python3 .github/swiftbridge/sim_runtime.py pick", script)
+        for want, name, udid in [("ipad pro 13-inch (m5)", ipad, "pad"),
+                                 ("iPhOnE 17 PRO", phone, "phone")]:
+            with self.subTest(want=want), tempfile.TemporaryDirectory() as work:
+                env = Path(work) / "env"
+                with patch.dict(os.environ, GITHUB_ENV=str(env), RUNNER_TEMP=work, DEVICE=want), \
+                        patch.object(runtime, "command", return_value=json.dumps(data)):
+                    runtime.pick()
+                self.assertEqual(env.read_text().splitlines(),
+                                 [f"SIM_UDID={udid}", f"SIM_NAME={name}", "SIM_RUNTIME=iOS 27.1"])
+        with self.assertRaisesRegex(runtime.SimulatorError, "iPhone Duo is unavailable"):
+            runtime.select(runtime.available(data), "IPHONE DUO")
+
     def test_selects_an_available_device_on_an_available_runtime(self):
         old, new, missing = IOS + "27-2", IOS + "27-10", IOS + "28-0"
         tv = "com.apple.CoreSimulator.SimRuntime.tvOS-27-1"

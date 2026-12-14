@@ -84,21 +84,32 @@ fn print_known() {
     println!();
 }
 
+fn choices(mut names: Vec<String>, current: &str) -> (Vec<String>, usize) {
+    // Let a new project request Duo screenshots before its first build.
+    if !names.iter().any(|name| name.eq_ignore_ascii_case(DUO)) {
+        names.push(DUO.to_string());
+    }
+    // Entry zero is Automatic. Prefer the Mac's spelling if it listed the model.
+    let selected = if current.is_empty() {
+        0
+    } else if let Some(index) = names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(current))
+    {
+        index + 1
+    } else {
+        names.insert(0, current.to_string());
+        1
+    };
+    (names, selected)
+}
+
 /// Shows the picker. Returns the simulator's name, an empty name for
 /// automatic, or `None` when the user backs out.
 pub fn choose(current: &str) -> Result<Option<String>> {
     let memory = memory::load();
     let theme = ui::theme();
-
-    // The app's own choice is always offered, even when the Mac did not list it.
-    let mut names = memory.simulators.clone();
-    if !current.is_empty() && !names.iter().any(|name| name == current) {
-        names.insert(0, current.to_string());
-    }
-    // Let a new project request Duo screenshots before its first build.
-    if !names.iter().any(|name| name == DUO) {
-        names.push(DUO.to_string());
-    }
+    let (names, selected) = choices(memory.simulators.clone(), current);
 
     if memory.simulators.is_empty() {
         ui::hint("The Mac reports which simulators it has after a build or a live session.");
@@ -108,17 +119,13 @@ pub fn choose(current: &str) -> Result<Option<String>> {
 
     let mut labels = vec![format!("Automatic  {}", style(AUTOMATIC).dim())];
     labels.extend(names.iter().map(|name| {
-        if name == DUO {
+        if name.eq_ignore_ascii_case(DUO) {
             format!("{DUO}  {}", style("requires iOS 27.1 or later").dim())
         } else {
             name.clone()
         }
     }));
     labels.push("Type a name…".to_string());
-    let selected = names
-        .iter()
-        .position(|name| name == current)
-        .map_or(0, |index| index + 1);
     let prompt = if memory.runtime.is_empty() {
         "Simulator".to_string()
     } else {
@@ -317,6 +324,19 @@ mod tests {
             chosen,
             "[app]\r\nname = \"Demo\"\r\n\r\n[build]\r\ndevice = \"iPhone 17\"\r\n"
         );
+    }
+
+    #[test]
+    fn picker_selects_the_canonical_name_without_adding_a_duplicate() {
+        let known = vec![
+            "iPhone 17 Pro".to_string(),
+            "iPad Pro 13-inch (M5)".to_string(),
+        ];
+        let (names, selected) = choices(known.clone(), "ipad pro 13-inch (m5)");
+        assert_eq!(names, ["iPhone 17 Pro", "iPad Pro 13-inch (M5)", DUO]);
+        assert_eq!(selected, 2);
+        assert_eq!(choices(known, "IPHONE DUO"), (names, 3));
+        assert_eq!(choices(vec![], "").1, 0);
     }
 
     #[test]

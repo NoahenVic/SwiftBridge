@@ -56,12 +56,13 @@ def available(data):
 
 def select(devices, want):
     if want:
-        if want.lower() == "iphone duo":
-            want = "iPhone Duo"
+        # Inventory is newest first. Return the original record so Xcode's
+        # spelling survives in SIM_NAME, the device picker and build metadata.
+        requested = want.lower()
         for device, runtime in devices:
-            if device["name"] == want:
+            if device["name"].lower() == requested:
                 return device, runtime
-        if want == "iPhone Duo":
+        if requested == "iphone duo":
             raise SimulatorError("iPhone Duo is unavailable. Use an xcode-27 runner with the iOS 27.1 or later simulator.")
         print("Requested simulator unavailable. Choosing another iPhone.")
     phones = [pair for pair in devices if pair[0]["name"].startswith("iPhone")]

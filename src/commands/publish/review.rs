@@ -143,8 +143,8 @@ pub(super) fn release(
         .filter(|_| current.build.is_some())
         .context("Could not verify the approved build number. Check App Store Connect.")?;
     ui::warn(format!(
-        "Release {} {} ({number}) to customers with the availability settings in App Store Connect?",
-        account.bundle, p.version
+        "Release {} {} ({number}) on team {} to customers with the availability settings in App Store Connect?",
+        account.bundle, p.version, account.team
     ));
     if !ask(&format!(
         "release {} {} {number}",
@@ -258,25 +258,42 @@ pub(super) fn prepare(
 }
 
 fn draft(apple: &Apple, app: &str) -> Result<Option<String>> {
+    // After an interrupted submit the version can still look editable
+    // while the review has already moved out of READY_FOR_REVIEW.
     let reply = apple.get(
         &format!("apps/{app}/reviewSubmissions"),
         &[
             ("filter[platform]", "IOS"),
-            ("filter[state]", "READY_FOR_REVIEW"),
-            ("limit", "2"),
+            ("filter[state]", "READY_FOR_REVIEW,WAITING_FOR_REVIEW,IN_REVIEW,UNRESOLVED_ISSUES,CANCELING,COMPLETING"),
+            ("include", "appStoreVersionForReview"),
+            ("limit", "20"),
         ],
     )?;
-    let list = rows(&reply)?;
-    let Some(item) = list.first() else {
-        return Ok(None);
-    };
     ensure!(
-        list.len() == 1
-            && item["attributes"]["platform"] == "IOS"
-            && item["attributes"]["state"] == "READY_FOR_REVIEW",
-        "Review existing drafts in App Store Connect before submitting."
+        reply["links"]["next"].is_null(),
+        "Could not check every open review. Check App Store Connect before continuing."
     );
-    Ok(Some(id(item, "reviewSubmissions")?.to_owned()))
+    let mut ready = None;
+    for item in rows(&reply)? {
+        let review = id(item, "reviewSubmissions")?;
+        let attr = &item["attributes"];
+        ensure!(attr["platform"] == "IOS", "Unexpected review platform.");
+        if attr["state"] == "READY_FOR_REVIEW" {
+            ensure!(
+                ready.is_none(),
+                "Review existing drafts in App Store Connect before submitting."
+            );
+            ready = Some(review.to_owned());
+        } else {
+            // Apple can review other items separately. Only an explicit
+            // null relationship rules out an in-flight app version.
+            ensure!(
+                item.pointer("/relationships/appStoreVersionForReview/data").is_some_and(|v| v.is_null()),
+                "An iOS review is already active or changing. Check its status in App Store Connect before retrying."
+            );
+        }
+    }
+    Ok(ready)
 }
 
 // Apple submissions can also include purchases, events and other versions.
@@ -311,25 +328,36 @@ pub(super) fn submit(
     version_id: &str,
     build: &Build,
 ) -> Result<String> {
-    let check_version = || -> Result<()> {
+    let check_version = || -> Result<Version> {
         let live = version(apple, app, marketing)?.context("The chosen version disappeared.")?;
         ensure!(
             live.id == version_id
                 && live.prepared(marketing, build)
                 && (live.editable() || live.state == "READY_FOR_REVIEW"),
             "The release setting, build or version changed. Check the selection in App Store Connect.");
-        Ok(())
+        Ok(live)
     };
     if let Some(reason) = build.review_issue() {
         bail!("{} · {reason}", build.summary());
     }
-    check_version()?;
+    let live = check_version()?;
+    // The operator may have spent a long time in the prompt or editing
+    // the listing. Verify eligibility on the exact build again before writes.
+    let refreshed = builds::list(apple, app, marketing, Some(&build.number))?;
+    let current = refreshed
+        .first()
+        .filter(|b| b.id == build.id)
+        .context("The selected build changed. Check TestFlight before submitting.")?;
+    if let Some(reason) = current.review_issue() {
+        bail!("{} · {reason}", current.summary());
+    }
     let (review, attached) = match draft(apple, app)? {
         Some(existing) => {
             let attached = contains_only(apple, &existing, version_id)?;
             (existing, attached)
         }
         None => {
+            ensure!(live.editable(), "The version is already attached to a review but its draft is unavailable. Check App Store Connect.");
             let created = apple.write(
                 "POST",
                 "reviewSubmissions",
@@ -342,7 +370,11 @@ pub(super) fn submit(
         }
     };
     if !attached {
-        apple.write(
+        ensure!(
+            live.editable(),
+            "The review draft does not show the selected version yet. Check App Store Connect."
+        );
+        let item = apple.write(
             "POST",
             "reviewSubmissionItems",
             json!({
@@ -352,6 +384,7 @@ pub(super) fn submit(
                 }
             }),
         )?;
+        id(&item["data"], "reviewSubmissionItems")?;
     }
     check_version()?;
     ensure!(
@@ -517,7 +550,8 @@ pub(super) fn run_with_confirmation(
         return Ok(());
     }
     ui::warn(format!(
-        "Send {label} to Apple for review? You will release it manually after approval."
+        "Send {label} on team {} to Apple for review? You will release it manually after approval.",
+        account.team
     ));
     if !ask(&format!("submit {} {}", account.bundle, build.number))? {
         return Ok(());

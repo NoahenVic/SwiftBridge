@@ -92,7 +92,12 @@ fn server(replies: Vec<(u16, Value)>) -> (Apple, std::thread::JoinHandle<Vec<Cal
                     serde_json::from_str(&raw).unwrap()
                 },
             });
-            let reply = if code == 204 {
+            let reply = if code == 0 {
+                // The service received the write but the response was cut off.
+                r.respond(Response::from_string("{").with_status_code(200))
+                    .unwrap();
+                continue;
+            } else if code == 204 {
                 String::new()
             } else {
                 body.to_string()
@@ -777,7 +782,10 @@ fn a_success_response_does_not_replace_checking_the_saved_build_and_release_mode
 #[test]
 fn submits_only_the_selected_version_and_can_resume_a_matching_draft() {
     for resume in [false, true] {
-        let mut replies = vec![(200, version("b-7"))];
+        let mut replies = vec![
+            (200, version("b-7")),
+            (200, build_reply("READY_FOR_BETA_TESTING")),
+        ];
         if resume {
             replies.extend([(200, draft()), (200, items())]);
         } else {
@@ -808,11 +816,11 @@ fn submits_only_the_selected_version_and_can_resume_a_matching_draft() {
         if resume {
             assert!(!calls.iter().any(|c| c.method == "POST"));
         } else {
-            assert_eq!(calls[2].url, "/v1/reviewSubmissions");
-            assert_eq!(calls[2].body["data"]["attributes"]["platform"], "IOS");
-            assert_eq!(calls[3].url, "/v1/reviewSubmissionItems");
+            assert_eq!(calls[3].url, "/v1/reviewSubmissions");
+            assert_eq!(calls[3].body["data"]["attributes"]["platform"], "IOS");
+            assert_eq!(calls[4].url, "/v1/reviewSubmissionItems");
             assert_eq!(
-                calls[3].body["data"]["relationships"]["appStoreVersion"]["data"]["id"],
+                calls[4].body["data"]["relationships"]["appStoreVersion"]["data"]["id"],
                 "v-1"
             );
         }
@@ -834,17 +842,20 @@ fn never_submits_unrelated_items_or_a_changed_build() {
         vec![(200, version("other"))],
         vec![
             (200, version("b-7")),
+            (200, build_reply("READY_FOR_BETA_TESTING")),
             (200, draft()),
             (200, unrelated.clone()),
         ],
         vec![
             (200, version("b-7")),
+            (200, build_reply("READY_FOR_BETA_TESTING")),
             (200, draft()),
             (200, items()),
             (200, version("other")),
         ],
         vec![
             (200, version("b-7")),
+            (200, build_reply("READY_FOR_BETA_TESTING")),
             (200, draft()),
             (200, items()),
             (200, version("b-7")),
@@ -852,6 +863,202 @@ fn never_submits_unrelated_items_or_a_changed_build() {
         ],
     ] {
         let (api, calls) = server(replies);
+        assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
+        assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+    }
+}
+
+#[test]
+fn a_manual_version_stays_pending_until_a_separate_release_confirmation() {
+    let mut p = demo_project();
+    p.version = "1.0".into();
+    let mut approved = version("b-7");
+    approved["data"][0]["attributes"]["appVersionState"] = json!("PENDING_DEVELOPER_RELEASE");
+    approved["included"] = json!([{"type":"builds","id":"b-7","attributes":{"version":"7"}}]);
+    let mut ready = approved.clone();
+    ready["data"][0]["attributes"]["appVersionState"] = json!("READY_FOR_REVIEW");
+    let (api, calls) = server(vec![
+        (200, build_reply("IN_BETA_TESTING")),
+        (200, ready.clone()),
+        (200, json!({"data":[]})),
+        (200, json!({"data":{"attributes":{}}})),
+        (200, ready.clone()),
+        (200, build_reply("IN_BETA_TESTING")),
+        (200, draft()),
+        (200, items()),
+        (200, ready),
+        (200, items()),
+        (
+            200,
+            json!({"data":{"type":"reviewSubmissions","id":"r-1","attributes":{"state":"WAITING_FOR_REVIEW"}}}),
+        ),
+        // Status, a cancelled release, then a confirmed release with a second read.
+        (200, approved.clone()),
+        (200, approved.clone()),
+        (200, approved.clone()),
+        (200, approved),
+        (
+            201,
+            json!({"data":{"type":"appStoreVersionReleaseRequests","id":"rr-1"}}),
+        ),
+    ]);
+    let mut prompts = Vec::new();
+    review::run_with_confirmation(&api, &account(), &p, Some("7"), false, |phrase| {
+        prompts.push(phrase.to_owned());
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(prompts, ["submit be.demo.App 7"]);
+    review::status(&api, &account(), &p).unwrap();
+    review::release(&api, &account(), &p, |_| Ok(false)).unwrap();
+    review::release(&api, &account(), &p, |phrase| {
+        assert_eq!(phrase, "release be.demo.App 1.0 7");
+        Ok(true)
+    })
+    .unwrap();
+    let calls = calls.join().unwrap();
+    let writes: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.method != "GET")
+        .map(|(index, c)| (index, c.method.as_str(), c.url.as_str()))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (10, "PATCH", "/v1/reviewSubmissions/r-1"),
+            (15, "POST", "/v1/appStoreVersionReleaseRequests"),
+        ]
+    );
+}
+
+#[test]
+fn cancelling_at_either_app_store_prompt_leaves_the_listing_and_review_untouched() {
+    let mut p = demo_project();
+    p.version = "1.0".into();
+    for (build_id, phrase) in [("b-6", "prepare 7"), ("b-7", "submit be.demo.App 7")] {
+        let mut replies = vec![
+            (200, build_reply("READY_FOR_BETA_TESTING")),
+            (200, version(build_id)),
+        ];
+        if build_id == "b-7" {
+            replies.extend([
+                (200, json!({"data":[]})),
+                (200, json!({"data":{"attributes":{}}})),
+            ]);
+        }
+        let (api, calls) = server(replies);
+        let mut prompts = Vec::new();
+        review::run_with_confirmation(&api, &account(), &p, Some("7"), false, |asked| {
+            prompts.push(asked.to_owned());
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(prompts, [phrase]);
+        assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+    }
+}
+
+#[test]
+fn a_build_that_loses_eligibility_during_confirmation_never_enters_review() {
+    let eligible = || build_reply("READY_FOR_BETA_TESTING");
+    let mut internal = eligible();
+    internal["data"][0]["attributes"]["buildAudienceType"] = json!("INTERNAL_ONLY");
+    let mut expired = eligible();
+    expired["data"][0]["attributes"]["expired"] = json!(true);
+    let mut changed = eligible();
+    changed["data"][0]["id"] = json!("b-other");
+    let mut more = eligible();
+    more["links"]["next"] = json!("more");
+    for reply in [
+        internal,
+        expired,
+        changed,
+        more,
+        build_reply("MISSING_EXPORT_COMPLIANCE"),
+        json!({"data":[]}),
+    ] {
+        let (api, calls) = server(vec![(200, version("b-7")), (200, reply)]);
+        assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
+        let calls = calls.join().unwrap();
+        assert!(calls.iter().all(|c| c.method == "GET"));
+        assert!(calls[1].url.starts_with("/v1/builds?") && calls[1].url.contains("1.0"));
+    }
+}
+
+#[test]
+fn interrupted_review_writes_resume_without_a_second_submission_or_release() {
+    let mut replies = Vec::new();
+    let mut submitted = draft();
+    submitted["data"][0]["attributes"]["state"] = json!("WAITING_FOR_REVIEW");
+    // Simulate four invocations. Each of the first three writes takes
+    // effect at Apple, then the reply is interrupted. Even when the version
+    // read still lags behind the review, the last retry must be read-only.
+    for attempt in 0..4 {
+        replies.extend([
+            (200, version("b-7")),
+            (200, build_reply("READY_FOR_BETA_TESTING")),
+        ]);
+        match attempt {
+            0 => replies.push((200, json!({"data":[]}))),
+            1 => replies.extend([(200, draft()), (200, json!({"data":[]}))]),
+            2 => replies.extend([
+                (200, draft()),
+                (200, items()),
+                (200, version("b-7")),
+                (200, items()),
+            ]),
+            _ => {
+                replies.push((200, submitted.clone()));
+                break;
+            }
+        }
+        replies.push((0, Value::Null));
+    }
+    let (api, calls) = server(replies);
+    for attempt in 0..4 {
+        let error = review::submit(&api, "123", "1.0", "v-1", &selected())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(if attempt == 3 {
+                "already active"
+            } else {
+                "unreadable"
+            }),
+            "{error}"
+        );
+    }
+    let calls = calls.join().unwrap();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|c| c.method != "GET")
+        .map(|c| (c.method.as_str(), c.url.as_str()))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            ("POST", "/v1/reviewSubmissions"),
+            ("POST", "/v1/reviewSubmissionItems"),
+            ("PATCH", "/v1/reviewSubmissions/r-1"),
+        ]
+    );
+    assert!(calls.last().unwrap().url.contains("WAITING_FOR_REVIEW"));
+}
+
+#[test]
+fn an_incomplete_review_list_or_missing_ready_item_is_not_an_empty_draft() {
+    let mut ready = version("b-7");
+    ready["data"][0]["attributes"]["appVersionState"] = json!("READY_FOR_REVIEW");
+    for (v, reviews) in [
+        (version("b-7"), json!({"data":[], "links":{"next":"more"}})),
+        (ready, json!({"data":[]})),
+    ] {
+        let (api, calls) = server(vec![
+            (200, v),
+            (200, build_reply("IN_BETA_TESTING")),
+            (200, reviews),
+        ]);
         assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
         assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
     }

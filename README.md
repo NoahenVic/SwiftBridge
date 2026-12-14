@@ -604,10 +604,12 @@ retrying. Handle export compliance, external invitations and any
    and looks for [iPhone Duo screenshots](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/)
    in the primary language. It reports what it could verify and leaves the
    answers and images to you. Review the other languages as well.
-3. Run `sb publish appstore`. Check the build and type the requested
-   confirmation to submit it. SwiftBridge checks for unrelated items in the
-   review draft. A failed request can leave a draft, so inspect it before
-   retrying. This step uses the local key and costs no Mac build minutes.
+3. Run `sb publish appstore`. Verify the team, app, version, build and manual
+   release setting before confirming. SwiftBridge rechecks build eligibility
+   and looks for unrelated items in the review draft. If a reply is lost,
+   check App Store Connect and `sb publish status` before retrying. A retry
+   can reuse a matching draft and stops if an app version is already under
+   review. This step uses the local key and costs no Mac build minutes.
 4. Check `sb publish status`. Once Apple says **Pending Developer Release**,
    use `sb publish release` to request public availability. It asks for the
    bundle ID, version and build number together and checks them again.

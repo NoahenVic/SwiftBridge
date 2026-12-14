@@ -118,8 +118,8 @@ pub(super) fn list(
         });
     }
     ensure!(
-        number.is_none() || builds.len() <= 1,
-        "Multiple iOS builds match that build number."
+        number.is_none() || (builds.len() <= 1 && response["links"]["next"].is_null()),
+        "Could not confirm a unique iOS build for that build number."
     );
     Ok(builds)
 }

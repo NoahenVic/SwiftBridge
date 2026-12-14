@@ -12,11 +12,13 @@ window.swiftBridgeBenchmark = (() => {
   const report = {
     network: { type: network?.effectiveType, estimated_downlink_mbps: network?.downlink },
     startup: {}, responses: [], reloads: [], interruptions: [], video: [],
-    frames: { received: 0, decoded: 0, painted: 0, missed_before_browser: 0 },
+    frames: { received: 0, decoded: 0, painted: 0, missed_before_browser: 0,
+      decoded_history: 0, replaced_before_paint: 0 },
   };
   const frames = report.frames;
   let source = null, stream = 0, sequence = 0, highest = 0, lastSample = 0, lastCounts = { ...frames };
   let lastView = null, touch = null, outage = null, build = null;
+  let bytes = 0, lastBytes = 0, peakQueue = 0;
   const changes = [];
   const trace = new Map(), pending = new Set();
 
@@ -159,7 +161,10 @@ window.swiftBridgeBenchmark = (() => {
     for (const key of Object.keys(frames)) counts[key] = frames[key] - lastCounts[key];
     report.video.push({ at_ms: now, duration_ms: elapsed, active: active && !document.hidden,
       ...counts, fps: Math.round(counts.painted * 10000 / elapsed) / 10,
+      h264_kbps: Math.round((bytes - lastBytes) * 8 / elapsed), peak_decode_queue: peakQueue,
       mac_fps: current?.video_frames_per_second, input_round_trip_ms: inputTrip });
+    lastBytes = bytes;
+    peakQueue = 0;
     lastCounts = { ...frames };
     lastSample = now;
   }
@@ -168,7 +173,7 @@ window.swiftBridgeBenchmark = (() => {
     const active = report.video.filter(sample => sample.active);
     const duration = active.reduce((sum, item) => sum + item.duration_ms, 0);
     const drawn = active.reduce((sum, item) => sum + item.painted, 0);
-    return { ...report, duration_ms: clock(), video_connections: stream,
+    return { ...report, duration_ms: clock(), video_connections: stream, h264_bytes: bytes,
       active_ms: duration, active_fps: duration ? Math.round(drawn * 10000 / duration) / 10 : null,
       received_without_paint: Math.max(0, frames.received - frames.painted) };
   }
@@ -191,7 +196,9 @@ window.swiftBridgeBenchmark = (() => {
       if (source !== socket) { stream++; source = socket; }
       sequence = Number.isSafeInteger(first) ? first : 0;
     },
-    received(stamp) {
+    received(stamp, size = 0, queued = 0) {
+      bytes += size;
+      peakQueue = Math.max(peakQueue, queued);
       trace.set(stamp, { received: clock() });
       if (trace.size > 256) trace.delete(trace.keys().next().value);
       frames.received++;
@@ -204,6 +211,13 @@ window.swiftBridgeBenchmark = (() => {
       const entry = trace.get(stamp);
       if (entry) entry.decoded = clock();
       frames.decoded++;
+    },
+    history() { frames.decoded_history++; },
+    replaced() { frames.replaced_before_paint++; },
+    pause() {
+      touch = null;
+      // Frames never requested while deliberately paused aren't losses.
+      sequence = highest = 0;
     },
     click() { touch = lastView && { ...lastView, stream, at: clock() }; },
     cancel() { touch = null; },

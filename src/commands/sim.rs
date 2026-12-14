@@ -58,6 +58,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "60a52805f819ade92620959c3d31d838ead3e94fa4a82d0bb6957e5446be16ea",
             "3fcd467ccfc8bbc33dc820fa0e6bba5990b7abda65f94c7748ceda8d1b98c2eb",
             "d87c7e21757a0c3923983687d2d6af8577cd41ca45cb6d6e184c99665e8a283d",
+            "cb55901226cf8e2a2a285db6a47b6c463bb98f6b016338d28acfa846c4d013a3",
         ],
     ),
     (
@@ -76,6 +77,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "d5ed21bc1d7627d242d5586e136bb90fdab859284fc77cb5e6fc9ffa18f3b853",
             "9a6ad28691db9e828877061cdb8a1ee4d07094dd8fad270f35785b9f902dd0a8",
             "7c2551a6ac837a0d7f59a4058a8f0cac8f5a361f60f3ebadbf1311d7425d65cd",
+            "09608acc4cd95aa91dfc783a920cd208dc05da9414cf067e65a9697b5b94f7bd",
         ],
     ),
     (
@@ -89,6 +91,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "65bec6692b85c6e16d9f436bc2f2ceb88f924d166116272ecebb0ce9b2f045f9",
             "eb4d2b1674cf062298a594bd6803eae8b6f31d2e70f5889bb110db72cc152db7",
             "66fa0077abdfcb635687650b7864edcb6b654e18c1577ddfd8c2d3dde5a41a95",
+            "9d28144281153a055f204feec391f0a563eaa3ab18ca3be0869b4d8bfa03b0e7",
         ],
     ),
 ];
@@ -201,13 +204,17 @@ pub fn run(args: SimArgs) -> Result<()> {
     } else {
         resume::Slot::new(&dir, &cfg, &slug, &branch)
     };
-    let fields = [
+    let mut fields = vec![
         format!("scheme={}", cfg.scheme()),
         format!("device={device}"),
         format!("runner={}", cfg.build.runner),
         format!("minutes={minutes}"),
         format!("settle={}", args.settle),
     ];
+    // Older default branches don't know about this optional input.
+    if args.low_bandwidth {
+        fields.push("low_bandwidth=true".to_string());
+    }
     let mut attempt = 1;
     let launched = loop {
         // Even when GitHub rejects the dispatch or never returns its ID, a

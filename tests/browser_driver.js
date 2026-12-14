@@ -60,9 +60,10 @@
     source.width = config.width; source.height = config.height;
     const ctx = source.getContext("2d");
     const video = document.getElementById("video");
-    let timestamp = 0, number = 0;
+    let timestamp = 0, number = 0, bytes = 0;
     const encoder = new VideoEncoder({ error: fail, output(chunk) {
       const buffer = new ArrayBuffer(9 + chunk.byteLength);
+      bytes += chunk.byteLength;
       const view = new DataView(buffer);
       view.setUint8(0, chunk.type === "key" ? 1 : 0);
       view.setBigUint64(1, BigInt(chunk.timestamp));
@@ -133,6 +134,7 @@
     assert(report.interruptions[0].after_reconnection_ms >= 0, "missing recovery timing");
     assert(report.startup.command_to_response_ms >= 1500, "first tap was not measured");
     assert(report.frames.painted === 4 && report.received_without_paint === 1, "wrong frame counts");
+    assert(report.h264_bytes === bytes && report.frames.decoded_history === 1, "wrong payload or history counts");
     // Let the status response arrive after the edited frame was painted.
     await delay(20);
     const saved = Date.now();

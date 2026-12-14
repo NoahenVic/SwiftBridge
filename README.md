@@ -205,6 +205,7 @@ swiftbridge build
 | `swiftbridge sim` | Opens a live simulator, reusing a matching session in an interactive terminal |
 | `swiftbridge sim --resume` | Reopens a running viewer without requesting a new Mac |
 | `swiftbridge sim --fresh` | Starts a new session even if one is already running |
+| `swiftbridge sim --low-bandwidth` | Starts a new session with smaller video for a slow connection |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
 | `swiftbridge sim --benchmark` | Measures the [color demo](docs/live-benchmarks.md) and offers a local timing report |
 | `swiftbridge sim --settle` | Opens the session only once the simulator lists and pictures its screen quickly; for a program that reads the screen |
@@ -657,7 +658,8 @@ Two local terminals sharing SwiftBridge's settings cannot request a Mac
 for the same repository at the same instant. Wait for the first request
 to finish before replacing it. This check is local to your computer.
 
-Scripts and commands with startup options such as `--minutes` or `--device`
+Scripts and commands with startup options such as `--minutes`, `--device`
+or `--low-bandwidth`
 keep requesting a new session. Use `--resume` by itself. Benchmark and
 `--settle` sessions, including sessions managed by MCP, stay separate.
 
@@ -744,6 +746,15 @@ it pauses the video and stops fetching screenshots. A small status request
 keeps the session open. Switching back asks for a current picture before
 accepting input. The Mac, session clock and file watcher keep running.
 Choose **End session** to release the Mac when you are done.
+
+On a slow connection, start with `sb sim --low-bandwidth`. Video is limited
+to 30 fps and 720 pixels on its longest side. Small text may look softer.
+The simulator model and the coordinates for taps stay the same. Native
+window capture targets at most 850 kbit/s on average. Actual traffic varies
+with motion and the capture method. The fallback window recorder reduces
+the video size without imposing a fixed bitrate. Single screenshots and
+other traffic are separate. Hover over the frame rate to see the H.264
+data received in the last interval.
 
 To check input and frame delivery locally, run `node tests/viewer_check.js`
 and optionally `python tests/browser_check.py` from the SwiftBridge checkout.

@@ -88,10 +88,13 @@ SIM_UDID = os.environ.get("SIM_UDID", "")
 # The app, and the two files that keep what it prints from every start of it.
 APP_BUNDLE = os.environ.get("APP_BUNDLE_ID", "")
 APP_FILES = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+LOW_BANDWIDTH = os.environ.get("SIM_LOW_BANDWIDTH") == "true"
+SMALL_EDGE = 720
 STARTUP = {
     "xcode": os.environ.get("SIM_XCODE", ""),
     "tools": os.environ.get("SIM_TOOLS", ""),
     "helper": os.environ.get("SIM_HELPER", ""),
+    "low_bandwidth": LOW_BANDWIDTH,
     "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
 }
 for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s"):
@@ -923,6 +926,10 @@ class Window:
         self.height = 0
         rate, self.edge = window_profile(os.environ.get("SIM_NAME", ""), os.cpu_count() or 1)
         self.native = bool(self.edge) or os.environ.get("SIM_NATIVE") == "true"
+        # Choose the capture route first. Reducing the stream size must
+        # never require ScreenCaptureKit on an older Mac.
+        if LOW_BANDWIDTH:
+            rate, self.edge = min(rate, 30), SMALL_EDGE
         self.capture = {"rate": rate}
         self.input = None
         self.pressed_at = 0.0
@@ -1001,7 +1008,7 @@ class Window:
         There is no need to probe for frame boundaries or restart capture.
         """
         rate = self.capture["rate"]
-        # Phones use the full window. The helper never upscales.
+        # Phones normally use the full window. The helper never upscales.
         edge = self.edge or 4096
         log(f"starting window capture at up to {rate} fps and {edge} pixels")
         with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(edge), "--timings"],
@@ -1507,7 +1514,10 @@ class WebDriver:
         """The size of the video: half the screen's pixels, rounded to even
         numbers as H.264 needs. It stays the same whatever size the pictures
         from WebDriverAgent are, so the capture can be retuned mid-stream."""
-        return int(self.width * 1.5) // 2 * 2, int(self.height * 1.5) // 2 * 2
+        scale = 1.5
+        if LOW_BANDWIDTH:
+            scale = min(scale, SMALL_EDGE / max(self.width, self.height, 1))
+        return int(self.width * scale) // 2 * 2, int(self.height * scale) // 2 * 2
 
     def post(self, path, body):
         with self.lock:
@@ -2051,7 +2061,7 @@ def encode_pictures():
         # A fixed size, whatever comes in.
         "-vf", f"scale={width}:{height}:flags=fast_bilinear",
     ]
-    command = encoder_command(source, FRAME_RATE, 2500)
+    command = encoder_command(source, FRAME_RATE, 850 if LOW_BANDWIDTH else 2500)
     while True:
         encoder = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0

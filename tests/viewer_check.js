@@ -261,7 +261,7 @@ async function checkBenchmark() {
         data.set([...color, 255], 4 * (y * 40 + x));
       }
     }
-    bench.received(stamp);
+    bench.received(stamp, 12500, 2);
     time += 4;
     bench.decoded(stamp);
     time += 7;
@@ -297,6 +297,24 @@ async function checkBenchmark() {
   assert.equal(tapped.click_to_paint_ms, 101);
   assert.equal(report.frames.missed_before_browser, 3);
   assert.equal(report.video_connections, 1);
+  assert.equal(report.h264_bytes, 62500);
+  bench.tick(true);
+  const interval = bench.snapshot().video[0];
+  assert.equal(interval.h264_kbps, Math.round(62500 * 8 / time));
+  assert.equal(interval.peak_decode_queue, 2);
+  bench.pause();
+  bench.announce(20, {});
+  bench.received(950000, 1000, 1);
+  bench.history();
+  bench.replaced();
+  time += 1000;
+  bench.tick(true);
+  const next = bench.snapshot().video[1];
+  assert.equal(next.missed_before_browser, 0, "intentional pause counted as packet loss");
+  assert.equal(next.h264_kbps, 8);
+  assert.equal(next.decoded_history, 1);
+  assert.equal(next.replaced_before_paint, 1);
+  assert.equal(next.peak_decode_queue, 1);
   assert(!JSON.stringify(report).includes("private"));
 }
 

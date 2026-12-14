@@ -37,6 +37,8 @@ def github(args):
     if call in ("secret delete", "run cancel"):
         return
     if call == "workflow run":
+        stream_options = [arg for arg in args if arg.startswith("low_bandwidth=")]
+        assert stream_options == (["low_bandwidth=true"] if label == "21" else [])
         if label == "reject":
             (base / "dispatching").touch()
             wait_for(base / "reject-now")
@@ -114,7 +116,8 @@ def check(base, sb):
     for older, newer in [("10", "20"), ("11", "21")]:
         old = start(older, "--no-open")
         wait_for(base / f"watching-{older}", old)
-        new = start(newer, "--fresh", "--no-open")
+        flags = ["--low-bandwidth"] if newer == "21" else []
+        new = start(newer, "--fresh", "--no-open", *flags)
         wait_for(base / f"watching-{newer}", new)
         (base / f"finish-{older}").touch()
         finish(old, "replaced this request" if older == "11" else "simulated cancellation")

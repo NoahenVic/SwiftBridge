@@ -300,6 +300,7 @@
   let frame = 0;        // number of the newest frame shown
   let ended = false;
   let shown = 0;        // frames shown since the speed was last measured
+  let videoBytes = 0;   // H.264 payload only, without transport overhead
   let secondsLeft = null;
   let picture = null;   // object URL of the frame on screen
   let videoLive = false; // true while video frames are arriving and showing
@@ -456,6 +457,7 @@
     const mac = session.runner || {};
     const lines = [mac.xcode, session.cores ? session.cores + "-core Mac" : "",
       mac.tools ? "Tools " + mac.tools : "", mac.helper ? "Window helper " + mac.helper : ""].filter(Boolean);
+    if (mac.low_bandwidth) lines.push("Low bandwidth · video up to 720 px and 30 fps");
     const stages = { queue_s: "Runner wait", tools_s: "Tool setup", prepare_s: "Project and device",
       install_s: "Install and launch", controls_s: "Remote control", video_s: "Video",
       settle_s: "Settle", share_s: "Share session" };
@@ -639,11 +641,15 @@
     function display(image) {
       window.swiftBridgeBenchmark?.decoded(image.timestamp);
       if (videoStop !== stop || image.timestamp < through || image.timestamp < lastVideoTime) {
+        window.swiftBridgeBenchmark?.history();
         image.close();
         return;
       }
       clearTimeout(opening);
-      if (pending) pending.close();
+      if (pending) {
+        window.swiftBridgeBenchmark?.replaced();
+        pending.close();
+      }
       pending = image;
       if (redraw !== null) return;
       redraw = requestAnimationFrame(() => {
@@ -700,7 +706,8 @@
       if (event.data.byteLength <= 9) { stop(); return; }
       const header = new DataView(event.data);
       const stamp = Number(header.getBigUint64(1));
-      window.swiftBridgeBenchmark?.received(stamp);
+      videoBytes += event.data.byteLength - 9;
+      window.swiftBridgeBenchmark?.received(stamp, event.data.byteLength - 9, decoder.decodeQueueSize);
       const key = header.getUint8(0) === 1;
       if (needKey && !key) return;
       // Only a key frame can replace unfinished decode work. In particular,
@@ -1064,7 +1071,9 @@
   setInterval(() => {
     if (ended) return;
     const now = performance.now();
-    const fps = Math.round(shown * 1000 / Math.max(1, now - speedAt));
+    const elapsed = Math.max(1, now - speedAt);
+    const fps = Math.round(shown * 1000 / elapsed);
+    const kbps = Math.round(videoBytes * 8 / elapsed);
     speedAt = now;
     window.swiftBridgeBenchmark?.tick(videoLive && canAct(), inputTrip, info);
     // The speed means nothing until the first picture has arrived.
@@ -1076,9 +1085,12 @@
       // A window's video only sends a frame when something changed.
       const speed = windowMode && videoLive && shown === 0 ? "still" : fps + " fps";
       label("speed", speed + (videoLive ? " · video" : ""));
-      element("speed").title = inputTrip === null ? "" : "Idle input round trip " + inputTrip + " ms";
+      element("speed").title = [
+        videoLive ? "H.264 video " + kbps + " kbit/s" : "",
+        inputTrip === null ? "" : "Idle input round trip " + inputTrip + " ms",
+      ].filter(Boolean).join("\n");
     }
-    shown = 0;
+    shown = videoBytes = 0;
     if (secondsLeft !== null) {
       secondsLeft = Math.max(0, secondsLeft - 1);
       const minutes = Math.floor(secondsLeft / 60);
@@ -1100,7 +1112,7 @@
       return;
     }
     paused = true;
-    window.swiftBridgeBenchmark?.cancel();
+    window.swiftBridgeBenchmark?.pause();
     resetInput();
     inputStop?.();
     videoStop?.();
@@ -1114,7 +1126,7 @@
       pauseTimer = setTimeout(pauseMedia, 1500);
     } else if (paused) {
       paused = false;
-      shown = 0;
+      shown = videoBytes = 0;
       speedAt = performance.now();
       inputTrip = null;
       watchVideo();

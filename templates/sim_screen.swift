@@ -174,6 +174,7 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
     private var arrived: UInt64 = 0
     private var captures: UInt64 = 0
     private let timed = CommandLine.arguments.contains("--timings")
+    private let lowBandwidth = ProcessInfo.processInfo.environment["SIM_LOW_BANDWIDTH"] == "true"
 
     init(rate: Int, edge: Int) {
         self.rate = rate
@@ -215,7 +216,8 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
             kVTCompressionPropertyKey_MaxKeyFrameInterval: rate,
             kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 1,
             kVTCompressionPropertyKey_ExpectedFrameRate: rate,
-            kVTCompressionPropertyKey_AverageBitRate: min(4_000_000, config.width * config.height * 5)
+            kVTCompressionPropertyKey_AverageBitRate: min(lowBandwidth ? 850_000 : 4_000_000,
+                                                         config.width * config.height * 5)
         ]
         guard VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary) == noErr
         else { fail("could not configure live H.264") }

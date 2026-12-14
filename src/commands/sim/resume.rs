@@ -22,6 +22,7 @@ pub(super) fn automatic(args: &SimArgs, interactive: bool) -> bool {
         && !args.resume
         && !args.no_open
         && !args.no_watch
+        && !args.low_bandwidth
         && !args.benchmark
         && !args.settle
         && !args.yes
@@ -305,6 +306,7 @@ mod tests {
             &["--fresh"][..],
             &["--no-open"],
             &["--no-watch"],
+            &["--low-bandwidth"],
             &["--settle"],
             &["--benchmark"],
             &["--minutes", "10"],

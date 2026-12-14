@@ -134,6 +134,19 @@ gap before a new keyframe in `missed_before_browser` separately from
 `received_without_paint`. The latter includes dependency frames decoded
 to recover the current picture.
 
+The report counts H.264 payload bytes in `h264_bytes`. Each video sample
+includes `h264_kbps` and the largest decode queue observed on arrival in
+`peak_decode_queue`. These figures exclude audio, HTTP, WebSocket headers,
+screenshots and transport overhead. `decoded_history` counts old dependent
+frames decoded to reach the current picture. `replaced_before_paint` counts
+decoded frames that a newer frame replaced before the browser repainted.
+An intentional pause while the tab is hidden resets gap counting.
+
+To compare data use, repeat the same demo with `--low-bandwidth` and keep
+the model, motion, runner size and measurement interval consistent.
+`runner.low_bandwidth` records the requested profile. The native encoder's
+bitrate setting is an average target and short bursts can exceed it.
+
 ## Checking the viewer locally
 
 With the Cargo dependencies already downloaded and Chrome or Edge installed,

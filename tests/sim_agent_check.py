@@ -244,6 +244,38 @@ for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
     assert agent.window_profile(model, 5) == (45, 1152)
 assert agent.window_profile("iPhone 17 Pro", 3) == (60, None)
 
+with patch.object(agent, "LOW_BANDWIDTH", True):
+    for model, native, expected in [("iPhone 17 Pro", "false", False), ("iPhone", "true", True),
+                                    ("iPhone Duo", "false", True), ("iPad", "true", True)]:
+        with patch.dict(os.environ, SIM_NAME=model, SIM_NATIVE=native):
+            small = agent.Window()
+        assert small.native == expected
+        assert small.edge == 720 and small.capture["rate"] == 30
+        small.width, small.height = 1100, 800
+        with patch.object(small, "send") as send:
+            small.mouse("down", 1, 1)
+            send.assert_called_once_with("down 1099.0 799.0")
+    points = agent.WebDriver()
+    points.width, points.height = 420, 900
+    assert points.video_size() == (336, 720)
+    with patch.object(agent, "DEVICE", points), patch.object(points, "tune"), \
+            patch.object(agent, "wait_for_ffmpeg"), \
+            patch.object(agent.subprocess, "Popen", side_effect=KeyboardInterrupt) as start:
+        try:
+            agent.encode_pictures()
+        except KeyboardInterrupt:
+            pass
+        command = start.call_args.args[0]
+        assert command[command.index("-maxrate") + 1] == "850k"
+        assert command[command.index("-vf") + 1].startswith("scale=336:720:")
+    with patch.object(small, "look", return_value=(7, 250, 216, 1100, 800)), \
+            patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
+            patch.object(agent, "publish_stream"):
+        small.record()
+        args = start.call_args.args[0]
+        assert "avfoundation" in args and "-maxrate" not in args
+        assert "scale=720:522" in args[args.index("-vf") + 1]
+
 with tempfile.TemporaryDirectory() as work, \
         patch.dict(os.environ, SIM_NAME="iPhone 18 Pro", SIM_NATIVE="true", RUNNER_TEMP=work):
     phone = agent.Window()

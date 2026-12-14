@@ -31,6 +31,10 @@ on:
         description: Open the session only once the simulator answers quickly
         required: false
         default: "false"
+      low_bandwidth:
+        description: Stream smaller video over a limited connection
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -431,6 +435,7 @@ jobs:
 
       - name: Start the session's agent
         env:
+          SIM_LOW_BANDWIDTH: ${{ inputs.low_bandwidth }}
           # A secret, so it never appears in logs. The CLI sets it per session.
           SESSION_TOKEN: ${{ secrets.SWIFTBRIDGE_SESSION_TOKEN }}
         run: |

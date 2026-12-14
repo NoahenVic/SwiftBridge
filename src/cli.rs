@@ -173,6 +173,10 @@ pub struct SimArgs {
     #[arg(long)]
     pub no_watch: bool,
 
+    /// Stream smaller video at up to 30 fps on a limited connection
+    #[arg(long)]
+    pub low_bandwidth: bool,
+
     /// Measure video and visible changes in the color demo (local report)
     #[arg(long)]
     pub benchmark: bool,

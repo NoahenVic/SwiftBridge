@@ -75,6 +75,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "9ab78e5dc3a70ee90b66cc7e37e91482c2a1ef0abc31749dcdc011eb2f430830",
             "d5ed21bc1d7627d242d5586e136bb90fdab859284fc77cb5e6fc9ffa18f3b853",
             "9a6ad28691db9e828877061cdb8a1ee4d07094dd8fad270f35785b9f902dd0a8",
+            "7c2551a6ac837a0d7f59a4058a8f0cac8f5a361f60f3ebadbf1311d7425d65cd",
         ],
     ),
     (
@@ -1639,22 +1640,31 @@ fn relay_video(request: Request, viewer: &Viewer) {
         return;
     };
 
-    let mut heard = Instant::now();
+    let mut checked = Instant::now();
     while !viewer.ended.load(Ordering::Relaxed) {
         match agent.read() {
             Ok(message) if message.is_binary() || message.is_text() => {
-                if heard.elapsed() >= Duration::from_secs(2) {
-                    viewer.heard(true);
-                    heard = Instant::now();
-                }
                 if page.send(message).is_err() {
                     break;
                 }
             }
             Ok(message) if message.is_close() => break,
-            Ok(message) if message.is_ping() => viewer.heard(true),
             Ok(_) => {}
             Err(_) => break,
+        }
+        // The browser starts a close handshake when a tab goes away. A
+        // write-only relay never reads that close and can keep downloading
+        // video and refreshing the Mac's idle timer indefinitely. Probe
+        // only the loopback socket. Browsers answer these automatically.
+        if checked.elapsed() >= Duration::from_secs(2) {
+            use tungstenite::Message;
+            if page.send(Message::Ping(Vec::new())).is_err()
+                || !matches!(page.read(), Ok(Message::Pong(_)))
+            {
+                break;
+            }
+            viewer.heard(true);
+            checked = Instant::now();
         }
     }
     let _ = page.close(None);

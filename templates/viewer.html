@@ -310,6 +310,10 @@
   let infoBusy = false;
   let videoStop = null;
   let inputStop = null;
+  let paused = !!document.hidden;
+  let pauseTimer = null;
+  let lastInfoAt = 0;
+  let preferVideoUntil = 0;
   let waitingForPicture = true;
   let pictureEpoch = 0;
   let lastContact = 0;
@@ -326,7 +330,7 @@
   }
 
   function canAct() {
-    return !!info && !ended && !away && !waitingForPicture;
+    return !!info && !ended && !away && !paused && !waitingForPicture;
   }
 
   function waitForPicture() {
@@ -501,6 +505,7 @@
     if (ended || infoBusy) return;
     infoBusy = true;
     const began = performance.now();
+    lastInfoAt = began;
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), 10000);
     try {
@@ -554,8 +559,15 @@
   // so the page keeps asking, and the program decides when to give up.
   async function watchScreen() {
     while (!ended) {
-      if (videoLive || away) {
+      if (videoLive || away || paused) {
         await sleep(400);
+        continue;
+      }
+      // One JPEG request can wake a second screen recorder on the Mac.
+      // Give a healthy video socket a short head start. Fall back promptly
+      // if the handshake fails or this browser cannot decode H.264.
+      if (videoStop && !picture && performance.now() < preferVideoUntil) {
+        await sleep(80);
         continue;
       }
       const epoch = pictureEpoch;
@@ -598,7 +610,7 @@
   // message is one frame: a byte that is 1 for a key frame, eight bytes of
   // time, then the data. A text message names each new encoder's codec.
   function watchVideo() {
-    if (ended || away || videoStop || !("VideoDecoder" in window)) return;
+    if (ended || away || paused || videoStop || !("VideoDecoder" in window)) return;
     const address = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base + "video";
     const socket = new WebSocket(address);
     socket.binaryType = "arraybuffer";
@@ -609,7 +621,9 @@
     let pending = null;
     let redraw = null;
     let through = lastVideoTime;
-    const opening = setTimeout(() => { if (!decoder) stop(); }, 12000);
+    preferVideoUntil = performance.now() + 800;
+    // A codec announcement by itself is not a usable picture.
+    let opening = setTimeout(stop, 12000);
 
     function discard() {
       if (redraw !== null) cancelAnimationFrame(redraw);
@@ -628,6 +642,7 @@
         image.close();
         return;
       }
+      clearTimeout(opening);
       if (pending) pending.close();
       pending = image;
       if (redraw !== null) return;
@@ -665,6 +680,7 @@
       if (typeof event.data === "string") {
         discard();
         clearTimeout(opening);
+        opening = setTimeout(stop, 12000);
         try {
           const announcement = JSON.parse(event.data);
           window.swiftBridgeBenchmark?.announce(announcement.first, socket);
@@ -689,16 +705,18 @@
       if (needKey && !key) return;
       // Only a key frame can replace unfinished decode work. In particular,
       // keep the last delta before a screen goes still.
-      if (key && decoder.decodeQueueSize > 6) {
-        decoder.reset();
-        decoder.configure(config);
-      }
-      needKey = false;
-      decoder.decode(new EncodedVideoChunk({
-        type: key ? "key" : "delta",
-        timestamp: stamp,
-        data: new Uint8Array(event.data, 9),
-      }));
+      try {
+        if (key && decoder.decodeQueueSize > 6) {
+          decoder.reset();
+          decoder.configure(config);
+        }
+        needKey = false;
+        decoder.decode(new EncodedVideoChunk({
+          type: key ? "key" : "delta",
+          timestamp: stamp,
+          data: new Uint8Array(event.data, 9),
+        }));
+      } catch { stop(); }
     };
     function stop() {
       if (videoStop !== stop) return;
@@ -709,7 +727,7 @@
       canvas.hidden = true;
       discard();
       socket.close();
-      if (ended || away) return;
+      if (ended || away || paused) return;
       if (wasLive) {
         resetInput();
         inputStop?.();
@@ -738,7 +756,7 @@
   // Live input: one connection that stays open, so a touch is on its way the
   // moment it happens instead of waiting for a request to be set up.
   function openInput() {
-    if (ended || away || inputStop) return;
+    if (ended || away || paused || inputStop) return;
     const socket = new WebSocket(socketBase + "input");
     const opening = setTimeout(() => { if (live !== socket) stop(); }, 12000);
     socket.onopen = () => {
@@ -763,7 +781,7 @@
         resetInput();
       }
       socket.close();
-      if (!ended && !away) setTimeout(openInput, connected ? 250 : 2000);
+      if (!ended && !away && !paused) setTimeout(openInput, connected ? 250 : 2000);
     }
     inputStop = stop;
     socket.onclose = socket.onerror = stop;
@@ -1068,7 +1086,42 @@
       label("left", minutes + ":" + seconds + " left", secondsLeft < 60 ? "warn" : "");
     }
   }, 1000);
-  setInterval(() => { if (!ended) loadInfo(); }, 2000);
+  setInterval(() => {
+    if (!paused || performance.now() - lastInfoAt >= 30000) loadInfo();
+  }, 2000);
+
+  // Don't keep streaming to a background tab while the user is editing
+  // code. Leave quick tab switches alone and let an in-flight paste finish.
+  // The CLI's watcher and the original session deadline stay in effect.
+  function pauseMedia() {
+    if (!document.hidden || ended || paused) return;
+    if (pendingKey || typed || keyQueue.length) {
+      pauseTimer = setTimeout(pauseMedia, 500);
+      return;
+    }
+    paused = true;
+    window.swiftBridgeBenchmark?.cancel();
+    resetInput();
+    inputStop?.();
+    videoStop?.();
+    waitForPicture();
+  }
+  document.addEventListener("visibilitychange", () => {
+    clearTimeout(pauseTimer);
+    if (ended) return;
+    if (document.hidden) {
+      flushTyped();
+      pauseTimer = setTimeout(pauseMedia, 1500);
+    } else if (paused) {
+      paused = false;
+      shown = 0;
+      speedAt = performance.now();
+      inputTrip = null;
+      watchVideo();
+      if (windowMode) openInput();
+      loadInfo();
+    }
+  });
 
   // The proxy already contacted the agent. Start opening video while the
   // metadata travels through the tunnel instead of paying a full extra trip.

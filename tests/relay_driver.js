@@ -94,6 +94,8 @@
     click();
     const saved = Date.now();
     await wait(stall * 1000);
+    if (stall >= 10)
+      assert((await fixture()).streams === 0, "disconnected browser kept its idle stream alive");
     await fixture({ offline: false });
     // The local watcher has already synced the latest edit. Exercise the
     // real /reload route and queued build after the interruption.
@@ -114,6 +116,27 @@
       "rotation replaced the video connection");
     assert(report.interruptions.length === 1, "wrong interruption count");
 
+    // Simulate a hidden tab. Check both ends, because closing a WebSocket
+    // in the browser need not stop an upstream video relay immediately.
+    function hide(hidden) {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    hide(true);
+    await until(() => !canAct() && video.hidden, "hidden viewer is still active");
+    const pausedAt = performance.now();
+    click();
+    await until(async () => {
+      await wait(150);
+      return (await fixture({ pulse: true })).streams === 0;
+    }, "hidden viewer continued streaming from the agent");
+    const sleeping = await fixture();
+    const releaseDelay = Math.round(performance.now() - pausedAt);
+    assert(sleeping.taps === 5 && sleeping.pictures === status.pictures, "background activity");
+    hide(false);
+    await until(() => sees(0), "video did not return after switching tabs");
+    assert((await fixture()).pictures === sleeping.pictures, "unnecessary JPEG on a healthy video resume");
+    const before = structuredClone(snapshot().frames);
     const began = performance.now();
     await fixture({ motion: true });
     await until(async () => {
@@ -123,9 +146,11 @@
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const duration = performance.now() - began;
     const frames = snapshot().frames;
-    const delta = key => frames[key] - report.frames[key];
-    assert(delta("painted") > 0, "no motion reached the canvas");
+    const delta = key => frames[key] - before[key];
+    assert(delta("painted") > 0 && delta("painted") <= delta("decoded") &&
+      delta("decoded") <= delta("received") && delta("received") <= 240, "invalid motion counts");
     await fixture({ result: { ok: true, stall_s: stall, inputs: status.taps, unicode: status.typed,
+      background_streams: sleeping.streams, pause_to_release_ms: releaseDelay,
       tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),
       rotation_ms: rotations.map(action => action.click_to_paint_ms),
       reconnect_to_edit_ms: report.interruptions[0].after_reconnection_ms,

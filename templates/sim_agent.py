@@ -252,8 +252,8 @@ class Frames:
         self.data = b""
         self.kind = "image/jpeg"
         self.number = 0
-        # When a viewer last asked for a picture.
-        self.wanted = 0.0
+        # A single outstanding capture can serve multiple waiting viewers.
+        self.wanted = threading.Event()
         self.produced = 0.0
 
     def put(self, data, kind="image/jpeg", encode=False):
@@ -261,6 +261,7 @@ class Frames:
             self.data, self.kind = data, kind
             self.number += 1
             self.produced = time.monotonic()
+            self.wanted.clear()
             self.changed.notify_all()
         PICTURES.tick()
         if encode and kind == "image/jpeg":
@@ -281,15 +282,20 @@ class Frames:
     def after(self, number, wait):
         """Returns (number, kind, data) once a frame newer than `number` exists."""
         with self.changed:
-            self.wanted = time.time()
             # JPEG capture can be asleep for minutes while video is active.
             # Restart it without exposing the last picture from before that.
-            if time.monotonic() - self.produced > 3:
+            fresh = time.monotonic() - self.produced <= 3
+            continuing = number > 0 and fresh
+            if not fresh:
                 number = max(number, self.number)
             if self.number <= number:
-                self.changed.wait(wait)
-            if self.number <= number:
-                return None
+                self.wanted.set()
+                if not self.changed.wait_for(lambda: self.number > number, wait):
+                    return None
+            if continuing:
+                # Overlap one more screenshot with a JPEG viewer's round
+                # trip. A single initial request never starts a capture loop.
+                self.wanted.set()
             return self.number, self.kind, self.data
 
 
@@ -1108,9 +1114,11 @@ class Window:
         with tempfile.TemporaryDirectory() as folder:
             target = os.path.join(folder, "window.jpg")
             while True:
-                if time.time() - FRAMES.wanted > 3 or not self.id:
+                FRAMES.wanted.wait()
+                if not self.id:
                     time.sleep(0.2)
                     continue
+                FRAMES.wanted.clear()
                 try:
                     FRAMES.put(self.picture(target))
                 except Exception as error:

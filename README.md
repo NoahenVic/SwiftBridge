@@ -739,10 +739,17 @@ four minutes before it calls the session lost.
 A click shows a mark on the picture at once, before the simulator's own answer
 has made the trip.
 
+When you leave the viewer in a background tab for more than 1.5 seconds,
+it pauses the video and stops fetching screenshots. A small status request
+keeps the session open. Switching back asks for a current picture before
+accepting input. The Mac, session clock and file watcher keep running.
+Choose **End session** to release the Mac when you are done.
+
 To check input and frame delivery locally, run `node tests/viewer_check.js`
 and optionally `python tests/browser_check.py` from the SwiftBridge checkout.
 The second check uses a temporary Chrome or Edge profile and real H.264
-decoding with synthetic frames. For measurements through the tunnel, see
+decoding with synthetic frames. `python -B tests/relay_check.py` also runs
+the Rust relay and the Python agent locally. For measurements through the tunnel, see
 [Measuring a live session](docs/live-benchmarks.md).
 
 While a session is open, SwiftBridge watches your project. Save a file and the

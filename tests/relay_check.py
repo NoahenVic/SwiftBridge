@@ -84,6 +84,15 @@ class Rebuild(agent.Rebuild):
 
 
 class Handler(agent.Handler):
+    def stream_video(self):
+        with self.server.lock:
+            self.server.streams += 1
+        try:
+            super().stream_video()
+        finally:
+            with self.server.lock:
+                self.server.streams -= 1
+
     def handle(self):
         try:
             super().handle()
@@ -92,6 +101,8 @@ class Handler(agent.Handler):
             pass
 
     def do_GET(self):
+        if self.path.startswith("/frame?"):
+            self.server.pictures += 1
         if agent.DEVICE.offline:
             if self.allowed():
                 self.reply(504, b"", "text/plain")
@@ -113,7 +124,10 @@ class Handler(agent.Handler):
             demo.offline = command["offline"]
         if "motion" in command:
             threading.Thread(target=demo.play, daemon=True).start()
+        if "pulse" in command:
+            demo.show()
         self.reply(200, {"taps": demo.taps, "typed": demo.text == "café België naïef 👋🏽",
+                         "streams": self.server.streams, "pictures": self.server.pictures,
                          "finished": demo.motion.is_set(), "stall": self.server.stall})
         if "result" in command:
             self.server.result.put(command["result"])
@@ -134,6 +148,8 @@ def check(folder, stall):
     viewer.write_text(page.replace("<script>", f"<script>{driver}</script><script>", 1), encoding="utf-8")
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.result = queue.Queue()
+        server.lock = threading.Lock()
+        server.streams = server.pictures = 0
         server.stall = stall
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = dict(os.environ, SWIFTBRIDGE_VIEWER=str(viewer), SWIFTBRIDGE_TEST_TOKEN=agent.TOKEN,

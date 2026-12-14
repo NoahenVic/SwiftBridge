@@ -135,8 +135,16 @@ def check_interruption():
     frames.put(b"stale")
     frames.produced -= 60
     assert frames.after(0, 0) is None
+    assert frames.wanted.is_set()
     frames.put(b"new")
     assert frames.after(0, 0)[2] == b"new"
+    assert not frames.wanted.is_set(), "a one-off picture must let screenshot capture sleep"
+    assert frames.after(2, 0) is None and frames.wanted.is_set()
+    frames.put(b"third")
+    assert frames.after(2, 0)[2] == b"third"
+    assert frames.wanted.is_set(), "a continuing JPEG viewer should prefetch one frame"
+    frames.put(b"fourth")
+    assert not frames.wanted.is_set(), "prefetch must be bounded"
 
 
 check_interruption()

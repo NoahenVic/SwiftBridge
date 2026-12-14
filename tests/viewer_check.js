@@ -30,6 +30,8 @@ function element(id) {
 }
 const context = vm.createContext({
   document: {
+    hidden: false,
+    addEventListener: (type, fn) => { handlers[type] = fn; },
     getElementById: element,
     documentElement: { style: { setProperty: (_, value) => { shape = Number(value); } } },
   },
@@ -188,6 +190,49 @@ async function checkRecovery(stall) {
   assert.equal(vm.runInContext("inputTrip", context), 105);
 }
 
+async function checkBackgroundTab() {
+  const socket = name => sockets.get("ws://localhost/" + name);
+  const oldInput = socket("input"), oldVideo = socket("video");
+  const show = hidden => {
+    context.document.hidden = hidden;
+    handlers.visibilitychange();
+  };
+  show(true);
+  show(false);
+  context.pauseMedia();
+  assert(context.canAct(), "a short tab switch interrupted the viewer");
+  handlers.paste({ clipboardData: { getData: () => "café" }, preventDefault: noop });
+  assert.equal(sent.splice(0).length, 1);
+  show(true);
+  context.pauseMedia();
+  assert.equal(oldInput.readyState, 1, "interrupted a paste before its acknowledgement");
+  oldInput.onmessage({ data: "typed" });
+  const pending = frame(536, 778, now * 1000);
+  context.pauseMedia();
+  assert(!context.canAct() && pending.closed && !redraw);
+  assert.equal(oldInput.readyState, 3);
+  assert.equal(oldVideo.readyState, 3);
+  await context.loadInfo();
+  context.watchVideo();
+  context.openInput();
+  assert.equal(oldVideo, socket("video"));
+  assert.equal(oldInput, socket("input"));
+  show(false);
+  assert.notEqual(oldVideo, socket("video"));
+  assert.notEqual(oldInput, socket("input"));
+  assert(!context.canAct(), "reused a stale picture on return");
+  const video = socket("video");
+  video.onmessage({ data: JSON.stringify({ codec: "avc1.42001f", through_us: now * 1000 }) });
+  const stale = frame(536, 778, now * 1000 - 1);
+  assert(stale.closed && !redraw);
+  frame(536, 778, now * 1000);
+  repaint();
+  assert(context.canAct() && !sent.length, "return replayed input");
+  decoder.decode = () => { throw Error("bad keyframe"); };
+  video.onmessage({ data: Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 1, 0, 7).buffer });
+  assert.equal(video.readyState, 3, "a synchronous decoder failure stranded the viewer");
+}
+
 async function checkBenchmark() {
   const source = readFileSync(join(__dirname, "../templates/viewer_benchmark.js"), "utf8");
   let time = 0;
@@ -327,6 +372,7 @@ async function check() {
   assert.equal(shape, 536 / 778);
   await checkRecovery(1500);
   await checkRecovery(108000);
+  await checkBackgroundTab();
   console.log("Viewer demo timings, typing, rotation, backlog, JPEG fallback, 1.5 s and 108 s recovery passed.");
 }
 

@@ -340,13 +340,13 @@ async function check() {
   assert(element("errors").hidden && !element("errors").textContent);
   const saved = Date.now() - 1500;
   const result = { asked: 2, state: "ok", seconds: 1.1, did: "built",
-    timings: { detection_ms: 99, compile_ms: 500, saved_at_ms: saved, launched_us: 45 } };
+    timings: { detection_ms: 99, delivery_wait_ms: 210, compile_ms: 500, saved_at_ms: saved, launched_us: 45 } };
   context.recordPaint(40);
   context.showBuild(result);
   assert(!element("build").title.includes("first frame"));
   context.recordPaint(50);
   context.showBuild(result);
-  assert.match(element("build").title, /File detection 99 ms\nCompilation 500 ms\nSave to first frame after launch \d+ ms/);
+  assert.match(element("build").title, /File detection 99 ms\nWait to send rebuild 210 ms\nCompilation 500 ms\nSave to first frame after launch \d+ ms/);
   assert.equal(element("build").textContent, "rebuilt in 1.1 s");
   const socket = sockets.get("ws://localhost/video");
   const configure = () => socket.onmessage({ data: JSON.stringify({ codec: "avc1.42001f" }) });

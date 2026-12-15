@@ -413,7 +413,8 @@
 
   function buildDetails(timing) {
     if (!timing) return "";
-    const stages = { detection_ms: "File detection", sync_ms: "Git sync", queue_ms: "Mac queue",
+    const stages = { detection_ms: "File detection", sync_ms: "Git sync",
+      delivery_wait_ms: "Wait to send rebuild", queue_ms: "Mac queue",
       fetch_ms: "Fetch", project_ms: "Project generation", compile_ms: "Compilation",
       install_ms: "Installation", launch_ms: "Relaunch" };
     const lines = Object.entries(stages).filter(([key]) => Number.isFinite(timing[key]))

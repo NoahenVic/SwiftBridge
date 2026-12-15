@@ -177,6 +177,9 @@ recovery and a save during a slow compile. `reconnect_to_frame_ms` measures
 from the first successful status reply to a recognizable demo frame.
 `restored_to_edit_ms` measures from restoring the test connection to
 observing the new color. The previous app can be visible in between.
+`delivery_wait_ms` measures local waiting after Git sync until sending
+the rebuild request accepted by the agent. This includes earlier failed
+attempts. A successful viewer status check can shorten the retry delay.
 
 These are local measurements. The fixture simulates the native helper,
 Xcode, installation, launch and the screen response. Hosted results also

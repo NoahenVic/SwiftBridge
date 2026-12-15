@@ -144,7 +144,7 @@
     assert(status.launches.join() === "blue,green,blue,red", "stale installation: " + status.launches);
     const report = structuredClone(snapshot());
     for (const edit of report.reloads)
-      for (const phase of ["sync_ms", "detection_ms", "fetch_ms", "compile_ms", "install_ms", "launch_ms"])
+      for (const phase of ["sync_ms", "detection_ms", "delivery_wait_ms", "fetch_ms", "compile_ms", "install_ms", "launch_ms"])
         assert(Number.isFinite(edit[phase]), "missing edit timing: " + phase);
     const rotations = report.responses.filter(action => action.kind === "rotation");
     assert(status.taps === 5 && report.responses.length === 5, "lost or duplicated a tap");

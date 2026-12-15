@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -82,6 +82,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "a0dd7bf1c41a19eb2a9e7e51386490baafcf02b61d9c97b6bd78da4b100e3f7e",
             "f40029ec2548f3eebbb26a0643992918fffe34db6293cf2f9522daba9204ddbd",
             "662014435c930df30d35e58a979f630a7fd4e9c578c5248d02e13451813dda62",
+            "397648923172da922d5f413317e1e2fbcb8df5289184add77f7e58bc40274e3c",
         ],
     ),
     (
@@ -979,7 +980,7 @@ fn follow(
         mut timings,
     } = change;
     timings["id"] = random_hex(12)?.into();
-    let body = serde_json::to_vec(&timings)?;
+    let synced_ms = timings["sync_ms"].as_u64().unwrap_or(0);
     // The Mac can be out of reach for a moment, and the change is already on
     // GitHub by now, so it is asked until it answers.
     let asked = Instant::now();
@@ -987,6 +988,13 @@ fn follow(
         if !going() {
             return Ok(None);
         }
+        // Include local queue and retry time before the request the Mac
+        // accepts. A lost reply still retries with the same id.
+        timings["delivery_wait_ms"] = (began.elapsed().as_millis() as u64)
+            .saturating_sub(synced_ms)
+            .into();
+        let body = serde_json::to_vec(&timings)?;
+        let seen = agent.info_generation();
         match agent.post("/reload", &body) {
             Ok(reply) if reply.status != AWAY => break reply,
             Err(err) if asked.elapsed() >= LOST_AFTER => return Err(err),
@@ -998,10 +1006,15 @@ fn follow(
                     return Ok(None);
                 }
                 doing("Waiting for the Mac to take your changes");
-                for _ in 0..8 {
-                    thread::sleep(Duration::from_millis(250));
+                for _ in 0..20 {
+                    thread::sleep(Duration::from_millis(100));
                     if !going() {
                         return Ok(None);
+                    }
+                    // A viewer has already received a healthy /info. No
+                    // extra network probe is necessary to resume delivery.
+                    if agent.info_generation() != seen {
+                        break;
                     }
                 }
             }
@@ -1024,9 +1037,11 @@ fn follow(
         if began.elapsed() > REBUILD_LIMIT {
             bail!("the rebuild did not finish");
         }
-        thread::sleep(Duration::from_millis(500));
-        if !going() {
-            return Ok(None);
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(100));
+            if !going() {
+                return Ok(None);
+            }
         }
         let Ok(reply) = agent.get("/info") else {
             continue;
@@ -1291,6 +1306,11 @@ fn tunnel_may_have_delivered(status: u16) -> bool {
 pub(crate) trait Ask {
     fn get(&self, path: &str) -> Result<Reply>;
     fn post(&self, path: &str, body: &[u8]) -> Result<Reply>;
+    /// The CLI's viewer and file watcher share one remote. Other clients
+    /// can retain the timed retry when they have no independent viewer.
+    fn info_generation(&self) -> usize {
+        0
+    }
 }
 
 impl Ask for Remote {
@@ -1301,6 +1321,10 @@ impl Ask for Remote {
     fn post(&self, path: &str, body: &[u8]) -> Result<Reply> {
         Remote::post(self, path, body)
     }
+
+    fn info_generation(&self) -> usize {
+        self.healthy_info.load(Ordering::Relaxed)
+    }
 }
 
 /// The agent on the runner, reached through the tunnel.
@@ -1309,6 +1333,7 @@ struct Remote {
     base: String,
     bearer: String,
     agent: ureq::Agent,
+    healthy_info: Arc<AtomicUsize>,
 }
 
 impl Remote {
@@ -1316,6 +1341,7 @@ impl Remote {
         Remote {
             base: base.to_string(),
             bearer: format!("Bearer {token}"),
+            healthy_info: Arc::new(AtomicUsize::new(0)),
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
                 .timeout(Duration::from_secs(25))
@@ -1328,7 +1354,11 @@ impl Remote {
         if path == "/info" {
             request = request.timeout(Duration::from_secs(8));
         }
-        Self::read(request.set("Authorization", &self.bearer).call())
+        let reply = Self::read(request.set("Authorization", &self.bearer).call())?;
+        if path == "/info" && reply.status == 200 {
+            self.healthy_info.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(reply)
     }
 
     fn post(&self, path: &str, body: &[u8]) -> Result<Reply> {
@@ -1893,6 +1923,52 @@ mod tests {
             app: None,
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn a_healthy_viewer_reply_wakes_the_same_pending_rebuild() {
+        use std::cell::{Cell, RefCell};
+        #[derive(Default)]
+        struct Returning {
+            replies: Cell<usize>,
+            requests: RefCell<Vec<Value>>,
+        }
+        impl Ask for Returning {
+            fn info_generation(&self) -> usize {
+                self.replies.get()
+            }
+
+            fn post(&self, path: &str, body: &[u8]) -> Result<Reply> {
+                assert_eq!(path, "/reload");
+                let mut requests = self.requests.borrow_mut();
+                requests.push(serde_json::from_slice(body)?);
+                if requests.len() == 1 {
+                    // A viewer succeeds just as our POST's reply is lost.
+                    self.replies.set(1);
+                    return Ok(answer(AWAY, "{}"));
+                }
+                Ok(answer(200, r#"{"build":1}"#))
+            }
+
+            fn get(&self, path: &str) -> Result<Reply> {
+                assert_eq!(path, "/info");
+                Ok(answer(200, r#"{"build":{"finished":1,"did":"built"}}"#))
+            }
+        }
+        let agent = Returning::default();
+        let mut checks = 0;
+        // A full timed retry takes 20 checks. Stop sooner, independent
+        // of how fast the machine running the test is.
+        let mut going = || {
+            checks += 1;
+            checks < 15
+        };
+        let result = follow(change("one"), &agent, &mut going, &|_| {}).unwrap();
+        assert!(result.unwrap().built);
+        let requests = agent.requests.into_inner();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["id"], requests[1]["id"]);
+        assert!(requests[1]["delivery_wait_ms"].as_u64().unwrap() >= 90);
     }
 
     #[test]

@@ -1736,7 +1736,7 @@ class Rebuild:
         key = request.get("id")
         if key is not None and (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{24}", key)):
             raise ValueError("invalid reload id")
-        latest = {name: request[name] for name in ("saved_at_ms", "detection_ms", "sync_ms")
+        latest = {name: request[name] for name in ("saved_at_ms", "detection_ms", "sync_ms", "delivery_wait_ms")
                   if type(request.get(name)) is int and 0 <= request[name] < 2**53}
         with self.lock:
             if key in self.recent:

@@ -2,6 +2,7 @@
 Run after cargo build --bin sb with python tests/launch_check.py.
 Use --upgrades to test generated projects from the local v0.2.0–v0.8.0 tags.
 """
+import itertools
 import json
 import os
 from pathlib import Path
@@ -133,9 +134,11 @@ def check_upgrades(base, sb, env):
         original = {name: subprocess.check_output(
             ["git", "show", f"refs/tags/{tag}:templates/{name}"], cwd=root, env=env)
             for name in names if name != "sim_runtime.py"}
-        old = {name: data.replace(b"\n", b"\r\n") if minor % 2 else data for name, data in original.items()}
-        for action in ("build", "sim", "duo", "custom-build", "custom-sim"):
-            app = base / f"{tag}-{action}"
+        windows = {name: data.replace(b"\n", b"\r\n") for name, data in original.items()}
+        variants = (("LF", original), ("CRLF België", windows))
+        cases = ("build", "sim", "duo", "custom-build", "custom-sim")
+        for (location, old), action in itertools.product(variants, cases):
+            app = base / f"{location}-{tag}-{action}"
             app.mkdir()
             subprocess.run(["git", "init", "-q", "-b", "main"], cwd=app, env=env, check=True)
             subprocess.run(["git", "remote", "add", "origin", "../local.git"], cwd=app, env=env, check=True)
@@ -166,7 +169,7 @@ def check_upgrades(base, sb, env):
             changed = [name for name, path in paths.items()
                        if (path.read_bytes() if path.exists() else None) != expected.get(name)]
             if changed or not result.returncode or reason not in result.stdout + result.stderr:
-                failures.append((tag, action, changed))
+                failures.append((tag, location, action, changed))
             assert (app / "swiftbridge.toml").read_bytes() == config
             checked += 1
     assert (base / "calls").read_text().splitlines() == ["upgrade auth status"] * checked

@@ -1054,7 +1054,9 @@ The binary is `target\release\swiftbridge.exe`. Rebuild to update this copy.
 To check compatibility with generated projects from v0.2.0 through v0.8.0,
 run `python -B tests/launch_check.py --upgrades target\release\sb.exe`
 with those Git tags available locally. This test uses temporary project
-folders, a stand-in for the GitHub CLI and local Git only.
+folders, a stand-in for the GitHub CLI and local Git only. It checks each
+release with both LF and CRLF line endings, including customized files
+and paths with spaces and accented characters.
 
 To package the two Windows programs after the release build, run this from
 PowerShell at the repository root:

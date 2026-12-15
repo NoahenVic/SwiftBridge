@@ -282,26 +282,33 @@ jobs:
           fi
 
       - name: Compile
+        env:
+          SIM_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           python3 .github/swiftbridge/sim_runtime.py compile-session
 
-      - name: Boot simulator
-        timeout-minutes: 5
+      # Start this shell before the cold boot. Avoid handing control back
+      # to Actions when the new simulator is busiest.
+      - name: Boot, install and launch
+        timeout-minutes: 10
         run: |
-          python3 .github/swiftbridge/sim_runtime.py session-boot
-
-      - name: Install and launch
-        timeout-minutes: 5
-        run: |
-          APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP" ]; then
-            echo "error: the build produced no .app bundle"
-            exit 1
+          BEGIN=$SECONDS
+          APP="${SIM_INITIAL_APP:-}"
+          BUNDLE_ID="${SIM_INITIAL_BUNDLE:-}"
+          if [ -z "$APP" ] || [ -z "$BUNDLE_ID" ] || [ ! -f "$APP/Info.plist" ]; then
+            APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
+            if [ -z "$APP" ]; then
+              echo "error: the build produced no .app bundle"
+              exit 1
+            fi
+            BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
           fi
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
-          python3 .github/swiftbridge/sim_runtime.py check-device
-          # Only a larger Mac that has already booted the selected device
-          # can request Device Hub early. Installation never depends on it.
+          PRODUCT_S=$(( SECONDS - BEGIN ))
+          START=$SECONDS
+          python3 .github/swiftbridge/sim_runtime.py session-boot
+          BOOT_CHECK_S=$(( SECONDS - START ))
+          # Only overlap Device Hub with installation on a Mac large
+          # enough to boot the selected device during compilation.
           EARLY=
           if [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] && [ -f "$RUNNER_TEMP/helper.done" ] && [ -x "$RUNNER_TEMP/sim_screen" ]; then
             python3 .github/swiftbridge/sim_runtime.py preopen-window "$RUNNER_TEMP/sim_screen" > "$RUNNER_TEMP/preopen.log" 2>&1 &
@@ -324,13 +331,21 @@ jobs:
           LAUNCH_S=$(( SECONDS - START ))
           trap - ERR
           echo "$LAUNCHED"
+          START=$SECONDS
           if [ -n "$EARLY" ]; then
             wait "$EARLY" || echo "Retrying window setup after launch"
             trap - EXIT
             cat "$RUNNER_TEMP/preopen.log" || true
           fi
+          WAIT_S=$(( SECONDS - START ))
+          TOTAL_S=$(( SECONDS - BEGIN ))
+          echo "Startup (s) product=$PRODUCT_S boot_and_check=$BOOT_CHECK_S install=$INSTALL_S launch=$LAUNCH_S window_wait=$WAIT_S shell=$TOTAL_S"
+          echo "SIM_PRODUCT_S=$PRODUCT_S" >> "$GITHUB_ENV"
+          echo "SIM_BOOT_CHECK_S=$BOOT_CHECK_S" >> "$GITHUB_ENV"
           echo "SIM_INSTALL_CMD_S=$INSTALL_S" >> "$GITHUB_ENV"
           echo "SIM_LAUNCH_CMD_S=$LAUNCH_S" >> "$GITHUB_ENV"
+          echo "SIM_WINDOW_WAIT_S=$WAIT_S" >> "$GITHUB_ENV"
+          echo "SIM_APP_SCRIPT_S=$TOTAL_S" >> "$GITHUB_ENV"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
           # "com.example.app: 12345": the number is the app's process.
           echo "APP_PID=${LAUNCHED##*: }" >> "$GITHUB_ENV"
@@ -498,10 +513,11 @@ jobs:
             echo "error: the agent beside the simulator did not start"
             exit 1
           fi
-          # Give the video a moment to start, so the first thing shown moves.
+          # A real window picture is usable while native video starts.
+          # The viewer switches to the stream when it decodes a frame.
           if [ "$SIM_NATIVE" = true ] && [ "$SCREEN_ROUTE" = window ]; then
             for attempt in $(seq 1 46); do
-              grep -q "video is live" "$RUNNER_TEMP/agent.log" && exit 0
+              grep -qE "video is live|window picture is ready" "$RUNNER_TEMP/agent.log" && exit 0
               [ -f "$RUNNER_TEMP/ffmpeg.request" ] && break
               sleep 1
             done

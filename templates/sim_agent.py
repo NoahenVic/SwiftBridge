@@ -101,7 +101,8 @@ STARTUP = {
     "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
 }
 for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s",
-            "install_cmd_s", "launch_cmd_s", "window_prep_ms"):
+            "product_s", "boot_check_s", "device_check_ms", "install_cmd_s",
+            "launch_cmd_s", "display_prep_ms", "window_prep_ms", "window_wait_s", "app_script_s"):
     value = os.environ.get("SIM_" + key.upper(), "")
     if re.fullmatch(r"\d{1,9}", value):
         STARTUP[key] = int(value)
@@ -404,6 +405,8 @@ class Video:
                 if not codec:
                     return
                 if not self.codec:
+                    if not self.number and self is VIDEO:
+                        STARTUP["first_video_ms"] = microseconds // 1000
                     log("video is live")
                 self.codec = codec
                 self.group.clear()
@@ -980,6 +983,7 @@ class Window:
 
     def start(self):
         self.look()
+        STARTUP["agent_window_ms"] = VIDEO.clock_us() // 1000
 
     def run(self):
         if self.native:
@@ -988,6 +992,23 @@ class Window:
             self.start_input()
         threading.Thread(target=self.record_forever, daemon=True).start()
         threading.Thread(target=self.take_pictures, daemon=True).start()
+        if self.native and SESSION_ENDS_FILE and not SETTLE:
+            threading.Thread(target=self.first_picture, daemon=True).start()
+
+    def first_picture(self):
+        """One on-demand picture can make the window usable while H.264 starts."""
+        with VIDEO.changed:
+            if VIDEO.changed.wait_for(lambda: VIDEO.codec is not None, timeout=3):
+                return
+        if not self.native or not self.id or os.path.exists(STOP_FILE):
+            return
+        frame = FRAMES.after(0, 16)
+        if not frame or not self.native or VIDEO.codec is not None:
+            return
+        _, kind, data = frame
+        if kind == "image/jpeg" and data and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
+            STARTUP["first_jpeg_ms"] = VIDEO.clock_us() // 1000
+            log("window picture is ready")
 
     # Seeing
 
@@ -2325,7 +2346,7 @@ class Handler(BaseHTTPRequestHandler):
                     # GitHub hands out Macs with three cores and with five,
                     # and big animations are only smooth on the larger.
                     "cores": os.cpu_count() or 0,
-                    "runner": STARTUP,
+                    "runner": STARTUP.copy(),
                     "seconds_left": max(0, int(session_ends() - time.time())),
                     "video": VIDEO.codec is not None,
                     "video_frames": VIDEO.number,

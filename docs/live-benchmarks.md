@@ -31,8 +31,8 @@ sb sim --benchmark --device "iPhone Duo"
 
 Keep the viewer in the foreground with video enabled. Use **Save timings**
 before ending the session to download a local JSON report. Benchmark mode
-samples a 40 × 40 grid on painted video frames. Samples are discarded
-immediately. The report contains timings, counts, demo colors and poses,
+samples a 40 × 40 grid on initial still images and painted video frames,
+then discards the samples. The report contains timings, counts, demo colors and poses,
 device and connection information. It excludes images, text input, pointer
 coordinates and session addresses. Ordinary sessions skip the pixel check.
 
@@ -46,12 +46,18 @@ coordinates and session addresses. Ordinary sessions skip the pixel check.
    appear as `runner.helper_s` and `runner.tunnel_s` when available.
    `tools_s` covers the separate foreground setup steps. A zero there
    can mean that the workflow started the tools in the background.
-   The job's `install_s` includes the install and launch commands.
-   The runner reports each separately in whole seconds as
-   `runner.install_cmd_s` and `runner.launch_cmd_s`. On Macs with at
-   least five cores and a ready window helper, Device Hub can start
-   opening during installation. `runner.window_prep_ms` covers the
-   background request. The workflow verifies the window after launch.
+   The job's `boot_install_s` covers the combined workflow step. Compare
+   it with `runner.app_script_s` to estimate time outside the script.
+   The runner records product lookup, boot and verification together,
+   installation, launch and any remaining wait for Device Hub in
+   `product_s`, `boot_check_s`, `install_cmd_s`, `launch_cmd_s` and
+   `window_wait_s`. `device_check_ms` is part of `boot_check_s`. When
+   `parallel` is true, the actual boot runs during compilation.
+   On small GitHub-hosted Macs, `runner.display_prep_ms` records display
+   setup before boot if the native helper was ready. With at least five
+   cores, a ready helper can request Device Hub during installation.
+   `runner.window_prep_ms` covers the background request. The workflow
+   verifies the window after launch.
    These overlapping durations should not be added together.
 2. **Motion.** Leave the moving dot visible for at least 30 seconds. Use
    the active one-second samples in `video` to report sustained fps, dips,
@@ -166,6 +172,53 @@ Small runners can spend up to 20 seconds of their existing helper wait
 before boot. Measure this scheduling change and a cache hit separately
 on a Mac before attributing any improvement to either.
 
+## Cold start on 15 December 2026
+
+The same demo on a fresh three-core Mac with Xcode 27.1, iPhone 18 Pro
+and iOS 27.2 took **479.9 seconds** from command to first visible tap
+response at `0dbb289`. The queue took four seconds. The helper compiled
+in the background for 43 seconds, including 16 seconds spent waiting for
+it after the 20.4-second app build. Simulator boot took 94.8 seconds.
+
+The old `install_s` step lasted 241 seconds. The install command took
+166 seconds and the launch command took five. The runner logged the
+start and end of the command listing 58 seconds apart, before printing
+the app's process ID. The log does not identify the cause of the delay.
+The window step took another 40 seconds and the agent step took 30.
+
+A second trial used the same device, OS, Xcode and core count, with a
+cached helper. It combined boot, installation and launch in one shell
+and tried to open Device Hub during installation. **No tap was recorded.**
+The test was cancelled while WebDriverAgent was compiling. The last
+test step stopped 779 seconds after the command. GitHub recorded 930
+seconds for the job including runner cleanup.
+
+| Phase | First trial | Second trial |
+| --- | ---: | ---: |
+| App compilation | 20.4 s | 31.1 s |
+| Simulator boot command | 94.8 s | 103.5 s |
+| App install command | 166 s | 189 s |
+| App launch command | 5 s | 56 s |
+| Boot through launch, GitHub steps | 339 s | 382 s |
+| Window step | 40 s | 86 s |
+| Command to visible tap response | 479.9 s | Incomplete |
+
+The second trial spent 381 seconds inside the combined shell. Boot and
+verification accounted for 132 seconds, including 23.8 seconds in a
+device check that timed out. The permission check for the early window
+attempt also timed out. After launch the helper found no matching window
+within 45 seconds. The session never reached video or JPEG capture.
+Neither trial met 90 seconds, even for simulator boot alone. These two
+runs cannot isolate the effect of scheduling or caching.
+
+After this trial, SwiftBridge began preparing the display before boot
+on small hosted Macs with a ready helper. It opens Device Hub after
+launch on these Macs. The verification budget includes process startup. Starting
+and reaping a process can still take longer than the budget. If the check
+takes at least five seconds, Device Hub gets up to 90 seconds to appear
+before the workflow tries WebDriverAgent. These changes have only been
+tested locally. A new hosted measurement is needed to assess them.
+
 ## Reading the frame timings
 
 The report matches a browser frame to its H.264 timestamp on the Mac.
@@ -179,8 +232,12 @@ component is part of the end-to-end delay. Avoid adding overlapping times.
 
 When ffmpeg provides fallback video or the matching frame has aged out of
 the last 512 samples, the Mac breakdown can be missing. Click-to-paint
-still works on H.264. A JPEG-only browser cannot measure the demo. Count a
-gap before a new keyframe in `missed_before_browser` separately from
+still works on H.264. The benchmark can also time the first tap on an
+initial still image. `startup.first_app_format` and
+`startup.first_response_format` identify what the viewer displayed.
+JPEGs and PNGs have no video packet timing and are excluded from video
+frame counts and fps. Count a gap before a new keyframe in
+`missed_before_browser` separately from
 `received_without_paint`. The latter includes dependency frames decoded
 to recover the current picture.
 

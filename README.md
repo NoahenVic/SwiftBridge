@@ -707,23 +707,28 @@ smaller one a simulator that has just started can keep every core busy with
 background work. Big animations, such as going to the home screen or
 opening Control Center, can drop to a few pictures a second.
 
-A session is built to hold up on the smaller Mac. It opens only once the video
-can start, so the first thing you see moves. A rebuild runs at low priority,
-taking what drawing and recording the screen leave over.
+In an ordinary window session, if native video takes more than three
+seconds to start, the Mac tries one picture of the simulator window.
+You can interact once the viewer has a picture and the session details.
+The viewer switches to video when it decodes a frame.
+A rebuild runs at low priority so the Mac can keep drawing the screen.
 
 On runners with five or more cores the first build shares the Mac with
 simulator boot. Smaller runners finish compilation first. The same
 three-minute boot deadline applies in both cases. If either task fails,
 SwiftBridge stops waiting for the other. The runner reuses the window
 helper when its source, Xcode, runner image and architecture match and
-the helper passes its permission check.
+the helper passes its permission check. Boot and installation share a
+workflow step. A small GitHub-hosted Mac with a ready helper can prepare
+the display before boot. It opens the device window after launch.
+Macs with five or more cores can request Device Hub during installation.
 
 On macOS 14 and later the workflow prepares the tunnel and window helper
 in the background. The normal window route can start without Homebrew.
 On a small Mac, a cold helper build gets up to 20 seconds of its existing
 wait before simulator boot if it is still running after the app compiles.
 The viewer reports the time those background tasks took separately
-from the steps the workflow waited for. See the [cold start measurements](docs/live-benchmarks.md#cold-starts-on-14-december-2026).
+from the steps the workflow waited for. See the [cold start measurements](docs/live-benchmarks.md#cold-start-on-15-december-2026).
 
 Hover over the device name to see the Xcode version, core count, cache
 use, runner wait and startup timings. Overlapping stages count toward

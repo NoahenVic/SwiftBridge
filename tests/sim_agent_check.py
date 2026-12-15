@@ -23,10 +23,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
 spec = importlib.util.spec_from_file_location("sim_agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)
 with patch.dict(os.environ, SIM_INSTALL_CMD_S="0", SIM_LAUNCH_CMD_S="13", SIM_WINDOW_PREP_MS="975",
+                SIM_PRODUCT_S="1", SIM_BOOT_CHECK_S="2", SIM_DEVICE_CHECK_MS="43",
+                SIM_WINDOW_WAIT_S="0", SIM_APP_SCRIPT_S="16", SIM_DISPLAY_PREP_MS="127",
                 SIM_TUNNEL_S="unknown"):
     spec.loader.exec_module(agent)
 assert agent.STARTUP["install_cmd_s"] == 0 and agent.STARTUP["launch_cmd_s"] == 13
 assert agent.STARTUP["window_prep_ms"] == 975 and "tunnel_s" not in agent.STARTUP
+assert agent.STARTUP["display_prep_ms"] == 127
+assert [agent.STARTUP[k] for k in ("product_s", "boot_check_s", "device_check_ms",
+                                  "window_wait_s", "app_script_s")] == [1, 2, 43, 0, 16]
 
 
 def check_typing():
@@ -291,6 +296,44 @@ def check_resize_gap():
 
 
 check_resize_gap()
+
+
+def check_first_picture():
+    window = agent.Window()
+    window.native, window.id = True, 44
+    with patch.object(agent, "STARTUP", {}), patch.object(agent, "VIDEO", agent.Video()), \
+            patch.object(agent, "FRAMES") as pictures, patch.object(agent, "log") as log, \
+            patch.object(agent.os.path, "exists", return_value=False):
+        # A normal cold start should pay for at most one extra capture.
+        with patch.object(agent.VIDEO.changed, "wait_for", return_value=False) as wait:
+            pictures.after.return_value = (1, "image/jpeg", b"\xff\xd8\xfftest\xff\xd9")
+            window.first_picture()
+            assert wait.call_args.kwargs["timeout"] == 3
+            pictures.after.assert_called_once_with(0, 16)
+            log.assert_called_once_with("window picture is ready")
+            assert agent.STARTUP["first_jpeg_ms"] >= 0
+            log.reset_mock()
+            for frame in [None, (1, "image/jpeg", b"\xff\xd8\xffcut short"), (1, "image/png", b"stuff")]:
+                pictures.after.return_value = frame
+                window.first_picture()
+                log.assert_not_called()
+        # A real keyframe can still follow the initial JPEG. Starting
+        # with video available should skip the extra capture entirely.
+        agent.VIDEO.publish(key)
+        assert agent.STARTUP["first_video_ms"] >= agent.STARTUP["first_jpeg_ms"]
+        pictures.after.reset_mock()
+        window.first_picture()
+        pictures.after.assert_not_called()
+    for native, settle, expected in [(True, False, True), (True, True, False), (False, False, False)]:
+        window.native = native
+        with patch.object(agent, "SESSION_ENDS_FILE", "session.ends"), patch.object(agent, "SETTLE", settle), \
+                patch.object(window, "start_input"), patch.object(agent.threading, "Thread") as thread:
+            window.run()
+            targets = [call.kwargs["target"] for call in thread.call_args_list]
+            assert (window.first_picture in targets) == expected
+
+
+check_first_picture()
 
 for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
     assert agent.window_profile(model, 3) == (30, 896)

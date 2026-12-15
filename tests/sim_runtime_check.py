@@ -1,6 +1,7 @@
 """Offline checks for the simulator steps shared by builds and live sessions."""
 import json
 import os
+import plistlib
 import queue
 import struct
 from pathlib import Path
@@ -275,7 +276,8 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(runtime, "command") as run:
             runtime.boot("ABC")
             run.assert_called_once_with(["xcrun", "simctl", "bootstatus", "ABC", "-b"], 180)
-        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("simctl", 180)):
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("simctl", 180)), \
+                patch.object(runtime, "check_device"):
             with self.assertRaisesRegex(runtime.SimulatorError, "bootstatus timed out after 180"):
                 runtime.boot("ABC")
         with patch.object(runtime, "inventory", return_value=[(device("iPhone", state="Shutdown"), "iOS 27.2")]):
@@ -320,6 +322,30 @@ class RuntimeTests(unittest.TestCase):
                 runtime.main("check-device")
                 self.assertEqual(run.call_count, 2)
 
+    def test_verification_deducts_spawn_time_and_reaps_only_its_own_probe(self):
+        key = IOS + "27-3"
+        data = json.dumps({"runtimes": [{"identifier": key, "isAvailable": True}],
+                           "devices": {key: [device("iPhone")]}})
+        for elapsed, exited in [(4.75, False), (23.8, False), (23.8, True)]:
+            with self.subTest(elapsed=elapsed, exited=exited), \
+                    patch.object(subprocess, "Popen") as start, \
+                    patch.object(runtime.time, "monotonic", side_effect=[100, 100 + elapsed]):
+                process = start.return_value.__enter__.return_value
+                process.poll.return_value = 0 if exited else None
+                process.returncode = 0
+                process.communicate.return_value = (data, "")
+                if elapsed > 5 and not exited:
+                    with self.assertRaisesRegex(runtime.SimulatorError, "timed out after 5"):
+                        runtime.check_device("ABC", timeout=5)
+                    process.kill.assert_called_once()
+                    process.communicate.assert_called_once_with()
+                else:
+                    runtime.check_device("ABC", timeout=5)
+                    process.kill.assert_not_called()
+                    process.communicate.assert_called_once_with(timeout=None if exited else 0.25)
+                start.assert_called_once()
+                self.assertEqual(start.call_args.args[0], ["xcrun", "simctl", "list", "-j"])
+
     def test_only_large_macs_boot_alongside_compilation_and_never_twice(self):
         for cores in (None, 3, 4, 5, 16):
             parallel = (cores or 0) >= 5
@@ -352,14 +378,55 @@ class RuntimeTests(unittest.TestCase):
                     patch.object(runtime.os, "cpu_count", return_value=cores), \
                     patch.object(runtime, "boot", side_effect=boot) as started, \
                     patch.object(runtime, "finish_helper") as helper, \
+                    patch.object(runtime, "prepare_before_boot") as display, \
                     patch.object(runtime, "run_build", side_effect=compile_app):
                 runtime.compile_session()
                 self.assertEqual(helper.call_count, int(not parallel))
+                self.assertEqual(display.call_count, int(not parallel))
                 self.assertEqual(boot_started.is_set(), parallel)
-                runtime.session_boot()
+                with patch.object(runtime, "verify_device") as verify:
+                    runtime.session_boot()
+                    verify.assert_called_once_with("ABC")
                 started.assert_called_once()
                 self.assertIn("SIM_COMPILE_MS", os.environ)
                 self.assertEqual(os.environ["SIM_BOOT_MS"], "3210")
+                self.assertIn("SIM_DEVICE_CHECK_MS", os.environ)
+
+    def test_session_install_requires_successful_boot_and_device_check(self):
+        with patch.dict(os.environ, SIM_BOOTED="other", SIM_UDID="ABC"), \
+                patch.object(runtime, "boot", side_effect=runtime.SimulatorError("boot timed out")) as boot, \
+                patch.object(runtime, "verify_device", side_effect=runtime.DeviceLost("gone")) as verify, \
+                patch.object(runtime, "export"):
+            with self.assertRaisesRegex(runtime.SimulatorError, "timed out"):
+                runtime.session_boot()
+            verify.assert_not_called()
+            boot.side_effect = None
+            boot.return_value = 1200
+            with self.assertRaisesRegex(runtime.DeviceLost, "gone"):
+                runtime.session_boot()
+            verify.assert_called_once_with("ABC")
+
+    def test_initial_product_needs_one_readable_app_and_never_exports_invalid_fields(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(runtime, "export") as export:
+            app = Path(work) / "Our Demo.app"
+            app.mkdir()
+            info = app / "Info.plist"
+            with patch.object(Path, "glob", return_value=[app]):
+                runtime.initial_product()
+                for bad in (b"not a plist", b"<?xml version='1.0'?><plist>", plistlib.dumps([]),
+                            plistlib.dumps({"CFBundleIdentifier": "demo\nanother=value"})):
+                    info.write_bytes(bad)
+                    runtime.initial_product()
+                export.assert_not_called()
+                for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+                    info.write_bytes(plistlib.dumps({"CFBundleIdentifier": "be.example.Demo"}, fmt=fmt))
+                    runtime.initial_product()
+                    export.assert_called_once_with(SIM_INITIAL_APP=app.as_posix(),
+                                                   SIM_INITIAL_BUNDLE="be.example.Demo")
+                    export.reset_mock()
+            with patch.object(Path, "glob", return_value=[app, app]):
+                runtime.initial_product()
+                export.assert_not_called()
 
     def test_helper_wait_moves_only_unused_time_and_skips_a_cache_hit(self):
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, RUNNER_TEMP=work, SIM_HELPER="cached"), \
@@ -442,6 +509,7 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(subprocess, "Popen") as start, \
                 patch.object(runtime.time, "monotonic", side_effect=[100, 100, 279.8, 280]):
             process = start.return_value.__enter__.return_value
+            process.poll.return_value = None
             process.communicate.side_effect = [subprocess.TimeoutExpired("simctl", 1),
                                                subprocess.TimeoutExpired("simctl", .2), ("", "")]
             with self.assertRaisesRegex(runtime.SimulatorError, "bootstatus timed out after 180"):
@@ -474,7 +542,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("$(date +%s) + MINUTES * 60", after)
 
     def test_early_window_requires_parallel_boot_device_hub_and_the_same_device(self):
-        for cores, booted, kind in [(3, "ABC", "hub"), (None, "ABC", "hub"),
+        for cores, booted, kind in [(3, "ABC", "hub"), (4, "ABC", "hub"), (None, "ABC", "hub"),
                                     (5, "", "hub"), (6, "DEF", "hub"), (6, "ABC", "simulator")]:
             with self.subTest(cores=cores, booted=booted, kind=kind), \
                     patch.dict(os.environ, SIM_BOOTED=booted), patch.object(os, "cpu_count", return_value=cores), \
@@ -483,6 +551,58 @@ class RuntimeTests(unittest.TestCase):
                 runtime.preopen_window("helper", "ABC")
                 run.assert_not_called()
                 export.assert_not_called()
+
+    def test_sequential_boot_prepares_only_the_display_and_retries_failed_checks(self):
+        with tempfile.TemporaryDirectory() as work, \
+                patch.dict(os.environ, RUNNER_TEMP=work, SIM_NATIVE="true", SIM_RUNNER_ENVIRONMENT="github-hosted",
+                           SIM_DISPLAY_READY="", SIM_WINDOW_REQUESTED=""), \
+                patch.object(runtime, "export", side_effect=os.environ.update), \
+                patch.object(runtime, "prepare_display") as display, patch.object(runtime, "window") as open_window:
+            helper = Path(work) / "sim_screen"
+            helper.touch(mode=0o755)
+            runtime.prepare_before_boot("ABC")
+            (Path(work) / "helper.done").touch()
+            with patch.dict(os.environ, SIM_RUNNER_ENVIRONMENT="self-hosted"):
+                runtime.prepare_before_boot("ABC")
+            with patch.dict(os.environ, SIM_NATIVE="false"):
+                runtime.prepare_before_boot("ABC")
+            display.assert_not_called()
+            display.side_effect = runtime.SimulatorError("permission check timed out")
+            runtime.prepare_before_boot("ABC")
+            display.assert_called_once_with(str(helper))
+            open_window.assert_not_called()
+            self.assertFalse(os.environ["SIM_DISPLAY_READY"])
+            display.side_effect = None
+            runtime.session_window(str(helper), "ABC")
+            self.assertEqual(display.call_count, 2)
+            display.reset_mock()
+            open_window.reset_mock()
+            runtime.prepare_before_boot("ABC")
+            open_window.assert_not_called()
+            self.assertEqual(os.environ["SIM_DISPLAY_READY"], "ABC")
+            self.assertTrue(os.environ["SIM_DISPLAY_PREP_MS"].isdigit())
+            runtime.session_window(str(helper), "ABC")
+            display.assert_called_once_with(str(helper))
+            open_window.assert_called_once_with(str(helper), "ABC")
+            runtime.session_window(str(helper), "XYZ")
+            self.assertEqual(display.call_count, 2)
+
+    def test_slow_device_check_allows_a_late_window_without_relaxing_normal_starts(self):
+        for elapsed, slow in [("", False), ("unknown", False), ("4999", False), ("5000", True), ("23821", True)]:
+            with self.subTest(ms=elapsed), patch.dict(os.environ, SIM_DEVICE_CHECK_MS=elapsed), \
+                    patch.object(runtime, "selected_host", return_value=("hub", ["open"])), \
+                    patch.object(runtime.time, "monotonic", side_effect=[0, 0, 46]), \
+                    patch.object(runtime.time, "sleep"), patch.object(runtime, "export") as export, \
+                    patch.object(runtime, "command", side_effect=[
+                        "", runtime.SimulatorError("still starting"), "1 0 0 400 780 1600 1200"]) as run:
+                if slow:
+                    runtime.window("helper", "ABC")
+                    export.assert_called_once_with(SCREEN_HOST="hub")
+                else:
+                    with self.assertRaisesRegex(runtime.SimulatorError, "still starting"):
+                        runtime.window("helper", "ABC")
+                    export.assert_not_called()
+                self.assertEqual(run.call_args_list[1].args[1], 15 if slow else 5)
 
     def test_verify_early_device_hub_after_launch_before_selecting_it(self):
         launch = ["open", "-a", "DeviceHub.app", "devices://device/open?id=ABC"]

@@ -18,37 +18,42 @@ class DeviceLost(SimulatorError):
     """A readable inventory shows that the selected simulator is gone or stopped."""
 
 
-def cancellable_wait(args, timeout, cancelled, **kwargs):
-    """Wait for one bootstatus process alongside compilation. Stop only
-    this wait if the build fails, without shutting down another device."""
+def deadline_wait(args, timeout, cancelled, **kwargs):
+    """Include process startup in the wait budget. A busy runner can
+    spend seconds just starting xcrun. Always reap our own child."""
     from concurrent.futures import CancelledError
 
     deadline = time.monotonic() + timeout
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace", **kwargs) as process:
-        while not cancelled.is_set():
+        while cancelled is None or not cancelled.is_set():
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 and process.poll() is None:
                 break
             try:
-                out, err = process.communicate(timeout=min(remaining, 1))
+                # Only the boot alongside compilation needs cancellation polls.
+                interval = remaining if cancelled is None else min(remaining, 1)
+                if remaining <= 0:
+                    interval = None  # The child exited while we were being scheduled.
+                out, err = process.communicate(timeout=interval)
                 return subprocess.CompletedProcess(args, process.returncode, out, err)
             except subprocess.TimeoutExpired:
-                pass  # The same process and deadline continue.
+                if cancelled is None:
+                    break
         process.kill()
         process.communicate()
-        if cancelled.is_set():
+        if cancelled is not None and cancelled.is_set():
             raise CancelledError()
         raise subprocess.TimeoutExpired(args, timeout)
 
 
-def command(args, timeout, *, cancelled=None, report=False, **kwargs):
+def command(args, timeout, *, cancelled=None, include_spawn=False, report=False, **kwargs):
     try:
-        if cancelled is None:
+        if cancelled is None and not include_spawn:
             result = subprocess.run(args, text=True, errors="replace", capture_output=True,
                                     timeout=timeout, **kwargs)
         else:
-            result = cancellable_wait(args, timeout, cancelled, **kwargs)
+            result = deadline_wait(args, timeout, cancelled, **kwargs)
     except subprocess.TimeoutExpired as exc:
         raise SimulatorError(f"{' '.join(args[:3])} timed out after {timeout} seconds") from exc
     except OSError as exc:
@@ -63,7 +68,7 @@ def command(args, timeout, *, cancelled=None, report=False, **kwargs):
 
 def inventory(timeout=60, *, verifying=False):
     try:
-        data = json.loads(command(["xcrun", "simctl", "list", "-j"], timeout))
+        data = json.loads(command(["xcrun", "simctl", "list", "-j"], timeout, include_spawn=verifying))
     except ValueError as exc:
         raise SimulatorError("simctl returned an unreadable device list") from exc
     if not (isinstance(data, dict) and isinstance(data.get("runtimes"), list)
@@ -237,6 +242,27 @@ def finish_helper():
         print(f"Waited {waited} s for the window helper before boot.", flush=True)
 
 
+def initial_product():
+    """Read an unambiguous product while Python and the build files are warm."""
+    import plistlib
+    from xml.parsers.expat import ExpatError
+
+    folder = Path("build/Build/Products/Debug-iphonesimulator")
+    try:
+        apps = [path for path in folder.glob("*.app") if path.is_dir()]
+        if len(apps) != 1:
+            return
+        app = apps[0]
+        with (app / "Info.plist").open("rb") as file:
+            info = plistlib.load(file)
+        bundle = info.get("CFBundleIdentifier") if isinstance(info, dict) else None
+    except (OSError, ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
+        # Older project formats still have the workflow's PlistBuddy path.
+        return
+    if isinstance(bundle, str) and bundle and bundle.isprintable() and str(app).isprintable():
+        export(SIM_INITIAL_APP=app.as_posix(), SIM_INITIAL_BUNDLE=bundle)
+
+
 def compile_session():
     """On small Macs even one build job competing with a cold boot can
     stall for minutes. Reserve parallel startup for larger runners.
@@ -269,22 +295,31 @@ def compile_session():
             cancelled.set()
             raise SystemExit(status)
         export(SIM_COMPILE_MS=str(elapsed))
+        initial_product()
         if booting:
             milliseconds = booting.result()
             export(SIM_BOOTED=udid, SIM_BOOT_MS=str(milliseconds))
             print(f"Parallel simulator boot took {milliseconds} ms.", flush=True)
         else:
             finish_helper()
+            prepare_before_boot(udid)
 
 
 def session_boot():
     udid = os.environ["SIM_UDID"]
     if os.environ.get("SIM_BOOTED") == udid:
         print("The simulator finished booting alongside the build.")
-        return
-    milliseconds = boot(udid)
-    export(SIM_BOOT_MS=str(milliseconds))
-    print(f"Simulator boot took {milliseconds} ms.", flush=True)
+    else:
+        milliseconds = boot(udid)
+        export(SIM_BOOT_MS=str(milliseconds))
+        print(f"Simulator boot took {milliseconds} ms.", flush=True)
+    # Keep the pre-install check in this process. Starting a new step
+    # immediately after a cold boot can take a minute on a small Mac.
+    began = time.monotonic()
+    verify_device(udid)
+    elapsed = round((time.monotonic() - began) * 1000)
+    export(SIM_DEVICE_CHECK_MS=str(elapsed))
+    print(f"Simulator state check took {elapsed} ms.", flush=True)
 
 
 def host(developer, udid):
@@ -321,6 +356,26 @@ def prepare_display(helper):
             print(f"Leaving the runner's display settings unchanged ({error}).")
 
 
+def prepare_before_boot(udid):
+    """On a small hosted Mac, do display setup before the simulator is busy.
+    Never wait for the helper here or open a device before launch."""
+    if os.environ.get("SIM_NATIVE") != "true" or os.environ.get("SIM_RUNNER_ENVIRONMENT") != "github-hosted":
+        return
+    folder = Path(os.environ["RUNNER_TEMP"])
+    helper = folder / "sim_screen"
+    if not (folder / "helper.done").is_file() or not os.access(helper, os.X_OK):
+        return
+    began = time.monotonic()
+    try:
+        prepare_display(str(helper))
+    except SimulatorError as error:
+        print(f"Will retry display setup after launch ({error}).")
+        return
+    elapsed = round((time.monotonic() - began) * 1000)
+    export(SIM_DISPLAY_READY=udid, SIM_DISPLAY_PREP_MS=str(elapsed))
+    print(f"Prepared the display before boot in {elapsed} ms.", flush=True)
+
+
 def preopen_window(helper, udid):
     """Only request the compact window. Check it after the app launches."""
     if os.environ.get("SIM_BOOTED") != udid or (os.cpu_count() or 0) < 5:
@@ -346,7 +401,8 @@ def session_window(helper, udid):
             export(SCREEN_HOST="hub")
             print(f"Using Device Hub ({bounds})")
             return
-    prepare_display(helper)
+    if os.environ.get("SIM_DISPLAY_READY") != udid:
+        prepare_display(helper)
     window(helper, udid)
 
 
@@ -355,11 +411,18 @@ def window(helper, udid):
     env = dict(os.environ, SCREEN_HOST=kind)
     # Device Hub only opens the device's compact window after boot completes.
     command(launch, 15)
-    deadline = time.monotonic() + (45 if kind == "hub" else 90)
+    # When even a short inventory check ran out of time, spawning the
+    # window probe can take longer than five seconds. Give Device Hub the
+    # same budget as Simulator.app before falling back to a second build.
+    check_ms = os.environ.get("SIM_DEVICE_CHECK_MS", "")
+    busy = kind == "hub" and bool(re.fullmatch(r"[0-9]{1,9}", check_ms)) and int(check_ms) >= 5000
+    deadline = time.monotonic() + (45 if kind == "hub" and not busy else 90)
+    last_error = None
     while time.monotonic() < deadline:
         try:
-            bounds = command([helper, "window"], 5, env=env)
-        except SimulatorError:
+            bounds = command([helper, "window"], 15 if busy else 5, env=env)
+        except SimulatorError as error:
+            last_error = error
             time.sleep(1)
             continue
         if kind == "simulator":
@@ -376,7 +439,8 @@ def window(helper, udid):
         print(f"Using {'Device Hub' if kind == 'hub' else 'Simulator.app'} ({bounds})")
         export(SCREEN_HOST=kind)
         return
-    raise SimulatorError("no matching device window appeared before the timeout")
+    detail = f" ({last_error})" if last_error else ""
+    raise SimulatorError(f"no matching device window appeared before the timeout{detail}")
 
 
 def alive(pid):

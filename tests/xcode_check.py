@@ -342,6 +342,7 @@ def check(work):
                       TEAM="TEAM000001", CONFIGURATION="Debug", DEVICE=DEVICE, VERSION="1.0.0")
     demo()
     run("publish.yml", "Check the iOS SDK")
+    run("sim.yml", "Look up the runner")
     run("sim.yml", "Generate Xcode project")
     run("workflow.yml", "Pick a simulator")
     if DEVICE:
@@ -350,8 +351,7 @@ def check(work):
                    check=True, timeout=180)
     Path("helper.done").touch()
     run("sim.yml", "Compile", 600)
-    run("sim.yml", "Boot simulator")
-    run("sim.yml", "Install and launch", 300)
+    run("sim.yml", "Boot, install and launch", 600)
     os.environ["APP_PATH"] = str(next(Path("build/Build/Products/Debug-iphonesimulator").glob("*.app")))
     os.environ["BOTH_DISPLAYS"] = "true" if DEVICE == "iPhone Duo" else "false"
     run("workflow.yml", "Capture screenshot", 300)

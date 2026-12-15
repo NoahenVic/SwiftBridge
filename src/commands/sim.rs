@@ -64,6 +64,8 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "cb55901226cf8e2a2a285db6a47b6c463bb98f6b016338d28acfa846c4d013a3",
             "67f3a3c36523dfa74a5978c52a2a961725a12ebaa0ad8c167d4ba2660c581718",
             "a81ffca08d71841544299fbfb6b845c98d93f4c586b7427cc309bbb62d59dd49",
+            "c1955f31833c6ea98a14ec341c25e714035cfab63a73593f81fe13296c838676",
+            "ef73c8b214fd1547ba280b3a519df89adc72da4d2b9cdcb24e58ce44402290e6",
         ],
     ),
     (
@@ -94,6 +96,8 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "33ffe417f4c2c9884aa7a9bcf05efea383e3ee2b52b1b8853be69c9d8376ad8f",
             "7364781f9060fade724935669729f904de42b2cd970a5f6f02b2bfc99ec6eb40",
             "2a06a8f8d55b393dffa570631dd6d09cd74550d2e098676fd753c1a1c7a160a2",
+            "6fd4cbe086ec93766b376e9fa04709d8ec4e230dd5db26cb5a0099fffef90ac6",
+            "91253b53f3a5ce9bf41fc2ff3ad729507b91c8967e74659c22355ffda7caae85",
         ],
     ),
     (
@@ -638,6 +642,7 @@ fn startup_times(run: &Run, job: &Value, started: SystemTime) -> Value {
             | "Install the session's tools"
             | "Restore the window helper" => "tools_s",
             "Generate Xcode project" | "Pick a simulator" => "prepare_s",
+            "Boot, install and launch" => "boot_install_s",
             "Install and launch" => "install_s",
             "Open the Simulator window" | "Start remote control" => "controls_s",
             "Get the video ready" | "Start the session's agent" => "video_s",
@@ -1983,10 +1988,14 @@ mod tests {
              "started_at":"2026-03-05T00:00:20Z","completed_at":"2026-03-05T00:00:22Z"},
             {"name":"Start remote control","conclusion":"skipped",
              "started_at":"2026-03-05T00:00:28Z","completed_at":"2026-03-05T00:00:31Z"},
+            {"name":"Boot, install and launch","conclusion":"success",
+             "started_at":"2026-03-05T00:00:31Z","completed_at":"2026-03-05T00:01:41Z"},
         ]});
         let result = startup_times(&run, &job, UNIX_EPOCH + Duration::from_secs(999));
         assert_eq!(result["queue_s"], 13);
         assert_eq!(result["tools_s"], 7);
+        assert_eq!(result["boot_install_s"], 70);
+        assert!(result.get("install_s").is_none());
         assert_eq!(result["started_at_ms"], 999_000);
         assert!(result["assigned_at_ms"].is_u64());
         assert!(result.get("controls_s").is_none());

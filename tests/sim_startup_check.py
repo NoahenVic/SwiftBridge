@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 from publish_check import step
 
@@ -15,14 +16,26 @@ export RUNNER_TEMP="$PWD"
 export GITHUB_ENV="$PWD/env"
 export GITHUB_OUTPUT="$PWD/output"
 export SIM_UDID=ABC SIM_NATIVE=true
-if [[ "$CASE" != small ]]; then export SIM_BOOTED=ABC; fi
+if [[ "$CASE" == sequential ]]; then
+  export SIM_INITIAL_APP="build/Build/Products/Debug-iphonesimulator/Our Demo.app"
+  export SIM_INITIAL_BUNDLE="be.example.Demo"
+elif [[ "$CASE" == small ]]; then
+  export SIM_NATIVE=false
+else
+  export SIM_BOOTED=ABC
+fi
 mkdir -p "build/Build/Products/Debug-iphonesimulator/Our Demo.app"
+: > "build/Build/Products/Debug-iphonesimulator/Our Demo.app/Info.plist"
+if [[ "$CASE" == stale ]]; then
+  export SIM_INITIAL_APP="build/Removed.app" SIM_INITIAL_BUNDLE="be.example.Wrong"
+fi
 : > helper.done
 if [[ "$CASE" != missing ]]; then
   printf '#!/bin/bash\nexit 99\n' > sim_screen
   chmod +x sim_screen
 fi
 read_bundle() {
+  : > lookup
   test "$3" = "build/Build/Products/Debug-iphonesimulator/Our Demo.app/Info.plist"
   echo be.example.Demo
 }
@@ -37,6 +50,7 @@ xcrun() {
   [[ "$1" == simctl ]]
   case "$2" in
     install)
+      [[ -f ready ]] || return 83
       [[ "$3" == ABC && "$4" == "build/Build/Products/Debug-iphonesimulator/Our Demo.app" ]]
       : > installing
       if [[ "$CASE" == overlap ]]; then wait_for_file opening; fi
@@ -53,17 +67,19 @@ xcrun() {
   esac
 }
 python3() {
-  if [[ "$1" == .github/swiftbridge/sim_runtime.py && "$2" == check-device ]]; then
+  if [[ "$1" == .github/swiftbridge/sim_runtime.py && ("$2" == check-device || "$2" == session-boot) ]]; then
     echo check >> probes
     if [[ "$CASE" == gone || ("$CASE" == gone-window && -e launched) ]]; then
       echo "simulator stopped" >&2
       return 82
     fi
+    if [[ "$2" == session-boot ]]; then : > ready; fi
     return 0
   fi
   [[ "$1" == .github/swiftbridge/sim_runtime.py && "$3" == "$PWD/sim_screen" ]] || return 78
   case "$2" in
     preopen-window)
+      [[ -f ready && "${SIM_BOOTED:-}" == ABC ]] || return 84
       : > opening
       if [[ "$CASE" == overlap ]]; then wait_for_file installing; fi
       if [[ "$CASE" == early-error ]]; then echo "helper unavailable"; return 2; fi
@@ -80,14 +96,45 @@ python3() {
 """
 
 
+def check_native_start(workflow, bash, env):
+    # Execute the real readiness gate with no tunnel or agent process.
+    block = workflow.split("      - name: Start the session's agent\n", 1)[1]
+    script = textwrap.dedent(block.split("        run: |\n", 1)[1].split("\n      #", 1)[0])
+    start = r"""
+set -eu
+export SESSION_TOKEN=local-test SCREEN_ROUTE=window SIM_NATIVE=true
+export RUNNER_TEMP="$PWD" GITHUB_ENV="$PWD/env"
+echo local > tunnel.url
+nohup() {
+  echo 'agent listening'
+  echo "$FIRST"
+}
+grep() {
+  if [[ "$1" == -qE ]] && ! command grep "$@"; then
+    echo waiting >> waited
+    echo 'video is live' >> agent.log
+    return 1
+  fi
+  command grep "$@"
+}
+sleep() { command sleep .02; }
+"""
+    for first in ("window picture is ready", "video is live", "starting window capture"):
+        with tempfile.TemporaryDirectory(prefix="native start ") as name:
+            result = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", start + script],
+                                    cwd=name, env=dict(env, FIRST=first), text=True, capture_output=True, timeout=8)
+            assert result.returncode == 0, (first, result)
+            assert (Path(name) / "waited").exists() == (first == "starting window capture"), first
+
+
 def main():
     workflow = Path(sys.argv[1]).read_text(encoding="utf-8")
-    install = step(workflow, "Install and launch").replace("/usr/libexec/PlistBuddy", "read_bundle")
+    install = step(workflow, "Boot, install and launch").replace("/usr/libexec/PlistBuddy", "read_bundle")
     window = step(workflow, "Open the Simulator window")
     script = STUBS + install + '\nset -a\nsource "$GITHUB_ENV"\nset +a\n' + window
     bash = shutil.which("bash")
     env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "TEMP", "TMP", "WINDIR") if k in os.environ}
-    for case in ("small", "overlap", "early-error", "denied", "missing", "install-error", "launch-error",
+    for case in ("small", "sequential", "stale", "overlap", "early-error", "denied", "missing", "install-error", "launch-error",
                  "gone", "gone-window", "gone-build", "gone-session"):
         commands = script
         if case == "gone-session":
@@ -113,11 +160,14 @@ def main():
                 assert not (folder / "checked").exists() and not (folder / "launched").exists()
                 continue
             assert result.returncode == 0, (case, result.stdout, result.stderr)
-            assert (folder / "opening").exists() == (case not in ("small", "missing")), case
+            assert (folder / "lookup").exists() == (case != "sequential"), case
+            assert (folder / "opening").exists() == (case not in ("small", "sequential", "missing")), case
             assert (folder / "checked").exists() == (case != "missing"), case
             fields = dict(line.split("=", 1) for line in (folder / "env").read_text().splitlines())
             assert fields["APP_PID"] == "54321" and fields["APP_BUNDLE_ID"] == "be.example.Demo"
             assert int(fields["SIM_INSTALL_CMD_S"]) >= 0 and int(fields["SIM_LAUNCH_CMD_S"]) >= 0
+            for name in ("PRODUCT", "BOOT_CHECK", "WINDOW_WAIT", "APP_SCRIPT"):
+                assert 0 <= int(fields[f"SIM_{name}_S"]) <= int(fields["SIM_APP_SCRIPT_S"])
             fallback = case in ("denied", "missing")
             assert len(probes) == (2 if fallback else 1)
             route = "webdriver" if fallback else "window"
@@ -136,7 +186,8 @@ def main():
                                     env=env, text=True, capture_output=True, timeout=5)
             assert result.returncode == int(lost), result
             assert ("error: Simulator on the Mac:" in result.stdout) == lost
-    print("ok: 11 startup and 2 shutdown scenarios")
+    check_native_start(workflow, bash, env)
+    print("ok: 13 startup, 3 first picture and 2 shutdown scenarios")
 
 
 if __name__ == "__main__":

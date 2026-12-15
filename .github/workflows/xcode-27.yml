@@ -30,4 +30,5 @@ jobs:
       - name: Exercise Device Hub on the runner
         env:
           DEMO_DEVICE: ${{ matrix.device }}
+          SIM_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 -Bu tests/xcode_check.py

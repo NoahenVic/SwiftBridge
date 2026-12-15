@@ -3,13 +3,23 @@
 (() => {
   const nativeFetch = window.fetch.bind(window);
   const sockets = new Map(), input = [], posts = [];
-  let outage = false;
+  let outage = false, picture = null, pictureNumber = 0;
+  let releaseInfo;
+  const firstPicture = new Promise(resolve => { releaseInfo = resolve; });
   const info = { mode: "window", width: 320, height: 480, input_ping: true,
-    device: "Local demo", cores: 3, seconds_left: 600, video: true,
+    device: "Local demo", cores: 3, seconds_left: 600, video: false,
     startup: { started_at_ms: Date.now() - 1500, assigned_at_ms: Date.now() - 1000 } };
   window.fetch = async (path, request) => {
-    if (path.endsWith("info")) return Response.json(info, { status: outage ? 504 : 200 });
+    if (path.endsWith("info")) {
+      await firstPicture;
+      return Response.json(info, { status: outage ? 504 : 200 });
+    }
     if (request?.method === "POST") { posts.push(path); return Response.json({}); }
+    if (path.includes("/frame?") && picture) {
+      const current = picture;
+      picture = null;
+      return new Response(current, { headers: { "Content-Type": "image/jpeg", "X-Frame": String(++pictureNumber) } });
+    }
     await delay(100);
     return new Response(null, { status: 204 });
   };
@@ -72,13 +82,16 @@
       sockets.get("video").onmessage({ data: buffer });
     } });
     encoder.configure(config);
-    function encode(color, keyFrame = true) {
+    function draw(color) {
       ctx.fillStyle = color;
       ctx.fillRect(0, 0, source.width, source.height);
       ctx.fillStyle = "#ff0";
       ctx.fillRect(120, 112, 80, 36);
       ctx.fillStyle = "white";
       ctx.fillRect(number * 7 % 290, 420, 22, 22);
+    }
+    function encode(color, keyFrame = true) {
+      draw(color);
       timestamp += 25000;
       const frame = new VideoFrame(source, { timestamp });
       encoder.encode(frame, { keyFrame });
@@ -98,14 +111,35 @@
         pointerId: 7, button: 0, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2,
       }));
     }
+    // A slow encoder leaves the initial picture interactive. Make sure a
+    // real JPEG can both receive a tap and show the result before H.264.
+    async function still(color) {
+      draw(color);
+      picture = await new Promise(resolve => source.toBlob(resolve, "image/jpeg", .95));
+    }
+    await still("red");
+    const screen = document.getElementById("screen");
+    await until(() => screen.complete && screen.naturalWidth > 0, "missing early JPEG");
+    assert(!window.canAct(), "accepted a tap before learning the session status");
+    releaseInfo();
     await until(() => sockets.get("input")?.readyState === 1, "input never opened");
+    await until(() => window.canAct() && window.swiftBridgeBenchmark.snapshot().startup.first_app_format === "jpeg",
+                "first JPEG was not shown or measured");
+    click();
+    await still("lime");
+    await until(() => window.swiftBridgeBenchmark.snapshot().startup.first_response_format === "jpeg",
+                "first tap on JPEG was not measured");
+    const initial = window.swiftBridgeBenchmark.snapshot();
+    assert(input.length === 2 && initial.frames.painted === 0 && !initial.h264_bytes,
+           "an early JPEG affected video accounting or lost input");
+    info.video = true;
     announce(0);
     encode("red");
     await until(() => sees(0), "the red frame was not painted");
     click();
     encode("lime", false);
     await until(() => sees(1), "tap response was not painted");
-    assert(input.length === 2, "wrong initial tap count");
+    assert(input.length === 4, "wrong initial tap count");
     const old = sockets.get("video");
     outage = true;
     await window.loadInfo();
@@ -126,11 +160,13 @@
     click();
     encode("red", false);
     await until(() => sees(0), "second tap response was not painted");
-    assert(input.length === 4 && !posts.length, "duplicated or lost input");
+    assert(input.length === 6 && !posts.length, "duplicated or lost input");
     await encoder.flush();
     const report = structuredClone(window.swiftBridgeBenchmark.snapshot());
-    assert(report.responses.length === 2, "expected two visible app responses");
-    assert(report.responses[0].to === "green" && report.responses[1].to === "red", "bad tap colors");
+    assert(report.responses.length === 3, "expected three visible app responses");
+    assert(report.responses.map(r => r.to).join() === "green,green,red", "bad tap colors");
+    assert(report.startup.command_to_response_ms === initial.startup.command_to_response_ms,
+           "switching to video reset the startup clock");
     assert(report.interruptions[0].after_reconnection_ms >= 0, "missing recovery timing");
     assert(report.startup.command_to_response_ms >= 1500, "first tap was not measured");
     assert(report.frames.painted === 4 && report.received_without_paint === 1, "wrong frame counts");

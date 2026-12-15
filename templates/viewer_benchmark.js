@@ -72,7 +72,8 @@ window.swiftBridgeBenchmark = (() => {
       rows[Math.floor(i / 40)]++;
       columns[i % 40]++;
     }
-    const width = Math.max(...rows) * canvas.width, height = Math.max(...columns) * canvas.height;
+    const width = Math.max(...rows) * (canvas.naturalWidth || canvas.width);
+    const height = Math.max(...columns) * (canvas.naturalHeight || canvas.height);
     if (width === height || (width > height ? cyan < 3 || cyan <= yellow : yellow < 3 || yellow <= cyan))
       return null;
     return { color: ["red", "green", "blue"][channel], pose: width > height ? "landscape" : "portrait" };
@@ -108,15 +109,24 @@ window.swiftBridgeBenchmark = (() => {
     if (!startup) return;
     const { started_at_ms, assigned_at_ms, ...durations } = startup;
     Object.assign(report.startup, durations);
+    recordFirstApp(startup);
+  }
+
+  function recordFirstApp({ started_at_ms, assigned_at_ms }) {
     const first = changes[0];
     if (first && first.at >= started_at_ms) {
       report.startup.command_to_app_ms = first.at - started_at_ms;
+      report.startup.first_app_format = first.format;
       if (first.at >= assigned_at_ms) report.startup.assignment_to_app_ms = first.at - assigned_at_ms;
     }
   }
 
-  function paint(canvas, stamp) {
-    frames.painted++;
+  function paint(canvas, stamp, stillFormat = "jpeg") {
+    // Measure a tap on the initial JPEG even if its answer is the first
+    // video frame. JPEGs have no encoder timestamp or video frame number.
+    const video = Number.isFinite(stamp);
+    if (video) frames.painted++;
+    else if (frames.painted || report.startup.command_to_response_ms !== undefined) return;
     const now = clock(), at = Date.now();
     const current = view(canvas);
     if (!current) return;
@@ -126,13 +136,15 @@ window.swiftBridgeBenchmark = (() => {
       outage = null;
     }
     if (lastView?.pose === current.pose && lastView.color === current.color) return;
-    changes.push({ ...current, at, stamp, lastPress });
+    const format = video ? "h264" : stillFormat;
+    changes.push({ ...current, at, stamp, lastPress, format });
+    if (changes.length === 1 && info?.startup) recordFirstApp(info.startup);
     if (changes.length > 200) changes.splice(1, 1);
     checkBuild();
     if (touch && now - touch.at <= 15000) {
       const rotation = touch.pose !== current.pose;
       const elapsed = now - touch.at;
-      const same = touch.stream === stream;
+      const same = video && touch.video && touch.stream === stream;
       const action = { at_ms: touch.at, kind: rotation ? "rotation" : "tap",
         from: rotation ? touch.pose : touch.color, to: rotation ? current.pose : current.color,
         click_to_paint_ms: elapsed, same_socket: same, pass: rotation ? elapsed <= 500 && same : elapsed < 200 };
@@ -141,14 +153,17 @@ window.swiftBridgeBenchmark = (() => {
         action.decode_ms = times.decoded - times.received;
         action.wait_for_paint_ms = now - times.decoded;
       }
-      const details = frameDetails(action, stamp);
-      pending.add(details);
-      details.finally(() => pending.delete(details));
+      if (video) {
+        const details = frameDetails(action, stamp);
+        pending.add(details);
+        details.finally(() => pending.delete(details));
+      }
       report.responses.push(action);
       if (!rotation && report.startup.command_to_response_ms === undefined) {
         const times = info?.startup;
         if (times && at >= times.started_at_ms) {
           report.startup.command_to_response_ms = at - times.started_at_ms;
+          report.startup.first_response_format = format;
           report.startup.under_90s = at - times.started_at_ms < 90000;
           if (at >= times.assigned_at_ms) report.startup.assignment_to_response_ms = at - times.assigned_at_ms;
         }
@@ -226,7 +241,7 @@ window.swiftBridgeBenchmark = (() => {
     },
     click() {
       lastPress = Date.now();
-      touch = lastView && { ...lastView, stream, at: clock() };
+      touch = lastView && { ...lastView, stream, video: frames.painted > 0, at: clock() };
     },
     cancel() { touch = null; },
     connection(lost) {

@@ -452,7 +452,7 @@ async function checkBenchmark() {
     performance: { now: () => time },
   });
   vm.runInContext(source, mock);
-  const bench = window.swiftBridgeBenchmark;
+  let bench = window.swiftBridgeBenchmark;
   const live = {};
   function draw(stamp, boxWidth, boxHeight, wide, green = false, aspect = [536, 778]) {
     data.fill(0);
@@ -544,6 +544,31 @@ async function checkBenchmark() {
   assert.equal(change.to, "green");
   assert.equal(change.save_to_color_ms, 136);
   assert(!JSON.stringify(report).includes("private"));
+
+  // The tap starts on an initial JPEG but the colour change arrives
+  // with the first video packet. Keep the original command's deadline.
+  vm.runInContext(source, mock);
+  bench = window.swiftBridgeBenchmark;
+  mock.info = { startup: { started_at_ms: saved() - 89989 } };
+  bench.paint({ naturalWidth: 536, naturalHeight: 778 });
+  assert.equal(bench.snapshot().startup.command_to_app_ms, 89989);
+  bench.session(mock.info);
+  bench.click();
+  bench.announce(1, {});
+  draw(1050000, 18, 30, false, true);
+  const mixed = bench.snapshot();
+  assert.equal(mixed.startup.first_app_format, "jpeg");
+  assert.equal(mixed.startup.first_response_format, "h264");
+  assert.equal(mixed.startup.command_to_response_ms, 90000);
+  assert.equal(mixed.startup.under_90s, false);
+  assert.equal(mixed.frames.painted, 1);
+  assert.equal(mixed.responses.length, 1);
+  assert(!mixed.responses[0].same_socket);
+  vm.runInContext(source, mock);
+  bench = window.swiftBridgeBenchmark;
+  bench.paint({ naturalWidth: 536, naturalHeight: 778 }, undefined, "png");
+  assert.equal(bench.snapshot().startup.first_app_format, "png");
+  assert.equal(bench.snapshot().frames.painted, 0);
 }
 
 async function check() {
@@ -576,6 +601,14 @@ async function check() {
     "App installation 3 s", "App launch 0 s", "Device Hub request 725 ms (background)", "Viewer connection 1123 ms",
     "Command to first picture 70000 ms", "From runner assignment ≈ 58 s"]) assert(setup.includes(line), line);
   assert.equal(context.startupDetails({}, null), "");
+  const timing = context.startupDetails({ startup: { boot_install_s: 336 }, runner: {
+    product_s: 1, device_check_ms: 2000, install_cmd_s: 166, launch_cmd_s: 5, window_prep_ms: 12000,
+    window_wait_s: 0, app_script_s: 269, agent_window_ms: 58, display_prep_ms: 275,
+    first_jpeg_ms: 3500, first_video_ms: 9200 } }, null);
+  for (const phase of ["Boot, install and launch 336 s", "Product lookup 1 s", "Device check 2000 ms",
+    "Window wait after launch 0 s", "Outside startup script ≈ 67 s", "Agent to window 58 ms", "Agent to first JPEG 3500 ms",
+    "Agent to first video 9200 ms", "Display setup before boot 275 ms"]) assert(timing.includes(phase), phase);
+  assert(!setup.includes("Outside startup script"), "older agents have no shell measurement");
   const active = { startup: { started_at_ms: 1000, assigned_at_ms: 13000, queue_s: 9 } };
   context.location.hash = "#resume=201000";
   context.performance.timeOrigin = 201555;

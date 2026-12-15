@@ -65,6 +65,9 @@ jobs:
       - name: Test the Windows installer and uninstaller
         run: .\installer\build.ps1 -Profile debug -Test
 
+      - name: Check the PowerShell installer and rollback offline
+        run: .\tests\installer_check.ps1
+
   # The sideload helper is a crate of its own, in its own folder, with its own
   # dependencies. Nothing in the job above builds it.
   helper:

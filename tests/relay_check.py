@@ -156,16 +156,20 @@ class Demo(agent.Window):
 
 
 class Rebuild(agent.Rebuild):
-    """Use real Git, rebuild scheduling and timings. Substitute Xcode only."""
+    """Use local Git with one simulated connection reset. Substitute Xcode."""
 
     def __init__(self):
         super().__init__()
         self.compiling = threading.Event()
+        self.fail_fetch = False
         self.launches = []
         self.compiled = self.installed = None
 
     def execute(self, command, timeout):
         if command[0] == "git":
+            if command[1] == "fetch" and self.fail_fetch:
+                self.fail_fetch = False
+                return subprocess.CompletedProcess(command, 128, "", "fatal: Recv failure: Connection reset by peer")
             return subprocess.run(command, cwd=agent.WORKSPACE, timeout=timeout, capture_output=True,
                                   text=True, errors="replace")
         if command[0] == "xcodebuild":
@@ -283,6 +287,8 @@ class Handler(agent.Handler):
         if "offline" in command:
             demo.offline = command["offline"]
         if "save" in command:
+            if command.get("fail_fetch"):
+                agent.REBUILD.fail_fetch = True
             self.server.source.write_text(EDITS[command["save"]])
         if "motion" in command:
             threading.Thread(target=demo.play, daemon=True).start()

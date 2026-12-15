@@ -188,8 +188,8 @@
     // Repeat ordinary edits and a compile failure, then save while another
     // compile is deliberately held open. The old picture stays usable.
     const errors = document.getElementById("errors");
-    async function edit(save, channel, count) {
-      await fixture({ save });
+    async function edit(save, channel, count, fail_fetch = false) {
+      await fixture({ save, fail_fetch });
       await until(() => sees(channel) && snapshot().reloads.length === count,
         "edit not displayed or timed: " + save, 15000);
       assert(errors.hidden, "old diagnostics after successful rebuild");
@@ -198,7 +198,10 @@
     await fixture({ save: "error" });
     await until(() => !errors.hidden && errors.textContent.includes("missingColor"), "compiler error lost", 15000);
     assert(sees(1), "failed compilation replaced the running app");
-    await edit("blue", 2, 3);
+    // The local push succeeded but the runner's first fetch lost its
+    // connection. A retry should recover without another save.
+    await edit("blue", 2, 3, true);
+    assert(snapshot().reloads.at(-1).fetch_wait_ms > 0, "missing fetch retry timing");
     await fixture({ save: "slow" });
     await waitForFixture(status => status.compiling, "could not start a slow compile");
     assert(sees(2), "slow compile blocked the viewer");

@@ -790,6 +790,9 @@ The watcher follows the branch and Git push destination that opened the
 session. It keeps checking for edits during a build. If the connection
 drops during a push, it retries the checked commit for up to four minutes.
 Save again during the outage and the next sync includes the newer edit.
+If the Mac loses its connection to GitHub while fetching a successful
+push, it can retry twice within the original two-minute fetch limit.
+Authentication and branch errors go straight to the viewer.
 The Mac compiles one revision at a time. A newer save skips any pending
 retry for the previous version and prevents it from being installed.
 If installation has already started, the Mac finishes launching that

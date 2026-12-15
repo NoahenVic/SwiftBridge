@@ -227,8 +227,11 @@ of two window behaviors, not measurements on an iPad or iPhone Duo.
 
 The test edits `Demo.swift` during the interruption. The real file watcher
 commits, pushes and requests a rebuild. The Python agent fetches the latest
-source. The test also checks an ordinary edit, an error in the viewer,
-recovery and a save during a slow compile. `reconnect_to_frame_ms` measures
+source. After a normal edit and a compiler error, the test simulates a
+connection reset on the Mac's first fetch of the corrected code. Recovery
+requires the new color to appear without another save. `fetch_wait_ms`
+measures the retry delay separately from `fetch_ms`. The last edit arrives
+during a slow compile. `reconnect_to_frame_ms` measures
 from the first successful status reply to a recognizable demo frame.
 `restored_to_edit_ms` measures from restoring the test connection to
 observing the new color. The previous app can be visible in between.

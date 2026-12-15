@@ -1685,6 +1685,12 @@ DEVICE_PAUSE = 5
 NO_DEVICE = re.compile(
     r"xcodebuild: error: Unable to find a (device|destination) matching the provided destination specifier"
 )
+FETCH_INTERRUPTED = re.compile(
+    r"could(?: not|n't) resolve host|failed to connect|couldn't connect to server|"
+    r"connection (?:was )?(?:reset|aborted|timed out)|operation timed out|"
+    r"network is unreachable|operation too slow|(?:http |returned error: )50[0234]\b",
+    re.IGNORECASE,
+)
 
 
 def device_not_found(output):
@@ -1843,14 +1849,38 @@ class Rebuild:
             raise BuildFailed(why_it_failed(output), output)
         return done.stdout
 
+    def fetch(self):
+        """The push has succeeded. Retry a lost connection to GitHub
+        within the original fetch deadline, unless a newer save arrives."""
+        command = ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"]
+        remaining = 120
+        deadline = time.monotonic() + remaining
+        for delay in (1, 2, None):
+            if self.superseded():
+                return
+            try:
+                return self.step("Fetching your changes", command, remaining)
+            except BuildFailed as failure:
+                if not FETCH_INTERRUPTED.search(failure.output):
+                    raise
+            if delay is None or time.monotonic() + delay >= deadline:
+                break
+            with self.lock:
+                self.stage = "Waiting to retry the fetch"
+                began = time.monotonic()
+                if self.lock.wait_for(lambda: self.asked > self.covering, timeout=delay):
+                    return
+                waited = round((time.monotonic() - began) * 1000)
+                self.timings["fetch_wait_ms"] = self.timings.get("fetch_wait_ms", 0) + waited
+            remaining = int(deadline - time.monotonic())
+            if remaining <= 0:
+                break
+        raise BuildFailed(["The Mac lost its connection to GitHub while fetching your changes."], mac=True)
+
     def build(self):
         if not (BRANCH and SCHEME and SIM_UDID):
             raise BuildFailed(["this session was not started in a way that can rebuild"])
-        self.step(
-            "Fetching your changes",
-            ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"],
-            120,
-        )
+        self.fetch()
         if self.superseded():
             return
         self.step("Fetching your changes", ["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], 60)

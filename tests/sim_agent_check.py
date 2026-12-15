@@ -1080,6 +1080,64 @@ def check_superseded_work():
 check_superseded_work()
 
 
+def check_fetch_retries():
+    reset = Ran(128, err="fatal: unable to access origin: Recv failure: Connection reset by peer")
+    unavailable = Ran(128, err="fatal: unable to access origin: The requested URL returned error: 503")
+    for replies, waits, expected in [
+        ([reset, Ran(0)], [1], "ok"),
+        ([unavailable, reset, Ran(0)], [1, 2], "ok"),
+        ([reset] * 3, [1, 2], "mac"),
+        ([Ran(128, err="fatal: Authentication failed")], [], "permanent"),
+        ([Ran(128, err="fatal: The requested URL returned error: 403")], [], "permanent"),
+        ([Ran(128, err="fatal: couldn't find remote ref refs/heads/main")], [], "permanent"),
+    ]:
+        rebuild = agent.Rebuild()
+        delays = []
+        with patch.object(rebuild, "execute", side_effect=replies) as execute, \
+                patch.object(rebuild.lock, "wait_for", side_effect=lambda check, timeout: delays.append(timeout)), \
+                patch.object(agent, "BRANCH", "main"):
+            try:
+                rebuild.fetch()
+                assert expected == "ok"
+            except agent.BuildFailed as failure:
+                assert expected == ("mac" if failure.mac else "permanent")
+        assert delays == waits and execute.call_count == len(replies)
+        assert all(call.args[0][:2] == ["git", "fetch"] and call.args[0][-1] == "refs/heads/main"
+                   and 0 < call.args[1] <= 120 for call in execute.call_args_list)
+
+    # A slow failure cannot earn a fresh two-minute allowance.
+    rebuild = agent.Rebuild()
+    with patch.object(agent.time, "monotonic", side_effect=[0, 119.5]), \
+            patch.object(rebuild, "step", side_effect=agent.BuildFailed(["reset"], reset.stderr)) as step, \
+            patch.object(rebuild.lock, "wait_for") as pause:
+        try:
+            rebuild.fetch()
+            raise AssertionError("an exhausted fetch timeout was ignored")
+        except agent.BuildFailed as failure:
+            assert failure.mac
+        step.assert_called_once()
+        pause.assert_not_called()
+
+    rebuild = agent.Rebuild()
+    rebuild.state = "building"
+    rebuild.asked = rebuild.covering = 1
+
+    def newer(check, timeout):
+        assert rebuild.ask() == 2
+        return check()
+
+    with patch.object(rebuild, "execute", return_value=reset) as execute, \
+            patch.object(rebuild.lock, "wait_for", side_effect=newer), \
+            patch.object(agent, "BRANCH", "main"), patch.object(agent, "SCHEME", "Demo"), \
+            patch.object(agent, "SIM_UDID", "test"):
+        rebuild.build()
+        execute.assert_called_once()
+        assert rebuild.superseded()
+
+
+check_fetch_retries()
+
+
 def check_new_save_wakes_destination_retry():
     rebuild = agent.Rebuild()
     rebuild.state = "building"

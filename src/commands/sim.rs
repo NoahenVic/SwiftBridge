@@ -81,6 +81,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "09608acc4cd95aa91dfc783a920cd208dc05da9414cf067e65a9697b5b94f7bd",
             "a0dd7bf1c41a19eb2a9e7e51386490baafcf02b61d9c97b6bd78da4b100e3f7e",
             "f40029ec2548f3eebbb26a0643992918fffe34db6293cf2f9522daba9204ddbd",
+            "662014435c930df30d35e58a979f630a7fd4e9c578c5248d02e13451813dda62",
         ],
     ),
     (

@@ -160,13 +160,25 @@ With the Cargo dependencies already downloaded and Chrome or Edge installed,
 run `python -B tests/relay_check.py`. Set `CHROME` to the browser executable
 if it is outside the usual locations. Add `--stall 108` for a 108-second
 interruption. The check uses two loopback servers and a temporary browser
-profile. The Rust fixture is compiled only into the test binary.
+profile. The Rust fixture is compiled only into the test binary. It sets
+up two temporary checkouts and a bare Git repository. The test only allows
+Git's local file transport.
 
 Chrome encodes short H.264 clips before the measurement. The Python agent
 plays the clips, receives browser input through the CLI, and switches clips
 when the test app changes color or turns. The test checks input counts,
-Unicode text, two rotations on one socket, a visible edit after reconnecting
-and six seconds of continuous motion. Compare frames sent, received, decoded
-and painted. The local fixture simulates the native helper, the build and
-the screen response. Hosted results also include the tunnel, Xcode, the
-simulator and the Mac's display capture. Record those separately.
+Unicode text, two rotations on one socket and six seconds of continuous
+motion. Compare frames sent, received, decoded and painted.
+
+The test edits `Demo.swift` during the interruption. The real file watcher
+commits, pushes and requests a rebuild. The Python agent fetches the latest
+source. The test also checks an ordinary edit, an error in the viewer,
+recovery and a save during a slow compile. `reconnect_to_frame_ms` measures
+from the first successful status reply to a recognizable demo frame.
+`restored_to_edit_ms` measures from restoring the test connection to
+observing the new color. The previous app can be visible in between.
+
+These are local measurements. The fixture simulates the native helper,
+Xcode, installation, launch and the screen response. Hosted results also
+include the tunnel, simulator and the Mac's display capture. Record those
+separately.

@@ -19,13 +19,32 @@ fn serve_loopback_viewer() -> Result<()> {
         ended: Default::default(),
         silence: Default::default(),
     });
+    // The test runner creates two disposable checkouts and a bare remote.
+    // Never start a real watcher on a user-supplied project or network URL.
+    let dir = PathBuf::from(std::env::var_os("SWIFTBRIDGE_VIEWER").context("test page missing")?)
+        .with_file_name("source");
+    if std::env::var("GIT_ALLOW_PROTOCOL")? != "file"
+        || proc::run(
+            "git",
+            &["remote", "get-url", "--push", "--all", "origin"],
+            Some(&dir),
+        )? != "../origin.git"
+        || !dir.join(".git/relay-fixture").is_file()
+    {
+        bail!("invalid local watch fixture");
+    }
+    let watching = Arc::new(AtomicBool::new(true));
+    let worker = {
+        let source = LiveSource::new(&dir, "main".into())?;
+        let remote = viewer.remote.clone();
+        let active = Arc::clone(&watching);
+        let (tell, _updates) = mpsc::channel();
+        thread::spawn(move || watch_source(&dir, &source, &remote, &active, &tell))
+    };
     println!("TEST_VIEWER=http://{}/{}/", viewer.host, viewer.key);
     std::io::stdout().flush()?;
     let limit = Instant::now() + Duration::from_secs(240);
-    while !viewer.ended.load(Ordering::Relaxed) {
-        if Instant::now() >= limit {
-            bail!("loopback viewer timed out");
-        }
+    while !viewer.ended.load(Ordering::Relaxed) && Instant::now() < limit {
         let Some(mut req) = server.recv_timeout(Duration::from_millis(100))? else {
             continue;
         };
@@ -50,6 +69,11 @@ fn serve_loopback_viewer() -> Result<()> {
             }
             handle(req, &viewer);
         });
+    }
+    watching.store(false, Ordering::Relaxed);
+    worker.join().expect("file watcher stopped unexpectedly");
+    if !viewer.ended.load(Ordering::Relaxed) {
+        bail!("loopback viewer timed out");
     }
     Ok(())
 }

@@ -92,24 +92,60 @@
     await loadInfo();
     await until(() => !canAct() && video.hidden, "outage did not block stale input");
     click();
-    const saved = Date.now();
-    await wait(stall * 1000);
-    if (stall >= 10)
-      assert((await fixture()).streams === 0, "disconnected browser kept its idle stream alive");
+    const lostAt = performance.now();
+    // Write actual files. The Rust watcher pushes over local Git and POSTs
+    // the rebuild while the test tunnel returns 504. Never POST it here.
+    async function waitForFixture(check, message) {
+      await until(async () => {
+        await wait(120);
+        return check(await fixture());
+      }, message, 15000);
+    }
+    if (stall >= 10) {
+      await fixture({ save: "green" });
+      await waitForFixture(status => status.blocked === 1, "watcher did not send the first edit");
+    }
+    for (const save of ["red", "green", "blue"]) await fixture({ save });
+    await wait(Math.max(0, stall * 1000 - (performance.now() - lostAt)));
+    const offline = await fixture();
+    if (stall >= 10) {
+      assert(offline.streams === 0, "disconnected browser kept its idle stream alive");
+      assert(offline.blocked === 2, "latest save did not replace the first queued request");
+    }
+    const backAt = performance.now();
     await fixture({ offline: false });
-    // The local watcher has already synced the latest edit. Exercise the
-    // real /reload route and queued build after the interruption.
-    const reload = await fetch("reload", { method: "POST", body: JSON.stringify({
-      id: "cab".repeat(8), saved_at_ms: saved, detection_ms: 10,
-    }) });
-    assert(reload.ok, "reload was rejected");
     await loadInfo();
-    await until(() => sees(2), "did not reconnect to the blue edit");
-    await until(() => snapshot().reloads.length === 1, "edit not timed");
+    await until(() => sees(2), "did not reconnect to the blue edit", 12000);
+    const toEdit = Math.round(performance.now() - backAt);
+    await until(() => snapshot().reloads.length === 1, "edit not timed", 9000);
     click();
     await until(() => sees(0), "post-recovery tap did not reach the app");
+    assert((await fixture()).launches.join() === "blue", "a superseded edit was installed after reconnect");
+
+    // Repeat ordinary edits and a compile failure, then save while another
+    // compile is deliberately held open. The old picture stays usable.
+    const errors = document.getElementById("errors");
+    async function edit(save, channel, count) {
+      await fixture({ save });
+      await until(() => sees(channel) && snapshot().reloads.length === count,
+        "edit not displayed or timed: " + save, 15000);
+      assert(errors.hidden, "old diagnostics after successful rebuild");
+    }
+    await edit("green", 1, 2);
+    await fixture({ save: "error" });
+    await until(() => !errors.hidden && errors.textContent.includes("missingColor"), "compiler error lost", 15000);
+    assert(sees(1), "failed compilation replaced the running app");
+    await edit("blue", 2, 3);
+    await fixture({ save: "slow" });
+    await waitForFixture(status => status.compiling, "could not start a slow compile");
+    assert(sees(2), "slow compile blocked the viewer");
+    await edit("red", 0, 4);
     const status = await fixture();
+    assert(status.launches.join() === "blue,green,blue,red", "stale installation: " + status.launches);
     const report = structuredClone(snapshot());
+    for (const edit of report.reloads)
+      for (const phase of ["sync_ms", "detection_ms", "fetch_ms", "compile_ms", "install_ms", "launch_ms"])
+        assert(Number.isFinite(edit[phase]), "missing edit timing: " + phase);
     const rotations = report.responses.filter(action => action.kind === "rotation");
     assert(status.taps === 5 && report.responses.length === 5, "lost or duplicated a tap");
     assert(rotations.length === 2 && rotations.every(action => action.same_socket),
@@ -153,7 +189,8 @@
       background_streams: sleeping.streams, pause_to_release_ms: releaseDelay,
       tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),
       rotation_ms: rotations.map(action => action.click_to_paint_ms),
-      reconnect_to_edit_ms: report.interruptions[0].after_reconnection_ms,
+      blocked_revisions: offline.blocked, reconnect_to_frame_ms: report.interruptions[0].after_reconnection_ms,
+      restored_to_edit_ms: toEdit, launches: status.launches, edits: report.reloads,
       motion: { sent: 240, received: delta("received"), decoded: delta("decoded"), painted: delta("painted"),
         duration_ms: Math.round(duration), fps: Math.round(delta("painted") * 10000 / duration) / 10 } } });
   }

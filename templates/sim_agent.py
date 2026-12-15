@@ -1812,19 +1812,19 @@ class Rebuild:
         except sim_runtime.SimulatorError as error:
             raise BuildFailed([str(error)], mac=True) from error
 
+    def execute(self, command, timeout):
+        # A full-priority compile can starve video and input on a small Mac.
+        return subprocess.run(
+            ["nice", "-n", "15", *command], cwd=WORKSPACE, capture_output=True, text=True,
+            errors="replace", timeout=timeout,
+        )
+
     def step(self, stage, command, timeout):
         with self.lock:
             self.stage = stage
         began = time.monotonic()
         try:
-            # At low priority, so the work takes only what drawing, recording
-            # and sending the screen leave over. On a Mac with three cores a
-            # compile at full priority starves them, and the session stops
-            # answering until it is done.
-            done = subprocess.run(
-                ["nice", "-n", "15", *command], cwd=WORKSPACE, capture_output=True, text=True,
-                errors="replace", timeout=timeout,
-            )
+            done = self.execute(command, timeout)
         except subprocess.TimeoutExpired:
             raise BuildFailed([f"{stage} took longer than {timeout} seconds"], mac=True)
         finally:

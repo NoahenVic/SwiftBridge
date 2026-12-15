@@ -352,12 +352,12 @@ jobs:
           START=$SECONDS
           python3 .github/swiftbridge/sim_runtime.py session-boot
           BOOT_CHECK_S=$(( SECONDS - START ))
-          # A small Fast runner has already prepared its display. Only
-          # request the window after the boot and device checks succeeded.
+          # Only larger runners booted alongside the compiler. Leave the
+          # small runner headless until the app has a process of its own.
           EARLY=
-          if { [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] || { [ "${SIM_FAST:-}" = true ] && [ "${SIM_DISPLAY_READY:-}" = "$SIM_UDID" ]; }; } && \
+          if [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] && \
               [ -f "$RUNNER_TEMP/helper.done" ] && [ -x "$RUNNER_TEMP/sim_screen" ]; then
-            SIM_READY_UDID="$SIM_UDID" python3 .github/swiftbridge/sim_runtime.py preopen-window "$RUNNER_TEMP/sim_screen" > "$RUNNER_TEMP/preopen.log" 2>&1 &
+            python3 .github/swiftbridge/sim_runtime.py preopen-window "$RUNNER_TEMP/sim_screen" > "$RUNNER_TEMP/preopen.log" 2>&1 &
             EARLY=$!
             trap 'kill "$EARLY" 2>/dev/null || true' EXIT
           fi
@@ -376,7 +376,16 @@ jobs:
             "$SIM_UDID" "$BUNDLE_ID")
           LAUNCH_S=$(( SECONDS - START ))
           trap - ERR
-          echo "$LAUNCHED"
+          # simctl may emit diagnostics before "bundle.id: 12345". Never
+          # pass those lines to GITHUB_ENV or retry an ambiguous launch.
+          RESULT="${LAUNCHED##*$'\n'}"
+          APP_PID="${RESULT##*: }"
+          if [[ "$RESULT" != "$BUNDLE_ID: $APP_PID" || ! "$APP_PID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "error: simctl did not confirm a process for the selected app."
+            python3 .github/swiftbridge/sim_runtime.py check-device
+            exit 1
+          fi
+          echo "$RESULT"
           START=$SECONDS
           if [ -n "$EARLY" ]; then
             wait "$EARLY" || echo "Retrying window setup after launch"
@@ -393,8 +402,7 @@ jobs:
           echo "SIM_WINDOW_WAIT_S=$WAIT_S" >> "$GITHUB_ENV"
           echo "SIM_APP_SCRIPT_S=$TOTAL_S" >> "$GITHUB_ENV"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
-          # "com.example.app: 12345": the number is the app's process.
-          echo "APP_PID=${LAUNCHED##*: }" >> "$GITHUB_ENV"
+          echo "APP_PID=$APP_PID" >> "$GITHUB_ENV"
 
       # The fast way to see and touch the simulator is its own window on the
       # Mac's screen: the screen is recorded, and clicks and keys are sent to
@@ -562,11 +570,20 @@ jobs:
           # A real window picture is usable while native video starts.
           # The viewer switches to the stream when it decodes a frame.
           if [ "$SIM_NATIVE" = true ] && [ "$SCREEN_ROUTE" = window ]; then
+            FAST_VIEWER=false
+            if [ "${SIM_FAST:-}" = true ] && [ "${SETTLE:-}" != true ]; then FAST_VIEWER=true; fi
             for attempt in $(seq 1 46); do
               grep -qE "video is live|window picture is ready" "$RUNNER_TEMP/agent.log" && exit 0
-              [ -f "$RUNNER_TEMP/ffmpeg.request" ] && break
+              # Fast can request its backup while native capture is still
+              # starting. A picture from either route can open the viewer.
+              if [ "$FAST_VIEWER" != true ] && [ -f "$RUNNER_TEMP/ffmpeg.request" ]; then break; fi
               sleep 1
             done
+            if [ "$FAST_VIEWER" = true ]; then
+              grep -qE "video is live|window picture is ready" "$RUNNER_TEMP/agent.log" && exit 0
+              echo "error: No simulator picture or decodable video within the Fast startup window."
+              exit 1
+            fi
             # A failed stream may have to install its fallback. Charge
             # that wait to startup, just as on the WebDriver route.
             if [ -f "$RUNNER_TEMP/ffmpeg.request" ]; then

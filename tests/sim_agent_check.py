@@ -354,6 +354,76 @@ def check_first_picture():
 
 check_first_picture()
 
+
+def check_fast_start():
+    window = agent.Window()
+    window.native, window.id = True, 44
+    with patch.dict(os.environ, SIM_FAST="true"), patch.object(agent, "STARTUP", {}), \
+            patch.object(agent, "VIDEO", agent.Video()), patch.object(agent, "FRAMES") as pictures, \
+            patch.object(agent.os.path, "exists", return_value=False), patch.object(agent, "log") as log, \
+            patch.object(agent.VIDEO.changed, "wait_for", return_value=False):
+        pictures.after.side_effect = [None, (1, "image/jpeg", b"\xff\xd8\xffcut"),
+                                      (2, "image/jpeg", b"\xff\xd8\xfftest\xff\xd9")]
+        window.first_picture()
+        assert [c.args for c in pictures.after.call_args_list] == [(0, 13), (0, 13), (1, 13)]
+        log.assert_called_once_with("window picture is ready")
+        # A first JPEG must also pass the existing black-screen check.
+        agent.STARTUP.clear()
+        with patch.object(agent.subprocess, "run", return_value=Mock(returncode=1)) as run:
+            try:
+                window.picture("frame.jpg")
+                raise AssertionError("an unlit initial screenshot was accepted")
+            except RuntimeError as error:
+                assert "black" in str(error)
+            assert run.call_args.args[0] == [agent.HELPER, "lit", "frame.jpg"]
+
+    # Advance a simulated clock without opening a stream or starting any tools.
+    for fast, native_at, encoder_at, stopped, requested in [
+            (True, 4, None, None, False), (True, 20, None, None, True),
+            (True, None, 0, 12, False), (True, None, 19, 19, True),
+            (True, None, None, 45, True), (False, None, 0, 45, False)]:
+        elapsed = 0
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            return native_at is not None and elapsed >= native_at
+
+        def available(_):
+            if encoder_at is not None and elapsed >= encoder_at:
+                return "ffmpeg"
+
+        ready, helper = Mock(), Mock()
+        ready.wait.side_effect = wait
+        ready.is_set.return_value = False
+        helper.poll.return_value = None
+        with patch.dict(os.environ, SIM_FAST=str(fast).lower()), patch.object(agent, "STARTUP", {}), \
+                patch.object(agent, "VIDEO", agent.Video()), \
+                patch.object(agent, "request_ffmpeg") as request, patch.object(agent.shutil, "which", available), \
+                patch.object(agent.time, "monotonic", lambda: elapsed), patch.object(agent, "log"):
+            window.watch_first_video(helper, ready)
+            assert request.call_count == int(requested)
+            assert helper.kill.call_count == int(stopped is not None)
+            if stopped is not None:
+                assert elapsed == stopped, (stopped, elapsed)
+
+    # A delta and a zero-size window update cannot disarm the first-frame
+    # timeout. The first independently decodable packet can.
+    for packets in ([b"", delta], [b"", delta, key]):
+        data = b"".join(f"0 0 456 972 {len(packet)}\n".encode() + packet for packet in packets)
+        with patch.object(agent, "STARTUP", {}), patch.object(agent, "VIDEO", agent.Video()), \
+                patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
+                patch.object(agent, "log"):
+            start.return_value.__enter__.return_value.stdout = io.BytesIO(data)
+            try:
+                window.stream()
+            except RuntimeError as error:
+                assert "helper exited" in str(error)
+            assert (agent.STARTUP.get("video_source") == "native") == (key in packets)
+
+
+check_fast_start()
+
 for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
     assert agent.window_profile(model, 3) == (30, 896)
     assert agent.window_profile(model, 5) == (45, 1152)

@@ -503,7 +503,8 @@
     if (Number.isFinite(mac.boot_ms))
       lines.push("Boot " + mac.boot_ms + " ms" + (mac.parallel ? " (overlaps compilation)" : ""));
     if (Number.isFinite(mac.product_s)) lines.push("Product lookup " + mac.product_s + " s");
-    if (Number.isFinite(mac.device_check_ms)) lines.push("Device check " + mac.device_check_ms + " ms");
+    if (mac.boot_confirmed) lines.push("Device confirmed by bootstatus");
+    else if (Number.isFinite(mac.device_check_ms)) lines.push("Device check " + mac.device_check_ms + " ms");
     if (Number.isFinite(mac.install_cmd_s)) lines.push("App installation " + mac.install_cmd_s + " s");
     if (Number.isFinite(mac.launch_cmd_s)) lines.push("App launch " + mac.launch_cmd_s + " s");
     if (Number.isFinite(mac.window_prep_ms)) {
@@ -515,6 +516,9 @@
       lines.push("Outside startup script ≈ " + Math.max(0, times.boot_install_s - mac.app_script_s) + " s");
     if (Number.isFinite(mac.agent_window_ms)) lines.push("Agent to window " + mac.agent_window_ms + " ms");
     if (Number.isFinite(mac.first_jpeg_ms)) lines.push("Agent to first JPEG " + mac.first_jpeg_ms + " ms");
+    if (Number.isFinite(mac.video_fallback_ms)) lines.push("Video fallback requested at " + mac.video_fallback_ms + " ms");
+    if (mac.video_source === "native" || mac.video_source === "ffmpeg")
+      lines.push("Video source " + mac.video_source);
     if (Number.isFinite(mac.first_video_ms)) lines.push("Agent to first video " + mac.first_video_ms + " ms");
     if (Number.isFinite(times.connect_ms)) lines.push("Viewer connection " + times.connect_ms + " ms");
     if (first && times.started_at_ms && first >= times.started_at_ms)

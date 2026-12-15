@@ -54,6 +54,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/workflows/swiftbridge-sim.yml",
         include_str!("../../templates/sim.yml"),
         &[
+            "540edaff7fe43cec47debbca2c8226cfadb5ce75b3620023561be6d10bda092b",
             "0298bc36be314a5297314a9b2ceb5f57b29aced9f9b64f61b08c4b49a2b0d59d",
             "6f8aa6dfac19a2690278fc024874fd5e0d181ece87dd18ff391723dec6c58dfd",
             "b0b26bdf13945d4505fbd98813aad5a8dc6145c2fb38df5eb66a6beab4c86d95",
@@ -74,6 +75,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
         &[
+            "af27f195c24d90ab6b95ffba321d41401f7af1cbba01a96e1892e045ca84ddce",
             "ac30add88374ca3f85b3f561f144a53e3cf01d7124a13505e45b75c8c7f02f5b",
             "cc004806bea972b91211a0500fe5ecddda803a17a9a77852cf075fed79f01ea0",
             "2b72a33756f200c16d574ea398bea615e563af1a2069ae34ee7bad9202f077bc",
@@ -107,6 +109,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_screen.swift",
         include_str!("../../templates/sim_screen.swift"),
         &[
+            "8f275861802f2215fdb15b10924fe20ae4e110235e15f289089099b81b99cac7",
             "46b9fcbb51a43d271b0d1140f9f34c945e9d5ceb660e0436da884b03541404e6",
             "11fbec599632808aa43f17a5fc18690d9a16f76ca0acc8025b6c96e079cb3b17",
             "1fa6b94e664acfe53596abc4130fbfb11fbc796fb5a51d8a4ca73fb8c0f04b9b",

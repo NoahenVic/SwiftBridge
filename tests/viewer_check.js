@@ -658,8 +658,11 @@ async function check() {
     "App installation 3 s", "App launch 0 s", "Device Hub request 725 ms (background)", "Viewer connection 1123 ms",
     "Command to first picture 70000 ms", "From runner assignment ≈ 58 s"]) assert(setup.includes(line), line);
   assert.equal(context.startupDetails({}, null), "");
-  const fast = context.startupDetails({ startup: { fast: true }, runner: { window_prep_ms: 330 } }, null);
+  const fast = context.startupDetails({ startup: { fast: true }, runner: { window_prep_ms: 330,
+    boot_confirmed: true, device_check_ms: 0, video_fallback_ms: 12001, video_source: "ffmpeg" } }, null);
   assert(fast.includes("Fast start · macos-26") && fast.includes("Simulator.app request 330 ms"));
+  assert(fast.includes("Device confirmed by bootstatus") && !fast.includes("Device check 0 ms"));
+  assert(fast.includes("Video fallback requested at 12001 ms") && fast.includes("Video source ffmpeg"));
   assert(!fast.includes("Device Hub") && !setup.includes("Fast start"));
   const timing = context.startupDetails({ startup: { boot_install_s: 336 }, runner: {
     product_s: 1, device_check_ms: 2000, install_cmd_s: 166, launch_cmd_s: 5, window_prep_ms: 12000,

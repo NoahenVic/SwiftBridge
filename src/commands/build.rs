@@ -42,6 +42,7 @@ const PREVIOUS_WORKFLOWS: &[&str] = &[
     "7229647538be49016df9f9fe923209ac86ccda8b99fee78cf23c80bf7f9b0c03",
 ];
 const PREVIEW_RUNTIMES: &[&str] = &[
+    "abb2a95d6b38ebfd78a637e5a940959db2d58e3bf8e1a3f407895dddfd3e6c95",
     "819876820e3fc1deaeb7e752d556faa467ac61f7e4941c5135eac9ab833a0d88",
     "b8f87843d7acc4f231142dae4c47bfa5d384c8e4a4e59af3d7b54fcad00bfa8d",
     "114f1c30271ed5b19d848ebd8801023951dc0283e77d0c6419f870dd680c3019",

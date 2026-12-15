@@ -99,6 +99,7 @@ STARTUP = {
     "helper": os.environ.get("SIM_HELPER", ""),
     "low_bandwidth": LOW_BANDWIDTH,
     "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
+    "boot_confirmed": os.environ.get("SIM_BOOT_CONFIRMED") == "true",
 }
 for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s",
             "pick_s", "project_s", "pick_wait_s",
@@ -383,7 +384,7 @@ class Video:
         with self.changed:
             return self.timings.get(stamp)
 
-    def publish(self, frame, timing=None):
+    def publish(self, frame, timing=None, *, source=None):
         """Takes one encoded frame and passes it to every viewer."""
         key = False
         codec = None
@@ -408,6 +409,8 @@ class Video:
                 if not self.codec:
                     if not self.number and self is VIDEO:
                         STARTUP["first_video_ms"] = microseconds // 1000
+                    if self is VIDEO and source:
+                        STARTUP["video_source"] = source
                     log("video is live")
                 self.codec = codec
                 self.group.clear()
@@ -466,7 +469,7 @@ def publish_stream(pipe):
         ready, _, _ = select.select([descriptor], [], [], QUIET if stream else None)
         if not ready:
             if stream.startswith((FRAME_START, b"\x00" + FRAME_START)):
-                VIDEO.publish(stream)
+                VIDEO.publish(stream, source="ffmpeg")
             stream = b""
             continue
         piece = os.read(descriptor, 65536)
@@ -474,7 +477,7 @@ def publish_stream(pipe):
             return
         frames, stream = split_frames(stream + piece)
         for frame in frames:
-            VIDEO.publish(frame)
+            VIDEO.publish(frame, source="ffmpeg")
 
 
 def encoder_command(source, key_every, bitrate=None):
@@ -503,14 +506,19 @@ def encoder_command(source, key_every, bitrate=None):
     ]
 
 
+def request_ffmpeg():
+    # Only the existing background installer (without SESSION_TOKEN) may
+    # install anything. Repeated signals for the same job are harmless.
+    if os.environ.get("SIM_NATIVE") == "true" and os.environ.get("RUNNER_TEMP"):
+        with open(os.path.join(os.environ["RUNNER_TEMP"], "ffmpeg.request"), "a"):
+            pass
+
+
 def wait_for_ffmpeg():
     announced = False
     while shutil.which("ffmpeg") is None:
         if not announced:
-            # The installer runs in the workflow without SESSION_TOKEN.
-            if os.environ.get("SIM_NATIVE") == "true" and os.environ.get("RUNNER_TEMP"):
-                with open(os.path.join(os.environ["RUNNER_TEMP"], "ffmpeg.request"), "a"):
-                    pass
+            request_ffmpeg()
             log("waiting for ffmpeg; single pictures are served meanwhile")
             announced = True
         time.sleep(2)
@@ -1001,19 +1009,26 @@ class Window:
             threading.Thread(target=self.first_picture, daemon=True).start()
 
     def first_picture(self):
-        """One on-demand picture can make the window usable while H.264 starts."""
+        """Open on a still image while H.264 starts. An empty or partial
+        screenshot during launch must not permanently consume that chance."""
+        fast = os.environ.get("SIM_FAST") == "true"
         with VIDEO.changed:
-            if VIDEO.changed.wait_for(lambda: VIDEO.codec is not None, timeout=3):
+            if VIDEO.changed.wait_for(lambda: VIDEO.codec is not None, timeout=1 if fast else 3):
                 return
-        if not self.native or not self.id or os.path.exists(STOP_FILE):
-            return
-        frame = FRAMES.after(0, 16)
-        if not frame or not self.native or VIDEO.codec is not None:
-            return
-        _, kind, data = frame
-        if kind == "image/jpeg" and data and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
-            STARTUP["first_jpeg_ms"] = VIDEO.clock_us() // 1000
-            log("window picture is ready")
+        cursor = 0
+        for _ in range(3 if fast else 1):
+            if (not self.native and not fast) or not self.id or os.path.exists(STOP_FILE) or VIDEO.codec:
+                return
+            frame = FRAMES.after(cursor, 13 if fast else 16)
+            if not frame:
+                continue
+            if VIDEO.codec or (not self.native and not fast):
+                return
+            cursor, kind, data = frame
+            if kind == "image/jpeg" and data and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
+                STARTUP["first_jpeg_ms"] = VIDEO.clock_us() // 1000
+                log("window picture is ready")
+                return
 
     # Seeing
 
@@ -1023,9 +1038,11 @@ class Window:
                 self.stream()
             except Exception as error:
                 log(f"window stream stopped: {error}. Trying ffmpeg.")
-                self.native = False
                 VIDEO.restart()
         wait_for_ffmpeg()
+        # Keep JPEGs and input in window coordinates while the encoder is
+        # being prepared. Only the screen recorder uses a clipped rectangle.
+        self.native = False
         while True:
             try:
                 if self.record():
@@ -1033,6 +1050,32 @@ class Window:
             except Exception as error:
                 log(f"recording stopped: {error}")
             time.sleep(1)
+
+    def watch_first_video(self, helper, ready):
+        """One deadline for the first decodable keyframe, including fallback
+        preparation. Do not disturb a slow native stream until we can replace it."""
+        deadline = time.monotonic() + 45
+        if os.environ.get("SIM_FAST") == "true":
+            if ready.wait(12):
+                return
+            STARTUP["video_fallback_ms"] = VIDEO.clock_us() // 1000
+            if not shutil.which("ffmpeg"):
+                log("no keyframe yet, preparing ffmpeg while window capture continues")
+                try:
+                    request_ffmpeg()
+                except OSError:
+                    log("could not signal the fallback installer")
+            while not shutil.which("ffmpeg"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if ready.wait(min(1, remaining)):
+                    return
+        elif ready.wait(max(0, deadline - time.monotonic())):
+            return
+        if not ready.is_set() and VIDEO.codec is None and helper.poll() is None:
+            log("no first keyframe, switching from native window capture")
+            helper.kill()
 
     def stream(self):
         """Read complete H.264 frames directly from the window helper.
@@ -1048,16 +1091,19 @@ class Window:
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as helper:
             # ScreenCaptureKit may need several seconds just to open Device
             # Hub after a cold boot. JPEGs remain available during startup.
-            timeout = threading.Timer(45, helper.kill)
-            timeout.start()
+            ready = threading.Event()
+            guard = threading.Thread(target=self.watch_first_video, args=(helper, ready), daemon=True)
+            guard.start()
             try:
-                while not self.read_frame(helper.stdout):
-                    pass  # A window move can arrive before any video.
-                timeout.cancel()
+                # Geometry updates, deltas and malformed keyframes cannot
+                # start a decoder. Keep the watchdog until VIDEO accepted one.
+                while not self.read_frame(helper.stdout) or VIDEO.codec is None:
+                    pass
+                ready.set()
                 while True:
                     self.read_frame(helper.stdout)
             finally:
-                timeout.cancel()
+                ready.set()
                 helper.kill()
 
     def read_frame(self, pipe):
@@ -1082,7 +1128,7 @@ class Window:
                 capture, queued, elapsed = extra
                 timing = {"capture": capture, "queue_us": queued, "encode_us": elapsed,
                           "press_us": self.press_us, "release_us": self.release_us}
-            VIDEO.publish(data, timing)
+            VIDEO.publish(data, timing, source="native")
         return bool(data)
 
     def record(self):
@@ -1163,7 +1209,18 @@ class Window:
                     FRAMES.put(self.picture(target))
                 except Exception as error:
                     log(f"picture failed: {error}")
+                    if self.native and os.environ.get("SIM_FAST") == "true" and not VIDEO.codec:
+                        # The window selected during launch may have been
+                        # replaced. Refresh its ID and input bounds together.
+                        try:
+                            self.look()
+                        except Exception:
+                            pass
                     time.sleep(1)
+                    # Wake only pending callers. Their predicate requests
+                    # another capture without waiting out the long poll.
+                    with FRAMES.changed:
+                        FRAMES.changed.notify_all()
 
     def picture(self, target):
         """One picture of the window, written to `target` and handed back."""
@@ -1175,6 +1232,12 @@ class Window:
             ["screencapture", "-x", *source, "-t", "jpg", target],
             check=True, capture_output=True, timeout=15,
         )
+        if (os.environ.get("SIM_FAST") == "true" and not SETTLE
+                and "first_jpeg_ms" not in STARTUP and "first_video_ms" not in STARTUP):
+            # A JPEG can be perfectly formed and still show an unlit device.
+            # Reuse the native thumbnail check only at startup.
+            if subprocess.run([HELPER, "lit", target], capture_output=True, timeout=4).returncode:
+                raise RuntimeError("initial simulator picture is black or unreadable")
         with open(target, "rb") as file:
             return file.read()
 

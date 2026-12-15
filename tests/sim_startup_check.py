@@ -16,7 +16,7 @@ export RUNNER_TEMP="$PWD"
 export GITHUB_ENV="$PWD/env"
 export GITHUB_OUTPUT="$PWD/output"
 export SIM_UDID=ABC SIM_NATIVE=true BUILD_PROJECT=Demo.xcodeproj
-if [[ "$CASE" == fast-small ]]; then
+if [[ "$CASE" == fast-small || "$CASE" == bad-pid || "$CASE" == wrong-bundle ]]; then
   export SIM_FAST=true SIM_DISPLAY_READY=ABC
 elif [[ "$CASE" == sequential ]]; then
   export SIM_INITIAL_APP="build/Build/Products/Debug-iphonesimulator/Our Demo.app"
@@ -55,7 +55,7 @@ xcrun() {
       [[ -f ready ]] || return 83
       [[ "$3" == ABC && "$4" == "build/Build/Products/Debug-iphonesimulator/Our Demo.app" ]]
       : > installing
-      if [[ "$CASE" == overlap || "$CASE" == fast-small ]]; then wait_for_file opening; fi
+      if [[ "$CASE" == overlap ]]; then wait_for_file opening; fi
       if [[ "$CASE" == install-error ]]; then echo "install refused" >&2; return 41; fi
       : > installed ;;
     launch)
@@ -63,6 +63,11 @@ xcrun() {
       [[ "$3" == "--stdout=$PWD/app.out" && "$4" == "--stderr=$PWD/app.err" ]] || return 75
       [[ -f app.out && -f app.err && "$SIMCTL_CHILD_NSUnbufferedIO$SIMCTL_CHILD_OS_ACTIVITY_DT_MODE" == YESYES ]] || return 76
       if [[ "$CASE" == launch-error ]]; then echo "launch refused" >&2; return 42; fi
+      if [[ "${SIM_FAST:-}" == true && -f opening ]]; then return 89; fi
+      echo launch >> attempts
+      if [[ "$CASE" == bad-pid ]]; then echo "be.example.Demo: 0"; return; fi
+      if [[ "$CASE" == wrong-bundle ]]; then echo "be.other.App: 123"; return; fi
+      if [[ "$CASE" == fast-small ]]; then echo "notice from simctl"; fi
       : > launched
       echo "be.example.Demo: 54321" ;;
     *) return 77 ;;
@@ -86,9 +91,9 @@ python3() {
   [[ "$1" == .github/swiftbridge/sim_runtime.py && "$3" == "$PWD/sim_screen" ]] || return 78
   case "$2" in
     preopen-window)
-      [[ -f ready && "$SIM_READY_UDID" == ABC ]] || return 84
+      [[ -f ready && "${SIM_BOOTED:-}" == ABC ]] || return 84
       : > opening
-      if [[ "$CASE" == overlap || "$CASE" == fast-small ]]; then wait_for_file installing; fi
+      if [[ "$CASE" == overlap ]]; then wait_for_file installing; fi
       if [[ "$CASE" == early-error ]]; then echo "helper unavailable"; return 2; fi
       echo SIM_WINDOW_REQUESTED=ABC >> "$GITHUB_ENV" ;;
     session-window)
@@ -112,6 +117,10 @@ set -eu
 export SESSION_TOKEN=local-test SCREEN_ROUTE=window SIM_NATIVE=true
 export RUNNER_TEMP="$PWD" GITHUB_ENV="$PWD/env"
 echo local > tunnel.url
+if [[ "$FIRST" == backup* ]]; then
+  export SIM_FAST=true
+  touch ffmpeg.request
+fi
 nohup() {
   echo 'agent listening'
   echo "$FIRST"
@@ -119,19 +128,23 @@ nohup() {
 grep() {
   if [[ "$1" == -qE ]] && ! command grep "$@"; then
     echo waiting >> waited
-    echo 'video is live' >> agent.log
+    if [[ "$FIRST" == backup-stalled ]]; then return 1; fi
+    echo 'window picture is ready' >> agent.log
     return 1
   fi
   command grep "$@"
 }
-sleep() { command sleep .02; }
+sleep() { :; }
 """
-    for first in ("window picture is ready", "video is live", "starting window capture"):
+    for first in ("window picture is ready", "video is live", "starting window capture",
+                  "backup-starting", "backup-stalled"):
         with tempfile.TemporaryDirectory(prefix="native start ") as name:
             result = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", start + script],
                                     cwd=name, env=dict(env, FIRST=first), text=True, capture_output=True, timeout=8)
-            assert result.returncode == 0, (first, result)
-            assert (Path(name) / "waited").exists() == (first == "starting window capture"), first
+            assert result.returncode == int(first == "backup-stalled"), (first, result)
+            assert (Path(name) / "waited").exists() == (first.startswith(("starting", "backup"))), first
+            if first == "backup-stalled":
+                assert "No simulator picture" in result.stdout
 
 
 def check_fast_selection(workflow, bash, env):
@@ -242,7 +255,7 @@ def main():
             assert (result.returncode == 0) == ok, (phase, request, result)
             assert ok or "branch changed" in result.stdout
     for case in ("small", "fast-small", "sequential", "stale", "overlap", "early-error", "denied", "missing", "install-error", "launch-error",
-                 "gone", "gone-window", "gone-build", "gone-session"):
+                 "bad-pid", "wrong-bundle", "gone", "gone-window", "gone-build", "gone-session"):
         commands = script
         if case == "gone-session":
             commands = STUBS + '\nCASE=gone\nMINUTES=5\n' + step(workflow, "Open session")
@@ -259,6 +272,11 @@ def main():
                 assert not (folder / "output").exists() and not (folder / "ffmpeg.request").exists()
                 continue
             probes = (folder / "probes").read_text().splitlines()
+            if case in ("bad-pid", "wrong-bundle"):
+                assert result.returncode and "did not confirm a process" in result.stdout, result
+                assert (folder / "attempts").read_text().splitlines() == ["launch"]
+                assert not (folder / "checked").exists() and len(probes) == 2
+                continue
             if case in ("install-error", "launch-error"):
                 assert len(probes) == 2, (case, result)
                 assert result.returncode == (41 if case == "install-error" else 42), (case, result)
@@ -267,7 +285,7 @@ def main():
                 continue
             assert result.returncode == 0, (case, result.stdout, result.stderr)
             assert (folder / "lookup").exists() == (case != "sequential"), case
-            assert (folder / "opening").exists() == (case not in ("small", "sequential", "missing")), case
+            assert (folder / "opening").exists() == (case not in ("small", "fast-small", "sequential", "missing")), case
             assert (folder / "checked").exists() == (case != "missing"), case
             fields = dict(line.split("=", 1) for line in (folder / "env").read_text().splitlines())
             assert fields["APP_PID"] == "54321" and fields["APP_BUNDLE_ID"] == "be.example.Demo"
@@ -293,7 +311,7 @@ def main():
             assert result.returncode == int(lost), result
             assert ("error: Simulator on the Mac:" in result.stdout) == lost
     check_native_start(workflow, bash, env)
-    print("ok: 5 project preparation, 2 IPA, 14 startup, 3 first picture and 2 shutdown scenarios")
+    print("ok: 5 project preparation, 2 IPA, 16 startup, 5 first picture and 2 shutdown scenarios")
 
 
 if __name__ == "__main__":

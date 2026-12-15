@@ -751,9 +751,17 @@ the display before boot. In regular mode it opens the window after launch.
 Macs with five or more cores can request Device Hub during installation.
 With `--fast`, device selection starts as soon as the runner identifies
 Xcode. It overlaps cache restore, helper compilation and project generation.
-Once the simulator has booted, a small Fast runner with a prepared display
-can also open Simulator.app during installation. The workflow rechecks
-the window after launch before using it for input or capture.
+On a small Fast runner a ready helper can set up the display while Xcode
+builds the app. A successful terminal boot report for the chosen device
+saves another inventory scan. An inconclusive report still triggers the
+device check. Fast keeps Simulator.app closed on these runners until the
+app launch returns its bundle identifier and process ID.
+
+The window helper asks for a keyframe immediately. If Fast is still waiting
+for one after 12 seconds it prepares the backup encoder in the same job.
+A usable JPEG can open the viewer during this wait. If neither a picture
+nor video arrives, the interactive Fast window route stops after about
+46 seconds of waiting for capture. It does not start another Mac.
 
 On macOS 14 and later the workflow prepares the tunnel and window helper
 in the background. The normal window route can start without Homebrew.

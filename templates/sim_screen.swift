@@ -13,7 +13,7 @@
 //   sim_screen stream ID RATE EDGE   sends H.264 frames of that window
 //   sim_screen serve                 takes input commands, one per line
 //   sim_screen pose Closed|Open      selects the Duo display in Device Hub
-//   sim_screen lit PNG               rejects a powered-off display
+//   sim_screen lit IMAGE             rejects a powered-off display
 //   sim_screen elements              prints what is in the device window, as
 //                                    macOS accessibility describes it, in JSON
 //
@@ -169,6 +169,7 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
     private var width = 0
     private var height = 0
     private var encoder: VTCompressionSession?
+    private var needsKeyFrame = true
     private var pending = 0
     private var latest: CMSampleBuffer?
     private var arrived: UInt64 = 0
@@ -226,6 +227,10 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
         _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                                  value: kCFBooleanTrue)
         encoder = session
+        needsKeyFrame = true
+        // Let VideoToolbox allocate before ScreenCaptureKit delivers pixels.
+        // A system that cannot preallocate can still encode on demand.
+        _ = VTCompressionSessionPrepareToEncodeFrames(session)
         // The agent times initial capture, including starting ScreenCaptureKit.
         // Only watch subsequent resizes here. A still screen has no heartbeat.
         guard sent > 0 else { return }
@@ -276,9 +281,12 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
         let capture = captures
         let started = DispatchTime.now().uptimeNanoseconds
         let queued = (started - arrived) / 1_000
+        let first = needsKeyFrame
+        let options: CFDictionary? = first
+            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let result = VTCompressionSessionEncodeFrame(
             session, imageBuffer: image, presentationTimeStamp: sample.presentationTimeStamp,
-            duration: .invalid, frameProperties: nil, infoFlagsOut: nil
+            duration: .invalid, frameProperties: options, infoFlagsOut: nil
         ) { [weak self] status, flags, encoded in
             guard let self else { return }
             let elapsed = (DispatchTime.now().uptimeNanoseconds - started) / 1_000
@@ -286,14 +294,24 @@ final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard self.encoder === session else { return }
                 self.pending -= 1
                 guard status == noErr else { fail("H.264 encoding failed (\(status))") }
-                if let encoded {
+                if let encoded, CMSampleBufferDataIsReady(encoded), encoded.dataBuffer != nil {
                     let timing = self.timed ? " \(capture) \(queued) \(elapsed)" : ""
                     self.writeFrame(annexB(encoded), timing: timing)
+                } else if first {
+                    self.needsKeyFrame = true
                 }
                 self.encodeLatest()
             }
         }
         if result != noErr { fail("could not encode the window (\(result))") }
+        if first {
+            needsKeyFrame = false
+            // A stationary window might not send another sample. Drain just
+            // the first frame. The callback above only queues its write.
+            let status = VTCompressionSessionCompleteFrames(
+                session, untilPresentationTimeStamp: sample.presentationTimeStamp)
+            if status != noErr { fail("could not finish the first video frame (\(status))") }
+        }
     }
 
     func record(_ id: Int) async throws {

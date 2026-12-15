@@ -190,22 +190,38 @@ def verify_device(udid):
             return
 
 
-def boot(udid, cancelled=None):
+def wait_for_boot(udid, cancelled=None):
     # Pick already verified the runtime. Avoid listing the entire inventory
     # while the device is starting, when CoreSimulator can be very busy.
     print("Waiting up to 180 seconds for the simulator to finish booting.", flush=True)
     began = time.monotonic()
     try:
         options = {"cancelled": cancelled} if cancelled is not None else {}
-        command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180, **options)
+        if os.environ.get("SIM_FAST") == "true":
+            # A saturated runner can spend seconds just spawning xcrun.
+            options["include_spawn"] = True
+        output = command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180, **options)
     except SimulatorError as error:
         try:
             check_device(udid, booted=False)
         except SimulatorError as reason:
             raise SimulatorError(f"{error}. {reason}") from error
         raise SimulatorError(f"{error}. Retry on a fresh runner.") from error
+    return round((time.monotonic() - began) * 1000), output
+
+
+def boot(udid, cancelled=None):
+    elapsed, _ = wait_for_boot(udid, cancelled)
     print("Simulator is ready.", flush=True)
-    return round((time.monotonic() - began) * 1000)
+    return elapsed
+
+
+def finished_boot(output):
+    """Only trust an explicit successful terminal report from this bootstatus.
+    A zero exit on its own can also mean that data migration failed."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return (len(lines) >= 2 and lines[-1] == "Finished"
+            and re.search(r"\bStatus=4294967295,\s*isTerminal=YES\b", lines[-2]) is not None)
 
 
 def build_command(project, scheme, udid, jobs=None, wait=120):
@@ -347,6 +363,11 @@ def compile_session():
     with ThreadPoolExecutor(max_workers=1) as worker:
         cancelled = Event()
         booting = worker.submit(boot, udid, cancelled) if jobs else None
+        # On a small Fast runner use otherwise idle preparation time. Keep
+        # Xcode compilation and the CPU-heavy cold boot strictly separated.
+        display = None
+        if not jobs and os.environ.get("SIM_FAST") == "true" and display_helper():
+            display = worker.submit(prepare_before_boot, udid)
         print(f"Compiling on {cores} cores, simulator boot "
               f"{'in parallel' if booting else 'after compilation'}.", flush=True)
         began = time.monotonic()
@@ -369,17 +390,31 @@ def compile_session():
             print(f"Parallel simulator boot took {milliseconds} ms.", flush=True)
         else:
             finish_helper()
-            prepare_before_boot(udid)
+            if display:
+                display.result()
+            else:
+                prepare_before_boot(udid)
 
 
 def session_boot():
     udid = os.environ["SIM_UDID"]
+    confirmed = False
     if os.environ.get("SIM_BOOTED") == udid:
         print("The simulator finished booting alongside the build.")
     else:
-        milliseconds = boot(udid)
+        if os.environ.get("SIM_FAST") == "true":
+            # There is no intervening compile on this path. The exact UDID's
+            # final bootstatus is fresher than a second full inventory.
+            milliseconds, output = wait_for_boot(udid)
+            confirmed = finished_boot(output)
+        else:
+            milliseconds = boot(udid)
         export(SIM_BOOT_MS=str(milliseconds))
         print(f"Simulator boot took {milliseconds} ms.", flush=True)
+    if confirmed:
+        export(SIM_DEVICE_CHECK_MS="0", SIM_BOOT_CONFIRMED="true")
+        print("Boot completion confirmed by bootstatus for the selected device.", flush=True)
+        return
     # Keep the pre-install check in this process. Starting a new step
     # immediately after a cold boot can take a minute on a small Mac.
     began = time.monotonic()
@@ -423,18 +458,23 @@ def prepare_display(helper):
             print(f"Leaving the runner's display settings unchanged ({error}).")
 
 
-def prepare_before_boot(udid):
-    """On a small hosted Mac, do display setup before the simulator is busy.
-    Never wait for the helper here or open a device before launch."""
+def display_helper():
     if os.environ.get("SIM_NATIVE") != "true" or os.environ.get("SIM_RUNNER_ENVIRONMENT") != "github-hosted":
         return
     folder = Path(os.environ["RUNNER_TEMP"])
     helper = folder / "sim_screen"
-    if not (folder / "helper.done").is_file() or not os.access(helper, os.X_OK):
+    if (folder / "helper.done").is_file() and os.access(helper, os.X_OK):
+        return str(helper)
+
+
+def prepare_before_boot(udid):
+    """Prepare a small hosted Mac's display without opening the simulator."""
+    helper = display_helper()
+    if not helper:
         return
     began = time.monotonic()
     try:
-        prepare_display(str(helper))
+        prepare_display(helper)
     except SimulatorError as error:
         print(f"Will retry display setup after launch ({error}).")
         return
@@ -446,16 +486,13 @@ def prepare_before_boot(udid):
 def preopen_window(helper, udid):
     """Request the window during installation. Check it after the app launches."""
     fast = os.environ.get("SIM_FAST") == "true"
-    ready = (fast and os.environ.get("SIM_READY_UDID") == udid
-             and os.environ.get("SIM_DISPLAY_READY") == udid)
-    if not ready and (os.environ.get("SIM_BOOTED") != udid or (os.cpu_count() or 0) < 5):
+    if os.environ.get("SIM_BOOTED") != udid or (os.cpu_count() or 0) < 5:
         return
     began = time.monotonic()
     kind, launch = selected_host(udid)
     if kind != "hub" and not fast:
         return
-    if not ready:
-        prepare_display(helper)
+    prepare_display(helper)
     command(launch, 15)
     elapsed = round((time.monotonic() - began) * 1000)
     export(SIM_WINDOW_REQUESTED=udid, SIM_WINDOW_PREP_MS=str(elapsed))

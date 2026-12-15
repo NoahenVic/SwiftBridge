@@ -103,16 +103,34 @@ session. Record the job duration including cleanup separately to compare
 Mac usage. On 15 December 2026 the earlier Fast implementation at
 `cf92ef6` displayed the first JPEG in 375.2 seconds on a three-core
 Mac with Xcode 26.6. The tap was unconfirmed. Boot took 109.9 seconds,
-installation 78 seconds and launch 8 seconds. These are historical
-measurements. The revised scheduling still needs a hosted measurement.
+installation 78 seconds and launch 8 seconds.
+
+At `34a7366` the same test profile spent 306 seconds in the queue.
+The viewer connected after 758.4 seconds from the command. The simulator
+boot took 173.6 seconds, device verification 10.7 seconds, installation
+68 seconds and launch 91 seconds. The Mac produced a JPEG. The viewer
+received zero video frames and never recognized the demo, so the test
+sent no tap. The native stream ended after 45 seconds. One observation
+per version cannot establish how much opening the window during install
+affected launch time.
 
 Device selection now starts before the cache restores. Compare
 `runner.pick_s` with `runner.project_s` and the remaining wait in
 `runner.pick_wait_s`. Only the remaining wait is added to generation time.
 `runner.parallel` describes boot alongside compilation on five or more
-cores. `runner.window_prep_ms` covers the early window request, which
-can also occur during installation on a small Fast Mac after successful
-display preparation. The workflow still checks the window after launch.
+cores. On these larger runners `runner.window_prep_ms` covers the early
+window request. Small Fast runners now wait for the app's process ID
+before opening the window. A ready helper can prepare the display during
+compilation. When `runner.boot_confirmed` is true the selected simulator
+reported successful completion directly and no extra preinstall inventory
+was needed. Session opening still checks the device.
+
+`runner.video_fallback_ms` records when Fast requested backup video,
+relative to agent start. `runner.video_source` identifies the encoder
+that delivered a keyframe. A late native keyframe can still win while
+ffmpeg is being prepared. Only the visible red-to-green response measures
+startup success. These changes have been tested locally and still need
+a hosted measurement.
 
 The `inputs` array tracks press, release, send and acknowledgement times
 relative to the viewer. `via` distinguishes the socket from HTTP.

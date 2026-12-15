@@ -608,20 +608,62 @@ class RuntimeTests(unittest.TestCase):
                 run.assert_not_called()
                 export.assert_not_called()
 
-    def test_small_fast_window_needs_a_checked_device_and_prepared_display(self):
+    def test_small_fast_window_does_not_compete_with_install_or_launch(self):
         with patch.dict(os.environ, {"SIM_FAST": "true", "SIM_DISPLAY_READY": "ABC"}, clear=True), \
                 patch.object(os, "cpu_count", return_value=3), patch.object(runtime, "prepare_display") as display, \
                 patch.object(runtime, "selected_host", return_value=("simulator", ["open"])), \
                 patch.object(runtime, "command") as run, patch.object(runtime, "export") as export:
             runtime.preopen_window("helper", "ABC")
-            os.environ["SIM_READY_UDID"] = "other"
-            runtime.preopen_window("helper", "ABC")
             run.assert_not_called()
-            os.environ["SIM_READY_UDID"] = "ABC"
-            runtime.preopen_window("helper", "ABC")
+            export.assert_not_called()
+            with patch.object(runtime, "window") as open_after_launch:
+                runtime.session_window("helper", "ABC")
+                open_after_launch.assert_called_once_with("helper", "ABC")
             display.assert_not_called()
-            run.assert_called_once_with(["open"], 15)
-            self.assertEqual(export.call_args.kwargs["SIM_WINDOW_REQUESTED"], "ABC")
+
+    def test_only_a_fresh_terminal_fast_boot_can_replace_the_inventory_probe(self):
+        complete = "[timestamp] Status=4294967295, isTerminal=YES, Elapsed=02:53.\n\tFinished\n"
+        for output in (complete, "Finished", "", complete.replace("YES", "NO"),
+                       complete + "not ready", "Status=3, isTerminal=YES\nData Migration Failed"):
+            with self.subTest(output=output), patch.dict(os.environ, {"SIM_UDID": "ABC", "SIM_FAST": "true"}, clear=True), \
+                    patch.object(runtime, "command", return_value=output) as cmd, \
+                    patch.object(runtime, "verify_device") as verify, \
+                    patch.object(runtime, "export", side_effect=os.environ.update):
+                runtime.session_boot()
+                cmd.assert_called_once_with(["xcrun", "simctl", "bootstatus", "ABC", "-b"], 180, include_spawn=True)
+                self.assertEqual(verify.call_count, int(output != complete))
+                self.assertEqual(os.environ.get("SIM_BOOT_CONFIRMED") == "true", output == complete)
+                self.assertIn("SIM_DEVICE_CHECK_MS", os.environ)
+                os.environ["SIM_BOOTED"] = "ABC"
+                verify.reset_mock()
+                runtime.session_boot()
+                verify.assert_called_once_with("ABC")
+                self.assertEqual(cmd.call_count, 1)
+
+    def test_small_fast_display_preparation_does_not_delay_compilation(self):
+        preparing, compiling = threading.Event(), threading.Event()
+
+        def display(udid):
+            self.assertEqual(udid, "ABC")
+            preparing.set()
+            self.assertTrue(compiling.wait(2))
+
+        def compile_app(command, booting):
+            self.assertIsNone(booting)
+            compiling.set()
+            self.assertTrue(preparing.wait(2))
+            return 0
+
+        with patch.dict(os.environ, {"SIM_FAST": "true", "SIM_UDID": "ABC", "SCHEME": "Demo"}, clear=True), \
+                patch.object(Path, "glob", return_value=[Path("Demo.xcodeproj")]), \
+                patch.object(os, "cpu_count", return_value=3), patch.object(runtime, "export"), \
+                patch.object(runtime, "display_helper", return_value="helper"), \
+                patch.object(runtime, "prepare_before_boot", side_effect=display) as prepare, \
+                patch.object(runtime, "run_build", side_effect=compile_app), \
+                patch.object(runtime, "boot") as boot:
+            runtime.compile_session()
+            prepare.assert_called_once_with("ABC")
+            boot.assert_not_called()
 
     def test_fast_simulator_window_keeps_the_core_gate_and_fits_after_launch(self):
         launch = ["open", "-a", "Simulator.app", "--args", "-CurrentDeviceUDID", "ABC"]

@@ -344,6 +344,26 @@ fn contains_only(apple: &Apple, draft: &str, version: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// A prompt can stay open while a build expires or its eligibility
+/// changes. Re-read the exact selection before saving or submitting.
+fn recheck_build(
+    apple: &Apple,
+    app: &str,
+    marketing: &str,
+    build: &Build,
+    issue: fn(&Build) -> Option<&'static str>,
+) -> Result<()> {
+    let refreshed = builds::list(apple, app, marketing, Some(&build.number))?;
+    let current = refreshed
+        .first()
+        .filter(|b| b.id == build.id)
+        .context("The selected build changed. Check TestFlight before continuing.")?;
+    if let Some(reason) = issue(current) {
+        bail!("{} · {reason}", current.summary());
+    }
+    Ok(())
+}
+
 pub(super) fn submit(
     apple: &Apple,
     app: &str,
@@ -364,16 +384,7 @@ pub(super) fn submit(
         bail!("{} · {reason}", build.summary());
     }
     let live = check_version()?;
-    // The operator may have spent a long time in the prompt or editing
-    // the listing. Verify eligibility on the exact build again before writes.
-    let refreshed = builds::list(apple, app, marketing, Some(&build.number))?;
-    let current = refreshed
-        .first()
-        .filter(|b| b.id == build.id)
-        .context("The selected build changed. Check TestFlight before submitting.")?;
-    if let Some(reason) = current.review_issue() {
-        bail!("{} · {reason}", current.summary());
-    }
+    recheck_build(apple, app, marketing, build, Build::review_issue)?;
     let (review, attached) = match draft(apple, app, Some(version_id))? {
         Some(existing) => existing,
         None => {
@@ -407,9 +418,12 @@ pub(super) fn submit(
         id(&item["data"], "reviewSubmissionItems")?;
     }
     check_version()?;
+    // The version and item can still look ready after another client
+    // submits or cancels the review. Check the owning review as well as
+    // its current items. Never follow a replacement draft into submission.
     ensure!(
-        contains_only(apple, &review, version_id)?,
-        "The review draft does not contain the selected version yet."
+        matches!(draft(apple, app, Some(version_id))?, Some((id, true)) if id == review),
+        "The selected review draft changed or is not visible yet. Check App Store Connect before retrying."
     );
     let response = apple.write(
         "PATCH",
@@ -552,6 +566,7 @@ pub(super) fn run_with_confirmation(
             &account.app_id,
             current.as_ref().map(|v| v.id.as_str()),
         )?;
+        recheck_build(apple, &account.app_id, &p.version, build, issue)?;
         prepare(apple, &account.app_id, &p.version, build, current.as_ref())?
     };
     ui::ok(format!("Selected {label} · Manual release"));

@@ -710,6 +710,7 @@ fn prepare_only_reuses_a_shorter_draft_and_never_submits_or_releases_it() {
                 (200, old.clone()),
                 (200, old.clone()),
                 (200, json!({"data":[]})),
+                (200, build_reply("MISSING_EXPORT_COMPLIANCE")),
                 (200, json!({"data":{"type":"appStoreVersions","id":"v-1"}})),
             ]);
         }
@@ -828,6 +829,7 @@ fn submits_only_the_selected_version_and_can_resume_a_matching_draft() {
         }
         replies.extend([
             (200, version("b-7")),
+            (200, draft()),
             (200, items()),
             (
                 200,
@@ -887,12 +889,46 @@ fn never_submits_unrelated_items_or_a_changed_build() {
             (200, draft()),
             (200, items()),
             (200, version("b-7")),
+            (200, draft()),
             (200, unrelated),
         ],
     ] {
         let (api, calls) = server(replies);
         assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
         assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+    }
+}
+
+#[test]
+fn a_review_that_changed_while_the_version_still_looks_ready_is_not_submitted() {
+    for state in ["WAITING_FOR_REVIEW", "CANCELING", "replaced", "missing"] {
+        let mut current = draft();
+        match state {
+            "replaced" => current["data"][0]["id"] = json!("r-2"),
+            "missing" => current["data"] = json!([]),
+            state => {
+                current["data"][0]["attributes"]["state"] = json!(state);
+                current["data"][0]["relationships"]["appStoreVersionForReview"]["data"] =
+                    json!({"type":"appStoreVersions","id":"v-1"});
+            }
+        }
+        let mut replies = vec![
+            (200, version("b-7")),
+            (200, build_reply("IN_BETA_TESTING")),
+            (200, draft()),
+            (200, items()),
+            (200, version("b-7")),
+            (200, current),
+        ];
+        if state == "replaced" {
+            // Even the same version on a new review needs its own confirmation.
+            replies.push((200, items()));
+        }
+        let (api, calls) = server(replies);
+        assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
+        let calls = calls.join().unwrap();
+        assert!(calls.iter().all(|c| c.method == "GET"));
+        assert!(calls[5].url.starts_with("/v1/apps/123/reviewSubmissions?"));
     }
 }
 
@@ -915,6 +951,7 @@ fn a_manual_version_stays_pending_until_a_separate_release_confirmation() {
         (200, draft()),
         (200, items()),
         (200, ready),
+        (200, draft()),
         (200, items()),
         (
             200,
@@ -954,8 +991,8 @@ fn a_manual_version_stays_pending_until_a_separate_release_confirmation() {
     assert_eq!(
         writes,
         [
-            (10, "PATCH", "/v1/reviewSubmissions/r-1"),
-            (15, "POST", "/v1/appStoreVersionReleaseRequests"),
+            (11, "PATCH", "/v1/reviewSubmissions/r-1"),
+            (16, "POST", "/v1/appStoreVersionReleaseRequests"),
         ]
     );
 }
@@ -984,6 +1021,98 @@ fn cancelling_at_either_app_store_prompt_leaves_the_listing_and_review_untouched
         .unwrap();
         assert_eq!(prompts, [phrase]);
         assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
+    }
+}
+
+#[test]
+fn preparing_a_draft_rechecks_the_exact_build_after_consent() {
+    let eligible = || build_reply("READY_FOR_BETA_TESTING");
+    let mut internal = eligible();
+    internal["data"][0]["attributes"]["buildAudienceType"] = json!("INTERNAL_ONLY");
+    let mut expired = eligible();
+    expired["data"][0]["attributes"]["expired"] = json!(true);
+    let mut changed = eligible();
+    changed["data"][0]["id"] = json!("b-other");
+    for (prepare_only, refreshed) in [
+        (true, internal),
+        (true, expired),
+        (false, changed),
+        (false, build_reply("MISSING_EXPORT_COMPLIANCE")),
+        (false, json!({"data":[]})),
+    ] {
+        let (api, calls) = server(vec![
+            (200, eligible()),
+            (200, version("b-6")),
+            (200, version("b-6")),
+            (200, json!({"data":[]})),
+            (200, refreshed),
+        ]);
+        let result = review::run_with_confirmation(
+            &api,
+            &account(),
+            &demo_project(),
+            Some("7"),
+            prepare_only,
+            |phrase| {
+                assert_eq!(phrase, "prepare 7");
+                Ok(true)
+            },
+        );
+        assert!(result.is_err());
+        let calls = calls.join().unwrap();
+        assert!(
+            calls.iter().all(|c| c.method == "GET"),
+            "a stale selection changed the draft"
+        );
+        assert!(calls[4].url.starts_with("/v1/builds?") && calls[4].url.contains("1.0.0"));
+    }
+}
+
+#[test]
+fn retrying_an_interrupted_draft_save_reuses_the_saved_manual_selection() {
+    let mut project = demo_project();
+    project.version = "1.0".into();
+    for create in [true, false] {
+        let empty = || json!({"data":[]});
+        let before = if create { empty() } else { version("b-6") };
+        let eligible = || build_reply("MISSING_EXPORT_COMPLIANCE");
+        let mut replies = vec![
+            (200, eligible()),
+            (200, before.clone()),
+            (200, before),
+            (200, empty()), // no review in progress
+            (200, eligible()),
+        ];
+        if create {
+            replies.push((200, empty())); // no other editable version
+        }
+        replies.extend([
+            (0, Value::Null), // saved, but the reply was interrupted
+            (200, eligible()),
+            (200, version("b-7")),
+            (200, empty()),
+            (200, json!({"data":{"attributes":{}}})),
+        ]);
+        let (api, calls) = server(replies);
+        let problem =
+            review::run_with_confirmation(&api, &account(), &project, Some("7"), true, |phrase| {
+                assert_eq!(phrase, "prepare 7");
+                Ok(true)
+            })
+            .unwrap_err();
+        assert!(problem.to_string().contains("unreadable"));
+        review::run_with_confirmation(&api, &account(), &project, Some("7"), true, |_| {
+            panic!("the saved selection already matches")
+        })
+        .unwrap();
+        let calls = calls.join().unwrap();
+        let writes: Vec<_> = calls.iter().filter(|c| c.method != "GET").collect();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].method, if create { "POST" } else { "PATCH" });
+        let saved = &writes[0].body["data"];
+        assert_eq!(saved["type"], "appStoreVersions");
+        assert_eq!(saved["attributes"]["releaseType"], "MANUAL");
+        assert_eq!(saved["relationships"]["build"]["data"]["id"], "b-7");
     }
 }
 
@@ -1034,6 +1163,7 @@ fn interrupted_review_writes_resume_without_a_second_submission_or_release() {
                 (200, draft()),
                 (200, items()),
                 (200, version("b-7")),
+                (200, draft()),
                 (200, items()),
             ]),
             _ => {

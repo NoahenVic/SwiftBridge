@@ -659,9 +659,9 @@ for the same repository at the same instant. Wait for the first request
 to finish before replacing it. This check is local to your computer.
 
 Scripts and commands with startup options such as `--minutes`, `--device`
-or `--low-bandwidth`
-keep requesting a new session. Use `--resume` by itself. Benchmark and
-`--settle` sessions, including sessions managed by MCP, stay separate.
+or `--low-bandwidth` keep requesting a new session. Use `--resume` by itself.
+Benchmark and `--settle` sessions, including sessions managed by MCP,
+stay separate.
 
 SwiftBridge checks the available runtimes before building. It gives the
 device three minutes to boot and reports missing or stopped simulators
@@ -772,8 +772,10 @@ The watcher follows the branch and Git push destination that opened the
 session. It keeps checking for edits during a build. If the connection
 drops during a push, it retries the checked commit for up to four minutes.
 Save again during the outage and the next sync includes the newer edit.
-The Mac compiles one revision at a time and
-skips installing a superseded build when a newer request is already in.
+The Mac compiles one revision at a time. A newer save skips any pending
+retry for the previous version and prevents it from being installed.
+If installation has already started, the Mac finishes launching that
+version before building the latest change.
 After a compiler error the running app stays available while you fix it.
 
 Hover over the build status in the viewer for timings, including detection,

@@ -1706,7 +1706,7 @@ class Rebuild:
     """
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.asked = 0        # rebuilds asked for so far
         self.covering = 0     # the request the single worker is processing
         self.recent = {}      # a retried POST must not trigger another build
@@ -1749,6 +1749,7 @@ class Rebuild:
                     del self.recent[next(iter(self.recent))]
             self.latest, self.queued = latest, time.monotonic()
             if self.state == "building":
+                self.lock.notify_all()  # Wake a pending destination retry.
                 return number
             self.state = "building"
             self.stage = "Starting"
@@ -1847,6 +1848,8 @@ class Rebuild:
             ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"],
             120,
         )
+        if self.superseded():
+            return
         self.step("Fetching your changes", ["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], 60)
         if self.superseded():
             return
@@ -1854,6 +1857,8 @@ class Rebuild:
         # it is sent again. The code is then the same as what is running, and
         # building it once more would only restart the app under the user.
         commit = self.commit()
+        if self.superseded():
+            return
         self.did = ""
         if commit and commit == self.built:
             # Unless the app has stopped: then it is started again as it is.
@@ -1877,11 +1882,15 @@ class Rebuild:
         try:
             self.compile(projects[0])
         except BuildFailed as failure:
+            if self.superseded():
+                return
             # A runtime can unmount while Xcode is compiling. Query it on
             # failure only. A second inventory can stall a healthy session.
             if not failure.mac and ".swift:" not in failure.output:
                 self.check_simulator()
             raise
+        if self.superseded():
+            return
         apps = sorted(glob.glob(os.path.join(
             WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
         if not apps:
@@ -1915,6 +1924,8 @@ class Rebuild:
         try:
             return self.step("Compiling", command, 900)
         except BuildFailed as failure:
+            if self.superseded():
+                return
             if not device_not_found(failure.output):
                 raise
             # What it lists as available tells a service that did not
@@ -1922,7 +1933,11 @@ class Rebuild:
             log("rebuild: xcodebuild did not find the simulator and is tried once more. It wrote:")
             for line in [line.strip() for line in failure.output.splitlines() if line.strip()][:12]:
                 log("  " + line[:200])
-        time.sleep(DEVICE_PAUSE)
+        # A newer save gets its own destination check. Leave the existing
+        # compiler invocation alone, but skip a stale delay or second build.
+        with self.lock:
+            if self.lock.wait_for(lambda: self.asked > self.covering, timeout=DEVICE_PAUSE):
+                return
         try:
             return self.step("Compiling, a second time", command, 900)
         except BuildFailed as failure:

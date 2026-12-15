@@ -912,20 +912,21 @@ def compiling(*answers):
     that were made and what was written to the log."""
     rebuild = agent.Rebuild()
     left, ran, stages, pauses, logged = list(answers), [], [], [], []
-    real = agent.subprocess.run, agent.time.sleep, agent.log
+    real = agent.subprocess.run, agent.log
 
     def run(command, **how):
         ran.append(command)
         stages.append(rebuild.stage)
         return left.pop(0)
 
-    agent.subprocess.run, agent.time.sleep, agent.log = run, pauses.append, logged.append
+    agent.subprocess.run, agent.log = run, logged.append
     try:
-        outcome = rebuild.compile("Skyline.xcodeproj")
+        with patch.object(rebuild.lock, "wait_for", side_effect=lambda check, timeout: pauses.append(timeout)):
+            outcome = rebuild.compile("Skyline.xcodeproj")
     except agent.BuildFailed as failure:
         outcome = failure
     finally:
-        agent.subprocess.run, agent.time.sleep, agent.log = real
+        agent.subprocess.run, agent.log = real
     assert not left, left
     return outcome, ran, stages, pauses, logged
 
@@ -994,6 +995,79 @@ for build, state, mac in (
 agent.log = real_log
 
 
+def check_superseded_work():
+    # A new edit can arrive while a small runner is still fetching or
+    # resolving the destination. Never retry a compile for the older edit.
+    for action in ("git", "missing-device", "diagnostics"):
+        rebuild = agent.Rebuild()
+        rebuild.state = "building"
+        rebuild.asked = rebuild.covering = 1
+        rebuild.commit = Mock(return_value="old")
+        rebuild.check_simulator = Mock()
+        commands = []
+
+        def run(command, **kwargs):
+            command = command[3:]
+            commands.append(command[:2])
+            if command[:2] == ["git", "fetch"] and action == "git":
+                assert rebuild.ask() == 2
+            if command[0] == "xcodebuild":
+                rebuild.ask()
+                return Ran(70, "", NO_DEVICE if action == "missing-device" else "build failed")
+            return Ran(0, "")
+
+        with patch.object(agent, "BRANCH", "main"), patch.object(agent, "SCHEME", "Demo"), \
+                patch.object(agent, "SIM_UDID", "test"), patch.object(agent, "log"), \
+                patch.object(agent.glob, "glob", return_value=["Demo.xcodeproj"]), \
+                patch.object(agent.time, "sleep") as pause, patch.object(agent.subprocess, "run", side_effect=run):
+            rebuild.build()
+        assert rebuild.asked == 2, (action, commands)
+        if action == "git":
+            assert commands == [["git", "fetch"]], commands
+        else:
+            assert sum(cmd[0] == "xcodebuild" for cmd in commands) == 1, commands
+        pause.assert_not_called()
+        rebuild.check_simulator.assert_not_called()
+
+
+check_superseded_work()
+
+
+def check_new_save_wakes_destination_retry():
+    rebuild = agent.Rebuild()
+    rebuild.state = "building"
+    rebuild.asked = rebuild.covering = 1
+    rebuild.recent["a" * 24] = 1
+    waiting = agent.threading.Event()
+    wait_for = rebuild.lock.wait_for
+    errors = []
+
+    def wait(check, timeout):
+        waiting.set()
+        return wait_for(check, timeout)
+
+    def compile_app():
+        try:
+            rebuild.compile("Demo.xcodeproj")
+        except Exception as error:
+            errors.append(error)
+
+    with patch.object(rebuild.lock, "wait_for", side_effect=wait), patch.object(agent, "log"), \
+            patch.object(agent, "DEVICE_PAUSE", 10), \
+            patch.object(agent.subprocess, "run", return_value=Ran(70, "", NO_DEVICE)) as command:
+        worker = agent.threading.Thread(target=compile_app, daemon=True)
+        worker.start()
+        assert waiting.wait(2)
+        assert rebuild.ask({"id": "a" * 24}) == 1 and not rebuild.superseded()
+        assert rebuild.ask({"id": "b" * 24}) == 2
+        worker.join(timeout=2)
+        assert not worker.is_alive() and not errors, errors
+        command.assert_called_once()
+
+
+check_new_save_wakes_destination_retry()
+
+
 def check_live_saves(folder):
     root = Path(folder)
     (root / "project.yml").touch()
@@ -1002,7 +1076,8 @@ def check_live_saves(folder):
     app.mkdir(parents=True)
     (app / "Info.plist").write_bytes(agent.plistlib.dumps({"CFBundleIdentifier": "example.demo"}))
     rebuild = agent.Rebuild()
-    rebuild.commit = Mock(side_effect=["first", "latest", "bad", "recovered"])
+    rebuild.commit = Mock(side_effect=["first", "latest", "bad", "recovered", "installing",
+                                       "newer", "retry", "retry"])
     commands = []
 
     def run(command, **options):
@@ -1021,6 +1096,10 @@ def check_live_saves(folder):
                 assert rebuild.report()["finished"] == 0
             if rebuild.covering == 4:
                 return Ran(65, NO_CODE)
+        if command[3:6] == ["xcrun", "simctl", "install"] and rebuild.covering == 6:
+            assert rebuild.ask() == 7
+        if command[3:6] == ["xcrun", "simctl", "launch"] and rebuild.covering == 8:
+            return Ran(1, "", "launch failed")
         return Ran(0, "example.demo: 123")
 
     with patch.object(agent, "WORKSPACE", folder), patch.object(agent, "BRANCH", "main"), \
@@ -1056,6 +1135,24 @@ def check_live_saves(folder):
         rebuild.work()
         assert rebuild.report()["state"] == "ok" and rebuild.built == "recovered"
         assert running.launched.call_count == 2
+        commands.clear()
+        assert rebuild.ask() == 6
+        rebuild.work()
+        # A newer request during install must not leave the old app stopped.
+        assert [c[2] for c in commands if c[0] == "xcrun"] == ["install", "launch", "install", "launch"]
+        assert rebuild.report()["finished"] == 7 and rebuild.built == "newer"
+        assert running.launched.call_count == 4
+        with patch.object(rebuild, "check_simulator") as check:
+            assert rebuild.ask() == 8
+            rebuild.work()
+            check.assert_called_once()
+            assert rebuild.report()["state"] == "failed" and not rebuild.built
+        commands.clear()
+        assert rebuild.ask() == 9
+        rebuild.work()
+        assert [c[2] for c in commands if c[0] == "xcrun"] == ["install", "launch"]
+        assert rebuild.report()["state"] == "ok" and rebuild.built == "retry"
+        assert running.launched.call_count == 5
         for value in (42, "", "refs/heads/main", ["a" * 24]):
             try:
                 rebuild.ask({"id": value})

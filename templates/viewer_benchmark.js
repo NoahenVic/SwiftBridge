@@ -18,6 +18,7 @@ window.swiftBridgeBenchmark = (() => {
   const frames = report.frames;
   let source = null, stream = 0, sequence = 0, highest = 0, lastSample = 0, lastCounts = { ...frames };
   let lastView = null, touch = null, outage = null, build = null;
+  let lastPress = 0;
   let bytes = 0, lastBytes = 0, peakQueue = 0;
   const changes = [];
   const trace = new Map(), pending = new Set();
@@ -85,6 +86,10 @@ window.swiftBridgeBenchmark = (() => {
     const updated = changes.find(item => item.at >= times.saved_at_ms && item.stamp >= launch &&
       item.color !== before?.color);
     if (!before || !updated || report.reloads.some(item => item.build === build.finished)) return;
+    // A tap on the demo changes its color too. A press between saving and
+    // the candidate frame makes this trial ambiguous, even if the build
+    // status only reaches the viewer after another tap.
+    if (updated.lastPress >= times.saved_at_ms) return;
     const total = updated.at - times.saved_at_ms;
     const phases = {};
     for (const [key, value] of Object.entries(times)) {
@@ -121,7 +126,7 @@ window.swiftBridgeBenchmark = (() => {
       outage = null;
     }
     if (lastView?.pose === current.pose && lastView.color === current.color) return;
-    changes.push({ ...current, at, stamp });
+    changes.push({ ...current, at, stamp, lastPress });
     if (changes.length > 200) changes.splice(1, 1);
     checkBuild();
     if (touch && now - touch.at <= 15000) {
@@ -219,7 +224,10 @@ window.swiftBridgeBenchmark = (() => {
       // Frames never requested while deliberately paused aren't losses.
       sequence = highest = 0;
     },
-    click() { touch = lastView && { ...lastView, stream, at: clock() }; },
+    click() {
+      lastPress = Date.now();
+      touch = lastView && { ...lastView, stream, at: clock() };
+    },
     cancel() { touch = null; },
     connection(lost) {
       if (lost) {

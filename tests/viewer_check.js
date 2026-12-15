@@ -292,6 +292,7 @@ async function checkBenchmark() {
   const data = new Uint8ClampedArray(40 * 40 * 4);
   const window = {};
   const mock = vm.createContext({ window, info: {}, navigator: {}, location: { pathname: "/private/" },
+    Date: { now: () => 1000000 + time },
     document: { getElementById: element, createElement: () => ({ getContext: () => ({
       drawImage: noop, getImageData: () => ({ data }),
     }) }) },
@@ -368,6 +369,31 @@ async function checkBenchmark() {
   assert.equal(next.decoded_history, 1);
   assert.equal(next.replaced_before_paint, 1);
   assert.equal(next.peak_decode_queue, 1);
+  const saved = () => mock.Date.now();
+  const result = (finished, saved_at_ms, launch_started_us) => ({ build: {
+    state: "ok", did: "built", finished, timings: { saved_at_ms, launch_started_us },
+  } });
+  // The app stayed green after a build. A later tap turning it red is an
+  // input result only, even when the status arrived before the tap.
+  bench.session(result(1, saved(), 960000));
+  time += 150;
+  bench.click();
+  draw(970000, 18, 30, false);
+  assert.equal(bench.snapshot().responses.at(-1).to, "red");
+  assert.equal(bench.snapshot().reloads.length, 0, "tap was misreported as an edit");
+  // An actual visible edit can be followed by a tap before its status
+  // arrives. Match the first green picture regardless of the later press.
+  time += 100;
+  const second = result(2, saved(), 980000);
+  time += 125;
+  draw(990000, 18, 30, false, true);
+  bench.click();
+  draw(1000000, 18, 30, false);
+  bench.session(second);
+  const [change] = bench.snapshot().reloads;
+  assert.equal(change.build, 2);
+  assert.equal(change.to, "green");
+  assert.equal(change.save_to_color_ms, 136);
   assert(!JSON.stringify(report).includes("private"));
 }
 

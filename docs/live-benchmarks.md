@@ -67,7 +67,9 @@ coordinates and session addresses. Ordinary sessions skip the pixel check.
    element outside the sampled canvas.
 4. **Saving.** Change the initial `Color.red` to a different visible
    color such as `Color.blue`. Repeat, alternating colors. Keep the
-   previous color on screen until each edit appears. Check
+   previous color on screen until each edit appears. Avoid clicking in
+   the viewer between saving and the new picture. A tap can change the
+   demo color by itself, so the viewer skips ambiguous timings. Check
    `reloads[].save_to_color_ms` and the individual stages. Make three
    quick saves and verify the last wins. Try an invalid color name, then
    a valid one. The old app should remain interactive during compilation.

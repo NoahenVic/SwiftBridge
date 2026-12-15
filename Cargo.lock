@@ -1225,6 +1225,7 @@ dependencies = [
  "base64",
  "clap",
  "console",
+ "crc32fast",
  "crossterm",
  "ctrlc",
  "dialoguer",

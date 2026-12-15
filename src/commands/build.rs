@@ -1067,9 +1067,8 @@ fn download(slug: &str, run: &Run, builds: &Path, both_displays: bool) -> Result
 
 // The Mac decodes the images and checks that the display is lit. Check the
 // downloaded files too, including older and customized workflows. Read only
-// the dimensions and end marker, even for full-resolution captures.
+// the compressed bytes, even for full-resolution captures.
 fn check_duo_results(folder: &Path) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
     for (name, expected) in [
         ("screenshot.png", (1398, 2034)),
         ("screenshot-outer.png", (1398, 2034)),
@@ -1080,19 +1079,9 @@ fn check_duo_results(folder: &Path) -> Result<()> {
             .symlink_metadata()
             .with_context(|| format!("Missing {name}"))?;
         anyhow::ensure!(meta.is_file() && meta.len() >= 58, "Incomplete {name}");
-        let mut file = fs::File::open(&path)?;
-        let mut header = [0; 24];
-        let mut end = [0; 12];
-        file.read_exact(&mut header)?;
-        file.seek(SeekFrom::End(-12))?;
-        file.read_exact(&mut end)?;
-        anyhow::ensure!(
-            &header[..16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
-                && &end == b"\0\0\0\0IEND\xae\x42\x60\x82",
-            "Invalid or incomplete PNG in {name}"
-        );
-        let w = u32::from_be_bytes(header[16..20].try_into().unwrap());
-        let h = u32::from_be_bytes(header[20..24].try_into().unwrap());
+        let image = super::png::inspect(fs::File::open(&path)?)
+            .with_context(|| format!("Invalid or incomplete PNG in {name}"))?;
+        let (w, h) = image.size;
         anyhow::ensure!(
             (w.min(h), w.max(h)) == expected,
             "{name} is {w} × {h}. Expected {} × {} or landscape.",

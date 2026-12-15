@@ -50,7 +50,7 @@ def github(args):
     if call == "workflow run":
         stream_options = [arg for arg in args if arg.startswith("low_bandwidth=")]
         assert stream_options == (["low_bandwidth=true"] if label == "21" else [])
-        assert ("both_displays=true" in args) == (label in ("40", "41", "42"))
+        assert ("both_displays=true" in args) == (label in ("40", "41", "42", "44"))
         if label == "reject":
             (base / "dispatching").touch()
             wait_for(base / "reject-now")
@@ -97,8 +97,16 @@ def github(args):
         outer, inner = screenshot(1398, 2034), screenshot(2853, 2007)
         (folder / "screenshot.png").write_bytes(outer)
         (folder / "screenshot-outer.png").write_bytes(outer)
-        (folder / "screenshot-inner.png").write_bytes(
-            outer if label == "40" else inner[:-20] if label == "41" else inner)
+        if label == "40":
+            inner = outer
+        elif label == "41":
+            inner = inner[:-20]
+        elif label == "44":
+            # Keep both the dimensions and final IEND intact.
+            damaged = bytearray(inner)
+            damaged[len(inner) // 2] ^= 1
+            inner = bytes(damaged)
+        (folder / "screenshot-inner.png").write_bytes(inner)
     else:
         sys.exit(f"unexpected gh command {call}")
 
@@ -196,6 +204,7 @@ def check(base, sb):
 
     build("40", "screenshot-inner.png is 1398")
     build("41", "Invalid or incomplete PNG in screenshot-inner.png")
+    build("44", "Invalid or incomplete PNG in screenshot-inner.png")
     assert list(builds.iterdir()) == [prior] and (prior / "notes").read_text() == "keep"
     build("42", "screenshot-inner.png", True)
     assert (prior / "screenshot.png").read_bytes() == (prior / "screenshot-outer.png").read_bytes()
@@ -204,7 +213,7 @@ def check(base, sb):
     assert (backup / "notes").read_text() == "keep"
     build("43", "screenshot.png", True)
     assert sorted(p.name for p in (builds / "2").iterdir()) == ["screenshot.png"]
-    print("Duo dimensions, truncated download, previous results and single-panel compatibility passed.")
+    print("Duo dimensions, truncated and corrupt PNGs, previous results and single-panel compatibility passed.")
 
 
 if __name__ == "__main__":

@@ -70,10 +70,10 @@ impl Project {
             .and_then(|i| i["filename"].as_str())
             .filter(|s| !s.contains(['/', '\\', ':']) && s.to_ascii_lowercase().ends_with(".png"))
             .context("Add a 1024 × 1024 PNG to AppIcon.appiconset and set the default image's filename in Contents.json.")?;
-        let bytes = fs::read(catalog.join(name))
+        let icon = fs::File::open(catalog.join(name))
             .with_context(|| format!("Cannot read the app icon {name}"))?;
         ensure!(
-            valid_png(&bytes),
+            valid_png(icon),
             "Use a 1024 × 1024 RGB PNG without transparency for {name}."
         );
         Ok(())
@@ -207,28 +207,9 @@ pub(super) fn order(number: &str) -> [u32; 3] {
     value
 }
 
-// Xcode does the full decode. Check the header and reject alpha and tRNS here.
-fn valid_png(bytes: &[u8]) -> bool {
-    if bytes.len() < 33
-        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-        || bytes[16..24] != [0, 0, 4, 0, 0, 0, 4, 0]
-        || bytes[25] != 2
-    {
-        return false;
-    }
-    let mut pos = 33;
-    while let Some(header) = bytes.get(pos..pos + 8) {
-        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-        if size > bytes.len().saturating_sub(pos + 12) {
-            return false;
-        }
-        match &header[4..] {
-            b"tRNS" => return false,
-            b"IDAT" => return true,
-            _ => pos += 12 + size,
-        }
-    }
-    false
+fn valid_png(input: impl std::io::Read) -> bool {
+    crate::commands::png::inspect(input)
+        .is_ok_and(|image| image.size == (1024, 1024) && image.opaque_rgb)
 }
 
 #[cfg(test)]
@@ -308,9 +289,15 @@ mod tests {
         }
         assert!(order("10.2") > order("9.99"));
         let mut icon = include_bytes!("../../../templates/demo/AppIcon.png").to_vec();
-        assert!(valid_png(&icon));
+        assert!(valid_png(icon.as_slice()));
+        assert!(
+            !valid_png(&icon[..icon.len() - 12]),
+            "an incomplete icon passed"
+        );
         icon[25] = 6;
-        assert!(!valid_png(&icon));
+        let crc = crc32fast::hash(&icon[12..29]);
+        icon[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(!valid_png(icon.as_slice()));
         assert!(!valid_png(&icon[..12]));
     }
 }

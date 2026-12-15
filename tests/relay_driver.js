@@ -83,6 +83,9 @@
       const channel = resume.color === "red" ? 0 : 1;
       await until(() => sees(channel), "resume missed the current app color");
       const app_ms = Date.now() - resume.started;
+      const title = document.getElementById("device").title;
+      const shown = /Reopen request to first picture (\d+) ms/.exec(title);
+      assert(shown && Number(shown[1]) <= app_ms, "reopen included the original launch time");
       click();
       await until(() => sees(1 - channel), "first tap after resume did not change the app");
       const response_ms = Date.now() - resume.started;

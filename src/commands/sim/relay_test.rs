@@ -80,7 +80,16 @@ fn serve_loopback_viewer() -> Result<()> {
             // The driver starts an isolated browser after the second CLI
             // returns. Never launch the user's default browser from a test.
             handle_with_opener(req, &viewer, |url| {
-                url == format!("http://{}/{}/", viewer.host, viewer.key)
+                let prefix = format!("http://{}/{}/#resume=", viewer.host, viewer.key);
+                let Some(stamp) = url
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.parse::<u64>().ok())
+                else {
+                    return false;
+                };
+                // Hand only the numeric fragment to the driver.
+                let settings = crate::memory::directory().unwrap();
+                std::fs::write(settings.join("requested"), stamp.to_string()).is_ok()
             });
         });
     }

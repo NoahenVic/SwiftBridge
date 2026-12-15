@@ -427,6 +427,14 @@ async function check() {
     "App installation 3 s", "App launch 0 s", "Device Hub request 725 ms (background)", "Viewer connection 1123 ms",
     "Command to first picture 70000 ms", "From runner assignment ≈ 58 s"]) assert(setup.includes(line), line);
   assert.equal(context.startupDetails({}, null), "");
+  const active = { startup: { started_at_ms: 1000, assigned_at_ms: 13000, queue_s: 9 } };
+  context.location.hash = "#resume=201000";
+  context.performance.timeOrigin = 201555;
+  assert.equal(context.startupDetails(active, 202000), "Reopen request to first picture 1000 ms");
+  context.performance.getEntriesByType = () => [{ type: "reload" }];
+  assert.equal(context.startupDetails(active, 202000), "Page load to first picture 445 ms");
+  delete context.performance.getEntriesByType;
+  context.location.hash = "";
   const cold = context.startupDetails({ runner: { helper_s: 37, helper_wait_s: 3 } }, null);
   assert(cold.includes("Window helper build 37 s (background)\nWait for helper before boot 3 s"));
   await checkTyping();

@@ -177,6 +177,11 @@ when a single tap visibly changes that color. These checks use the same
 running app and watcher every time. Add `--info-delay-ms 400` to delay
 each status reply during reopening and inspect `info_requests`.
 
+The device label in a reopened tab times the interval from the original
+CLI receiving the reopen request to the first picture. It includes the
+live status check and browser launch. It excludes the second CLI's local
+project lookup. Refreshing the page instead measures from navigation.
+
 On 15 December 2026 a Windows debug build and headless Chrome reopened the
 same local demo with a 1,200 ms delay on each agent status request. Before
 reusing the CLI's opening check, all three trials made two requests. The

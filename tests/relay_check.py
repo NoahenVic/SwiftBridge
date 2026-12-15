@@ -270,7 +270,9 @@ def reopen(cli, server, settings, address):
     cli_ms = round((time.monotonic() - began) * 1000)
     assert result.returncode == 0 and b"Reopened the active simulator" in result.stdout, "resume failed"
     assert all(value.encode() not in result.stdout for value in (agent.TOKEN, address, address.split("/")[-2]))
-    report = run_browser(address, server.result, timeout=15, emit=False)
+    requested = int((settings / "requested").read_text())
+    assert requested >= server.resume["started"]
+    report = run_browser(address + f"#resume={requested}", server.result, timeout=15, emit=False)
     assert agent.DEVICE.taps == before + 1, "resume missed or duplicated a tap"
     return {"cli_ms": cli_ms, "app_ms": report["app_ms"], "response_ms": report["response_ms"],
             "info_delay_ms": server.delay_ms, "info_requests": server.probes}

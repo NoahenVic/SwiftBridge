@@ -459,6 +459,21 @@
     const lines = [mac.xcode, session.cores ? session.cores + "-core Mac" : "",
       mac.tools ? "Tools " + mac.tools : "", mac.helper ? "Window helper " + mac.helper : ""].filter(Boolean);
     if (mac.low_bandwidth) lines.push("Low bandwidth · video up to 720 px and 30 fps");
+    // A reopening or reload has its own clock. Using the original launch
+    // timestamp here would count the entire previous session as startup.
+    const request = Number(/^#resume=(\d+)$/.exec(location.hash)?.[1]);
+    const navigation = performance.getEntriesByType?.("navigation")?.[0]?.type;
+    const reloaded = navigation === "reload" || navigation === "back_forward";
+    if (reloaded || Number.isFinite(request)) {
+      const page = Math.round(performance.timeOrigin);
+      const recent = !reloaded && request <= page && page - request < 60000;
+      const start = recent ? request : page;
+      if (first && first >= start) {
+        const label = recent ? "Reopen request to first picture" : "Page load to first picture";
+        lines.push(label + " " + (first - start) + " ms");
+      }
+      return lines.join("\n");
+    }
     const stages = { queue_s: "Runner wait", tools_s: "Tool setup", prepare_s: "Project and device",
       install_s: "Install and launch", controls_s: "Remote control", video_s: "Video",
       settle_s: "Settle", share_s: "Share session" };

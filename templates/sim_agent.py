@@ -290,13 +290,22 @@ class Frames:
             # JPEG capture can be asleep for minutes while video is active.
             # Restart it without exposing the last picture from before that.
             fresh = time.monotonic() - self.produced <= 3
-            continuing = number > 0 and fresh
+            continuing = 0 < number <= self.number and fresh
             if not fresh:
                 number = max(number, self.number)
-            if self.number <= number:
-                self.wanted.set()
-                if not self.changed.wait_for(lambda: self.number > number, wait):
-                    return None
+
+            def ready():
+                if self.number > number:
+                    return True
+                # MCP asks to skip a picture that may be in flight.
+                # Each completed capture clears wanted. Request the
+                # following one without another trip through the tunnel.
+                if number <= self.number + 1:
+                    self.wanted.set()
+                return False
+
+            if not self.changed.wait_for(ready, wait):
+                return None
             if continuing:
                 # Overlap one more screenshot with a JPEG viewer's round
                 # trip. A single initial request never starts a capture loop.

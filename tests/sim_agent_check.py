@@ -153,6 +153,40 @@ def check_interruption():
 
 check_interruption()
 
+
+def check_requested_pictures():
+    # MCP has already seen frame one. It deliberately skips the capture
+    # that could have been in flight when it requested a fresh picture.
+    frames = agent.Frames()
+    frames.put(b"old")
+    received = []
+    reader = agent.threading.Thread(target=lambda: received.append(frames.after(2, 4)), daemon=True)
+    reader.start()
+    assert frames.wanted.wait(2)
+    frames.put(b"in flight")
+    assert frames.wanted.wait(2), "an outstanding request went to sleep until the HTTP timeout"
+    frames.put(b"current")
+    reader.join(2)
+    assert received == [(3, "image/jpeg", b"current")]
+    assert not frames.wanted.is_set(), "a one-off MCP request kept capture alive"
+
+    # Two viewers can share the next capture, including after a long pause.
+    frames.produced -= 60
+    received.clear()
+    readers = [agent.threading.Thread(target=lambda: received.append(frames.after(0, 4)), daemon=True)
+               for _ in range(2)]
+    for reader in readers:
+        reader.start()
+    assert frames.wanted.wait(2)
+    frames.put(b"shared")
+    for reader in readers:
+        reader.join(2)
+    assert received == [(4, "image/jpeg", b"shared")] * 2
+    assert not frames.wanted.is_set()
+
+
+check_requested_pictures()
+
 # A slow socket must jump to a complete group, even during rotation. A
 # second socket that kept up must see every dependent frame in order.
 key = b"\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x65\x88"

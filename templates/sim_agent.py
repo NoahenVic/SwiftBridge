@@ -97,7 +97,8 @@ STARTUP = {
     "low_bandwidth": LOW_BANDWIDTH,
     "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
 }
-for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s"):
+for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s",
+            "install_cmd_s", "launch_cmd_s", "window_prep_ms"):
     value = os.environ.get("SIM_" + key.upper(), "")
     if re.fullmatch(r"\d{1,9}", value):
         STARTUP[key] = int(value)

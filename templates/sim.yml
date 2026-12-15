@@ -299,16 +299,35 @@ jobs:
             exit 1
           fi
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          # Only a larger Mac that has already booted the selected device
+          # can request Device Hub early. Installation never depends on it.
+          EARLY=
+          if [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] && [ -f "$RUNNER_TEMP/helper.done" ] && [ -x "$RUNNER_TEMP/sim_screen" ]; then
+            python3 .github/swiftbridge/sim_runtime.py preopen-window "$RUNNER_TEMP/sim_screen" > "$RUNNER_TEMP/preopen.log" 2>&1 &
+            EARLY=$!
+            trap 'kill "$EARLY" 2>/dev/null || true' EXIT
+          fi
+          START=$SECONDS
           xcrun simctl install "$SIM_UDID" "$APP"
+          INSTALL_S=$(( SECONDS - START ))
           # What the app prints is kept, for whoever asks why it misbehaves.
           # It is written as it is printed, as under Xcode, and not when a
           # buffer is full, which a crash would never let it become.
           : > "$RUNNER_TEMP/app.out"
           : > "$RUNNER_TEMP/app.err"
+          START=$SECONDS
           LAUNCHED=$(SIMCTL_CHILD_NSUnbufferedIO=YES SIMCTL_CHILD_OS_ACTIVITY_DT_MODE=YES \
             xcrun simctl launch --stdout="$RUNNER_TEMP/app.out" --stderr="$RUNNER_TEMP/app.err" \
             "$SIM_UDID" "$BUNDLE_ID")
+          LAUNCH_S=$(( SECONDS - START ))
           echo "$LAUNCHED"
+          if [ -n "$EARLY" ]; then
+            wait "$EARLY" || echo "Retrying window setup after launch"
+            trap - EXIT
+            cat "$RUNNER_TEMP/preopen.log" || true
+          fi
+          echo "SIM_INSTALL_CMD_S=$INSTALL_S" >> "$GITHUB_ENV"
+          echo "SIM_LAUNCH_CMD_S=$LAUNCH_S" >> "$GITHUB_ENV"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
           # "com.example.app: 12345": the number is the app's process.
           echo "APP_PID=${LAUNCHED##*: }" >> "$GITHUB_ENV"
@@ -327,18 +346,8 @@ jobs:
             [ -f "$RUNNER_TEMP/helper.done" ] && break
             sleep 1
           done
-          if [ -x "$HELPER" ] && "$HELPER" check; then
-            # The runner's display starts out too small to show a phone.
-            "$HELPER" display 1600 1200 || echo "The display keeps its own size"
-            # The Dock would sit over the bottom of the window.
-            defaults write com.apple.dock autohide -bool true || true
-            # So would the dialog macOS shows when a program quits
-            # unexpectedly, which the simulator's own apps sometimes do.
-            defaults write com.apple.CrashReporter DialogType none || true
-            killall Dock > /dev/null 2>&1 || true
-            if python3 .github/swiftbridge/sim_runtime.py window "$HELPER"; then
-              ROUTE=window
-            fi
+          if [ -x "$HELPER" ] && python3 .github/swiftbridge/sim_runtime.py session-window "$HELPER"; then
+            ROUTE=window
           else
             tail -n 5 "$RUNNER_TEMP/helper.log" 2> /dev/null || true
           fi

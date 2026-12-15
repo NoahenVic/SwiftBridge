@@ -325,10 +325,10 @@ async function check() {
   const setup = context.startupDetails({ cores: 5, startup: {
     started_at_ms: 1000, assigned_at_ms: 13000, queue_s: 9, install_s: 4, connect_ms: 1123 },
     runner: { compile_ms: 23300, boot_ms: 50500, parallel: true, xcode: "Xcode-27",
-      helper: "cached", tunnel_s: 2 } }, 71000);
+      helper: "cached", tunnel_s: 2, install_cmd_s: 3, launch_cmd_s: 0, window_prep_ms: 725 } }, 71000);
   for (const line of ["5-core Mac", "Window helper cached", "Runner wait 9 s", "Install and launch 4 s",
     "Tunnel tool setup 2 s (background)", "Compilation 23300 ms", "Boot 50500 ms (overlaps compilation)",
-    "Viewer connection 1123 ms",
+    "App installation 3 s", "App launch 0 s", "Device Hub request 725 ms (background)", "Viewer connection 1123 ms",
     "Command to first picture 70000 ms", "From runner assignment ≈ 58 s"]) assert(setup.includes(line), line);
   assert.equal(context.startupDetails({}, null), "");
   const cold = context.startupDetails({ runner: { helper_s: 37, helper_wait_s: 3 } }, null);

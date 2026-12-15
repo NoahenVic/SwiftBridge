@@ -470,6 +470,10 @@
     if (Number.isFinite(mac.compile_ms)) lines.push("Compilation " + mac.compile_ms + " ms");
     if (Number.isFinite(mac.boot_ms))
       lines.push("Boot " + mac.boot_ms + " ms" + (mac.parallel ? " (overlaps compilation)" : ""));
+    if (Number.isFinite(mac.install_cmd_s)) lines.push("App installation " + mac.install_cmd_s + " s");
+    if (Number.isFinite(mac.launch_cmd_s)) lines.push("App launch " + mac.launch_cmd_s + " s");
+    if (Number.isFinite(mac.window_prep_ms))
+      lines.push("Device Hub request " + mac.window_prep_ms + " ms (background)");
     if (Number.isFinite(times.connect_ms)) lines.push("Viewer connection " + times.connect_ms + " ms");
     if (first && times.started_at_ms && first >= times.started_at_ms)
       lines.push("Command to first picture " + (first - times.started_at_ms) + " ms");

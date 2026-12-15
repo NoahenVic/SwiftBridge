@@ -412,6 +412,65 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn("SESSION_ENDS=$(", before)
         self.assertIn("$(date +%s) + MINUTES * 60", after)
 
+    def test_early_window_requires_parallel_boot_device_hub_and_the_same_device(self):
+        for cores, booted, kind in [(3, "ABC", "hub"), (None, "ABC", "hub"),
+                                    (5, "", "hub"), (6, "DEF", "hub"), (6, "ABC", "simulator")]:
+            with self.subTest(cores=cores, booted=booted, kind=kind), \
+                    patch.dict(os.environ, SIM_BOOTED=booted), patch.object(os, "cpu_count", return_value=cores), \
+                    patch.object(runtime, "selected_host", return_value=(kind, ["open"])), \
+                    patch.object(runtime, "command") as run, patch.object(runtime, "export") as export:
+                runtime.preopen_window("helper", "ABC")
+                run.assert_not_called()
+                export.assert_not_called()
+
+    def test_verify_early_device_hub_after_launch_before_selecting_it(self):
+        launch = ["open", "-a", "DeviceHub.app", "devices://device/open?id=ABC"]
+        with patch.dict(os.environ, {"SIM_BOOTED": "ABC"}, clear=True), \
+                patch.object(os, "cpu_count", return_value=5), \
+                patch.object(runtime, "selected_host", return_value=("hub", launch)), \
+                patch.object(runtime, "command") as run, \
+                patch.object(runtime, "export", side_effect=os.environ.update):
+            run.side_effect = ["", runtime.SimulatorError("no display mode"), "", "", "", ""]
+            with patch.object(runtime.time, "monotonic", side_effect=[10, 10.214]):
+                runtime.preopen_window("helper", "ABC")
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(commands[0], ["helper", "check"])
+            self.assertEqual(commands[1], ["helper", "display", "1600", "1200"])
+            self.assertEqual(commands[-1], launch)
+            self.assertNotIn("SCREEN_HOST", os.environ)
+            self.assertEqual(os.environ["SIM_WINDOW_PREP_MS"], "214")
+            self.assertEqual(os.environ["SIM_WINDOW_REQUESTED"], "ABC")
+            run.reset_mock()
+            run.side_effect = ["1 0 0 400 780 1600 1200"]
+            runtime.session_window("helper", "ABC")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["helper", "window"])
+            self.assertEqual(run.call_args.kwargs["env"]["SCREEN_HOST"], "hub")
+            self.assertEqual(os.environ["SCREEN_HOST"], "hub")
+
+    def test_missing_window_retries_normal_open_and_denied_permission_remains_an_error(self):
+        with patch.dict(os.environ, SIM_BOOTED="ABC", SIM_WINDOW_REQUESTED="ABC"), \
+                patch.object(os, "cpu_count", return_value=6), \
+                patch.object(runtime, "selected_host", return_value=("hub", ["open"])), \
+                patch.object(runtime, "command", side_effect=runtime.SimulatorError("permission denied")) as run, \
+                patch.object(runtime, "export") as export, patch.object(runtime, "window") as open_window:
+            with self.assertRaisesRegex(runtime.SimulatorError, "permission denied"):
+                runtime.preopen_window("helper", "ABC")
+            export.assert_not_called()
+            run.reset_mock()
+            with self.assertRaisesRegex(runtime.SimulatorError, "permission denied"):
+                runtime.session_window("helper", "ABC")
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [["helper", "window"], ["helper", "check"]])
+            open_window.assert_not_called()
+            with patch.object(runtime, "prepare_display"):
+                runtime.session_window("helper", "ABC")
+                open_window.assert_called_once_with("helper", "ABC")
+                run.reset_mock()
+                runtime.session_window("helper", "XYZ")
+                run.assert_not_called()
+                open_window.assert_called_with("helper", "XYZ")
+
     def test_uses_the_selected_xcode_and_keeps_old_shortcuts_out_of_device_hub(self):
         with tempfile.TemporaryDirectory() as work:
             xcode = Path(work).resolve() / "Selected Xcode.app"

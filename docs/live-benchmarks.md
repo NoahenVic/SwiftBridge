@@ -46,6 +46,13 @@ coordinates and session addresses. Ordinary sessions skip the pixel check.
    appear as `runner.helper_s` and `runner.tunnel_s` when available.
    `tools_s` covers the separate foreground setup steps. A zero there
    can mean that the workflow started the tools in the background.
+   The job's `install_s` includes the install and launch commands.
+   The runner reports each separately in whole seconds as
+   `runner.install_cmd_s` and `runner.launch_cmd_s`. On Macs with at
+   least five cores and a ready window helper, Device Hub can start
+   opening during installation. `runner.window_prep_ms` covers the
+   background request. The workflow verifies the window after launch.
+   These overlapping durations should not be added together.
 2. **Motion.** Leave the moving dot visible for at least 30 seconds. Use
    the active one-second samples in `video` to report sustained fps, dips,
    missing frames before receipt and received frames left undrawn. A

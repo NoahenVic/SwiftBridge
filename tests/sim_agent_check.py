@@ -22,7 +22,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
 
 spec = importlib.util.spec_from_file_location("sim_agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(agent)
+with patch.dict(os.environ, SIM_INSTALL_CMD_S="0", SIM_LAUNCH_CMD_S="13", SIM_WINDOW_PREP_MS="975",
+                SIM_TUNNEL_S="unknown"):
+    spec.loader.exec_module(agent)
+assert agent.STARTUP["install_cmd_s"] == 0 and agent.STARTUP["launch_cmd_s"] == 13
+assert agent.STARTUP["window_prep_ms"] == 975 and "tunnel_s" not in agent.STARTUP
 
 
 def check_typing():

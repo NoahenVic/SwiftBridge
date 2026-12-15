@@ -131,6 +131,9 @@ jobs:
       - name: Check runtime selection, boot deadlines and window selection
         run: python3 tests/sim_runtime_check.py
 
+      - name: Check parallel installation, app logs and window fallback
+        run: python3 tests/sim_startup_check.py templates/sim.yml
+
       # The session's tries for a tunnel, against a stand-in that refuses.
       - name: Check the tunnel's tries
         run: python3 tests/tunnel_tries_check.py templates/sim.yml

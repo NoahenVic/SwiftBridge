@@ -38,7 +38,7 @@ def cancellable_wait(args, timeout, cancelled, **kwargs):
         raise subprocess.TimeoutExpired(args, timeout)
 
 
-def command(args, timeout, *, cancelled=None, **kwargs):
+def command(args, timeout, *, cancelled=None, report=False, **kwargs):
     try:
         if cancelled is None:
             result = subprocess.run(args, text=True, errors="replace", capture_output=True,
@@ -49,6 +49,8 @@ def command(args, timeout, *, cancelled=None, **kwargs):
         raise SimulatorError(f"{' '.join(args[:3])} timed out after {timeout} seconds") from exc
     except OSError as exc:
         raise SimulatorError(f"could not start {args[0]}: {exc}") from exc
+    if report and result.stdout:
+        print(result.stdout.strip(), flush=True)
     if result.returncode:
         reason = (result.stderr or result.stdout).strip().splitlines()
         raise SimulatorError(f"{' '.join(args[:3])} failed: {reason[-1][:300] if reason else result.returncode}")
@@ -265,9 +267,56 @@ def host(developer, udid):
     raise SimulatorError("this Xcode has neither Device Hub nor Simulator.app")
 
 
-def window(helper, udid):
+def selected_host(udid):
     developer = os.environ.get("DEVELOPER_DIR") or command(["xcode-select", "-p"], 10)
-    kind, launch = host(developer, udid)
+    return host(developer, udid)
+
+
+def prepare_display(helper):
+    command([helper, "check"], 15, report=True)
+    # A small display, the Dock or a crash dialog can cover part of the
+    # device. Keep these changes best effort on the disposable Mac.
+    for args in ([helper, "display", "1600", "1200"],
+                 ["defaults", "write", "com.apple.dock", "autohide", "-bool", "true"],
+                 ["defaults", "write", "com.apple.CrashReporter", "DialogType", "none"],
+                 ["killall", "Dock"]):
+        try:
+            command(args, 15 if args[0] == helper else 5)
+        except SimulatorError as error:
+            print(f"Leaving the runner's display settings unchanged ({error}).")
+
+
+def preopen_window(helper, udid):
+    """Only request the compact window. Check it after the app launches."""
+    if os.environ.get("SIM_BOOTED") != udid or (os.cpu_count() or 0) < 5:
+        return
+    began = time.monotonic()
+    kind, launch = selected_host(udid)
+    if kind != "hub":
+        return
+    prepare_display(helper)
+    command(launch, 15)
+    elapsed = round((time.monotonic() - began) * 1000)
+    export(SIM_WINDOW_REQUESTED=udid, SIM_WINDOW_PREP_MS=str(elapsed))
+    print(f"Requested the Device Hub window during installation ({elapsed} ms).")
+
+
+def session_window(helper, udid):
+    if os.environ.get("SIM_WINDOW_REQUESTED") == udid and selected_host(udid)[0] == "hub":
+        try:
+            bounds = command([helper, "window"], 5, env=dict(os.environ, SCREEN_HOST="hub"))
+        except SimulatorError:
+            print("Device Hub is not ready yet. Opening the window after launch.")
+        else:
+            export(SCREEN_HOST="hub")
+            print(f"Using Device Hub ({bounds})")
+            return
+    prepare_display(helper)
+    window(helper, udid)
+
+
+def window(helper, udid):
+    kind, launch = selected_host(udid)
     env = dict(os.environ, SCREEN_HOST=kind)
     # Device Hub only opens the device's compact window after boot completes.
     command(launch, 15)
@@ -358,6 +407,10 @@ def main(action):
         compile_session()
     elif action == "session-boot":
         session_boot()
+    elif action == "preopen-window":
+        preopen_window(sys.argv[2], os.environ["SIM_UDID"])
+    elif action == "session-window":
+        session_window(sys.argv[2], os.environ["SIM_UDID"])
     elif action == "status-bar":
         try:
             command(["xcrun", "simctl", "status_bar", os.environ["SIM_UDID"], "override",
@@ -376,8 +429,10 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1])
     except SimulatorError as error:
-        if sys.argv[1] == "window":
+        if sys.argv[1] in ("window", "session-window"):
             print(f"Cannot use the device window ({error}). Trying WebDriverAgent.", file=sys.stderr)
+        elif sys.argv[1] == "preopen-window":
+            print(f"Cannot open Device Hub early ({error}). Will retry after launch.", file=sys.stderr)
         else:
             print(f"error: Simulator on the Mac: {error}", file=sys.stderr)
         sys.exit(1)

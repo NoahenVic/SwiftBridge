@@ -84,7 +84,7 @@ class Demo(agent.Window):
         self.left, self.top = 117, 41
         self.capture = {"rate": 40}
         self.color = "red"
-        self.text = ""
+        self.input = []
         self.taps = 0
         self.clips = {}
         self.offline = False
@@ -93,12 +93,21 @@ class Demo(agent.Window):
     def send(self, line):
         if line.startswith("text "):
             self.paste(base64.b64decode(line.split()[1]))
+        elif line.startswith("key "):
+            self.input.append(line)
         elif line.startswith("up "):
             _, x, y = line.split()
             self.point = float(x), float(y)
 
     def paste(self, value):
-        self.text += value.decode("utf-8")
+        self.input.append(value.decode("utf-8"))
+
+    def typed(self):
+        # Compare in the helper. Neither the fixture reply nor the test
+        # report needs to include what was typed.
+        return ("".join(self.input[:-6]) == "café België naïef 👋🏽 Azerty!? €@"
+                and self.input[-6:] == ["a" * 199, "👋🏽" + "🚀" * 198,
+                                       "key 123 shift", "key 51", "key 48", "key 36"])
 
     def show(self, interaction=False):
         clip = self.color + ("-wide" if self.landscape else "")
@@ -227,7 +236,7 @@ class Handler(agent.Handler):
             threading.Thread(target=demo.play, daemon=True).start()
         if "pulse" in command:
             demo.show()
-        self.reply(200, {"taps": demo.taps, "typed": demo.text == "café België naïef 👋🏽",
+        self.reply(200, {"taps": demo.taps, "typed": demo.typed(),
                          "streams": self.server.streams, "pictures": self.server.pictures,
                          "fixed": demo.fixed, "turns": demo.turns, "delta_turns": demo.delta_turns,
                          "frames": demo.frames,

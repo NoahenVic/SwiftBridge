@@ -806,7 +806,9 @@ How it works on the runner:
   in a browser without WebCodecs, the viewer shows single pictures instead.
 - Click a field to type, use an input method or paste text. SwiftBridge uses
   the characters produced by your keyboard layout. Return, Tab, Backspace
-  and navigation keys remain key events. If input fails, check the field
+  and navigation keys remain key events. The viewer in modern browsers and
+  `sim_type` keep accents and emoji together when splitting long pastes into
+  200-code-point messages. If input fails, check the field
   before retrying. The viewer never automatically resends unconfirmed text.
 - On the window route, text containing accents or emoji goes through the
   simulator clipboard. SwiftBridge checks its contents before sending Paste.

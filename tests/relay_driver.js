@@ -101,9 +101,36 @@
     }
     click();
     await until(() => sees(0), "tap did not restore red");
-    const keyboard = document.getElementById("keyboard");
-    keyboard.value = "café België naïef 👋🏽";
-    keyboard.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    await until(() => live?.readyState === WebSocket.OPEN, "live keyboard did not connect");
+    const field = document.getElementById("keyboard");
+    function key(key, modifiers = {}) {
+      return field.dispatchEvent(new KeyboardEvent("keydown", {
+        key, bubbles: true, cancelable: true, ...modifiers,
+      }));
+    }
+    // An invalid suffix must prevent both the prefix and a following submit.
+    field.value = "private ".repeat(30) + "\u009f";
+    field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    key("Enter");
+    assert(!document.getElementById("input-error").hidden, "invalid paste was not reported");
+    assert(key("a", { ctrlKey: true }), "a browser shortcut was intercepted");
+    for (const letter of "caf") key(letter);
+    key("Dead");
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    field.value = "e";
+    field.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    key("Enter", { isComposing: true });
+    field.value = "é België naïef 👋🏽";
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    for (const letter of " Azerty!? €") key(letter);
+    key("@", { ctrlKey: true, altKey: true });
+    await until(() => !typed && !pendingKey, "input method did not finish");
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", "a".repeat(199) + "👋🏽" + "🚀".repeat(198));
+    field.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+    key("ArrowLeft", { shiftKey: true });
+    for (const name of ["Backspace", "Tab", "Enter"]) key(name);
     await until(async () => (await fixture()).typed, "text did not reach the simulated helper");
 
     await fixture({ offline: true });

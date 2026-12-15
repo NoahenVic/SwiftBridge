@@ -25,6 +25,7 @@ sha2 = "0.10"
 tiny_http = "0.12"
 toml = "0.8"
 tungstenite = { version = "0.24", features = ["native-tls"] }
+unicode-segmentation = "1"
 ureq = "2"
 
 [build-dependencies]

@@ -942,28 +942,10 @@ impl Tools {
             bail!("`text` is needed: what to type. To only empty the field, set `replace` and leave the text out.");
         }
         let length = typed.chars().count();
-        if typed
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{8}'))
-        {
-            bail!("The text contains an unsupported control character. No input was sent.");
-        }
         if length > LONGEST_TEXT {
             bail!("That is {length} characters; one call types {LONGEST_TEXT} at most.");
         }
-        let screen = session.screen()?;
-        if replace {
-            screen.clear().map_err(|err| match typed.is_empty() {
-                true => err,
-                false => anyhow!("{err} The text was not typed."),
-            })?;
-        }
-        if !typed.is_empty() {
-            screen.type_text(typed).map_err(|err| match replace {
-                true => anyhow!("The field was emptied. {err}"),
-                false => err,
-            })?;
-        }
+        session.screen()?.type_text(typed, replace)?;
         let emptied = if replace {
             "Emptied the field and typed"
         } else {
@@ -983,9 +965,9 @@ impl Tools {
         let times = args["times"].as_f64().unwrap_or(1.0).clamp(1.0, 50.0) as usize;
         let screen = session.screen()?;
         match key.as_str() {
-            "return" | "enter" => screen.type_text(&"\n".repeat(times))?,
-            "tab" => screen.type_text(&"\t".repeat(times))?,
-            "delete" | "backspace" => screen.type_text(&"\u{8}".repeat(times))?,
+            "return" | "enter" => screen.type_text(&"\n".repeat(times), false)?,
+            "tab" => screen.type_text(&"\t".repeat(times), false)?,
+            "delete" | "backspace" => screen.type_text(&"\u{8}".repeat(times), false)?,
             "home" => screen.home()?,
             _ => bail!("`key` is needed, and must be one of: return, tab, delete, home."),
         }

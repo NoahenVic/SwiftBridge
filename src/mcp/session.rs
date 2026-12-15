@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// How often the Mac is asked how it is. It ends a session that nobody has
 /// asked anything for three minutes, and an agent can think for longer.
@@ -979,6 +980,36 @@ impl Ask for Screen {
     }
 }
 
+/// Validate before clearing the field or sending any prefix. The agent
+/// counts Unicode scalars, but a paste boundary must also preserve a
+/// combining accent, emoji modifier or Windows line ending.
+fn text_parts(text: &str) -> Result<Vec<(&str, usize)>> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{8}'))
+    {
+        bail!("The text contains an unsupported control character. No input was sent.");
+    }
+    let mut parts = Vec::new();
+    let (mut start, mut count) = (0, 0);
+    for (offset, cluster) in text.grapheme_indices(true) {
+        let size = cluster.chars().count();
+        if size > TEXT_AT_ONCE {
+            bail!("One character exceeds the simulator's input limit. No input was sent.");
+        }
+        if count + size > TEXT_AT_ONCE {
+            parts.push((&text[start..offset], count));
+            start = offset;
+            count = 0;
+        }
+        count += size;
+    }
+    if count > 0 {
+        parts.push((&text[start..], count));
+    }
+    Ok(parts)
+}
+
 impl Screen {
     pub fn new(address: &str) -> Screen {
         Screen {
@@ -1443,19 +1474,29 @@ impl Screen {
 
     /// Types text into whatever has the keyboard. A line break presses
     /// Return, a tab presses Tab and a backspace character deletes.
-    pub fn type_text(&self, text: &str) -> Result<()> {
-        let characters: Vec<char> = text.chars().collect();
+    pub fn type_text(&self, text: &str, replace: bool) -> Result<()> {
+        let parts = text_parts(text)?;
+        if replace {
+            self.clear().map_err(|err| match text.is_empty() {
+                true => err,
+                false => anyhow!("{err} The text was not typed."),
+            })?;
+        }
         let mut typed = 0;
-        for part in characters.chunks(TEXT_AT_ONCE) {
-            let text: String = part.iter().collect();
-            if let Err(err) = self.send("type", &json!({ "text": text }), "text") {
+        for (part, size) in parts {
+            if let Err(err) = self.send("type", &json!({ "text": part }), "text") {
                 // Text goes in parts, and the parts before this one arrived.
-                match typed {
-                    0 => return Err(err),
-                    typed => bail!("The first {typed} characters were typed. Then: {err}"),
-                }
+                let error = match typed {
+                    0 => err,
+                    typed => anyhow!("The first {typed} characters were typed. Then: {err}"),
+                };
+                return Err(if replace {
+                    anyhow!("The field was emptied. {error}")
+                } else {
+                    error
+                });
             }
-            typed += part.len();
+            typed += size;
         }
         Ok(())
     }
@@ -1476,7 +1517,12 @@ impl Screen {
     /// Sends something that changes the simulator: once, never again by
     /// itself, since a tap that arrives twice is two taps.
     fn send(&self, path: &str, body: &Value, what: &str) -> Result<()> {
-        Self::done(self.post(path, body.to_string().as_bytes()), what)
+        let reply = self.post(path, body.to_string().as_bytes());
+        // Even a customized agent's error may echo a rejected value.
+        if path == "type" && reply.as_ref().is_ok_and(|r| r.status == 400) {
+            bail!("The simulator refused the text. Check the field before trying again.");
+        }
+        Self::done(reply, what)
     }
 
     /// Whether what was sent was done. When the Mac did not answer, that
@@ -1551,7 +1597,11 @@ mod tests {
                     json(r#"{"error":"the simulator is not reachable"}"#.to_string())
                         .with_status_code(sim::AWAY)
                 };
-                let _ = if (mode == "lost" && sending)
+                let _ = if mode == "echo" && path == "type" {
+                    request.respond(
+                        json(r#"{"error":"private text"}"#.to_owned()).with_status_code(400),
+                    )
+                } else if (mode == "lost" && sending)
                     || (mode == "halfway" && sending && times("POST") >= 2)
                 {
                     // The Mac did not answer, and may have done what was asked.
@@ -1736,7 +1786,7 @@ mod tests {
     fn long_text_is_typed_in_parts_the_simulator_takes() {
         let (address, asked) = viewer("window", (400, 800), (400, 800));
         let screen = Screen::new(&address);
-        screen.type_text(&"é".repeat(450)).unwrap();
+        screen.type_text(&"é".repeat(450), false).unwrap();
         let asked = asked.lock().unwrap();
         let lengths: Vec<usize> = asked
             .iter()
@@ -1750,6 +1800,52 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [200, 200, 50]);
+    }
+
+    #[test]
+    fn text_chunks_preserve_accents_emojis_and_windows_line_endings() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        let prefix = "a".repeat(TEXT_AT_ONCE - 1);
+        for cluster in ["e\u{301}", "👋🏽", "👩‍💻", "🇧🇪", "\r\n"] {
+            let suffix = format!("{cluster} België");
+            screen
+                .type_text(&format!("{prefix}{suffix}"), false)
+                .unwrap();
+            let mut messages = asked.lock().unwrap();
+            let parts: Vec<_> = messages
+                .iter()
+                .filter_map(|line| line.strip_prefix("POST type "))
+                .map(|body| {
+                    serde_json::from_str::<Value>(body).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(parts, [prefix.clone(), suffix]);
+            messages.clear();
+        }
+    }
+
+    #[test]
+    fn invalid_input_never_empties_a_field_or_echoes_its_contents() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        for invalid in [
+            format!("private {}\0", "a".repeat(220)),
+            format!("private e{}", "\u{301}".repeat(200)),
+        ] {
+            let problem = screen.type_text(&invalid, true).unwrap_err().to_string();
+            assert!(!problem.contains("private") && problem.contains("No input was sent"));
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        let (address, _) = viewer("echo", (400, 800), (400, 800));
+        let issue = Screen::new(&address)
+            .type_text("private text", false)
+            .unwrap_err()
+            .to_string();
+        assert!(issue.contains("refused") && !issue.contains("private"));
     }
 
     #[test]
@@ -2248,7 +2344,7 @@ mod tests {
         let (address, asked) = viewer("halfway", (400, 800), (400, 800));
         let screen = Screen::new(&address);
         let stopped = screen
-            .type_text(&"a".repeat(TEXT_AT_ONCE + 5))
+            .type_text(&"a".repeat(TEXT_AT_ONCE + 5), false)
             .unwrap_err()
             .to_string();
         assert!(

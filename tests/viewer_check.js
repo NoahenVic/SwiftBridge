@@ -90,6 +90,19 @@ async function checkTyping() {
   const paste = text => handlers.paste({ clipboardData: { getData: () => text }, preventDefault: noop });
   const decoded = message => Buffer.from(message.slice(2), "base64").toString("utf8");
   const ack = (data = "typed") => socket.onmessage({ data });
+  for (const invalid of ["\u0000", "\u009f", "\ud800", "\udfff", "e" + "\u0301".repeat(200)]) {
+    paste("private ".repeat(30) + invalid);
+    assert.equal(sent.length, 0, "part of a rejected paste reached the Mac");
+    assert.equal(element("input-error").hidden, false);
+  }
+  for (const cluster of ["e\u0301", "🇧🇪", "👩‍💻"]) {
+    paste("a".repeat(199) + cluster + "\r\n");
+    assert.equal(decoded(sent[0]), "a".repeat(199));
+    ack();
+    assert.equal(decoded(sent[1]), cluster + "\n");
+    ack();
+    sent.length = 0;
+  }
   key("c"); key("a"); key("f"); key("é");
   key(" ", {}); key("Z"); key("!"); key("@", { ctrlKey: true, altKey: true });
   key("👋🏽"); key("Dead"); key("a", { ctrlKey: true });

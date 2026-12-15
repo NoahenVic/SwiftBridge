@@ -1,6 +1,6 @@
 //! Use the same App Store Connect build number for Xcode, processing and review.
 use super::{
-    apple::{id, plain, rows, Apple},
+    apple::{complete, id, plain, rows, Apple},
     github,
     project::{check_number, order, Project},
     Account,
@@ -118,7 +118,7 @@ pub(super) fn list(
         });
     }
     ensure!(
-        number.is_none() || (builds.len() <= 1 && response["links"]["next"].is_null()),
+        number.is_none() || (builds.len() <= 1 && complete(&response)),
         "Could not confirm a unique iOS build for that build number."
     );
     Ok(builds)

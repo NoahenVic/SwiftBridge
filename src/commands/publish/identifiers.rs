@@ -1,7 +1,7 @@
 //! An App ID in Certificates, Identifiers & Profiles and an app record in
 //! App Store Connect are separate. Only the former has a public create API.
 use super::{
-    apple::{id, rows, Apple, RegistryDenied},
+    apple::{complete, id, rows, Apple, RegistryDenied},
     confirm, input, Account, Project,
 };
 use crate::{config, ui};
@@ -64,7 +64,7 @@ fn registrations(apple: &Apple, candidates: &[String]) -> Result<Vec<String>> {
         ],
     )?;
     ensure!(
-        result["links"]["next"].is_null(),
+        complete(&result),
         "Apple returned an incomplete list of bundle IDs."
     );
     let mut found = Vec::new();

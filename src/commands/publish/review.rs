@@ -1,7 +1,7 @@
 //! A TestFlight upload never enters this path. Prepare one iOS version,
 //! then submit only that version, with release left in the owner's hands.
 use super::{
-    apple::{id, plain, rows, Apple},
+    apple::{complete, id, plain, rows, Apple},
     builds::{self, Build},
     confirm, Account, Project,
 };
@@ -45,8 +45,8 @@ pub(super) fn version(apple: &Apple, app: &str, marketing: &str) -> Result<Optio
     )?;
     let list = rows(&response)?;
     ensure!(
-        list.len() <= 1 && response["links"]["next"].is_null(),
-        "Several iOS versions match {marketing}. Check the versions in App Store Connect."
+        list.len() <= 1 && complete(&response),
+        "Could not confirm a unique iOS version for {marketing}. Check the versions in App Store Connect."
     );
     let Some(row) = list.first() else {
         return Ok(None);
@@ -236,6 +236,10 @@ pub(super) fn prepare(
             );
             bail!("There is already an iOS draft for {number}. Check MARKETING_VERSION and App Store Connect before preparing {marketing}.");
         }
+        ensure!(
+            complete(&drafts),
+            "The iOS draft list is incomplete. Check App Store Connect before creating a version."
+        );
         data["attributes"]["versionString"] = json!(marketing);
         data["attributes"]["platform"] = json!("IOS");
         data["relationships"]["app"] = json!({"data":{"type":"apps","id":app}});
@@ -257,7 +261,9 @@ pub(super) fn prepare(
     Ok(saved.to_string())
 }
 
-fn draft(apple: &Apple, app: &str) -> Result<Option<String>> {
+// Read the review and its items together before mutating an existing
+// draft. An attachment can appear in the review before its item is listed.
+fn draft(apple: &Apple, app: &str, version: Option<&str>) -> Result<Option<(String, bool)>> {
     // After an interrupted submit the version can still look editable
     // while the review has already moved out of READY_FOR_REVIEW.
     let reply = apple.get(
@@ -270,7 +276,7 @@ fn draft(apple: &Apple, app: &str) -> Result<Option<String>> {
         ],
     )?;
     ensure!(
-        reply["links"]["next"].is_null(),
+        complete(&reply),
         "Could not check every open review. Check App Store Connect before continuing."
     );
     let mut ready = None;
@@ -283,7 +289,16 @@ fn draft(apple: &Apple, app: &str) -> Result<Option<String>> {
                 ready.is_none(),
                 "Review existing drafts in App Store Connect before submitting."
             );
-            ready = Some(review.to_owned());
+            let linked = item
+                .pointer("/relationships/appStoreVersionForReview/data")
+                .filter(|value| !value.is_null())
+                .map(|value| id(value, "appStoreVersions"))
+                .transpose()?;
+            ensure!(
+                linked.is_none() || linked == version,
+                "The review draft already refers to another version. Check App Store Connect."
+            );
+            ready = Some((review.to_owned(), linked.is_some()));
         } else {
             // Apple can review other items separately. Only an explicit
             // null relationship rules out an in-flight app version.
@@ -293,7 +308,15 @@ fn draft(apple: &Apple, app: &str) -> Result<Option<String>> {
             );
         }
     }
-    Ok(ready)
+    let Some((review, linked)) = ready else {
+        return Ok(None);
+    };
+    let attached = contains_only(apple, &review, version.unwrap_or_default())?;
+    ensure!(
+        !linked || attached,
+        "The version is already linked but its review item is not visible yet. Check App Store Connect before retrying."
+    );
+    Ok(Some((review, attached)))
 }
 
 // Apple submissions can also include purchases, events and other versions.
@@ -305,17 +328,17 @@ fn contains_only(apple: &Apple, draft: &str, version: &str) -> Result<bool> {
     )?;
     let items = rows(&reply)?;
     ensure!(
-        reply["links"]["next"].is_null() && items.len() <= 1,
+        complete(&reply) && items.len() <= 1,
         "Other items are in the review draft. Review them in App Store Connect."
     );
     let Some(item) = items.first() else {
         return Ok(false);
     };
+    let target = &item["relationships"]["appStoreVersion"]["data"];
     ensure!(
-        item["type"] == "reviewSubmissionItems"
+        id(item, "reviewSubmissionItems").is_ok()
             && item["attributes"]["state"] == "READY_FOR_REVIEW"
-            && item["relationships"]["appStoreVersion"]["data"]
-                == json!({"type":"appStoreVersions","id":version}),
+            && id(target, "appStoreVersions").is_ok_and(|value| value == version),
         "A different item is waiting for review. Resolve that draft in App Store Connect."
     );
     Ok(true)
@@ -351,11 +374,8 @@ pub(super) fn submit(
     if let Some(reason) = current.review_issue() {
         bail!("{} · {reason}", current.summary());
     }
-    let (review, attached) = match draft(apple, app)? {
-        Some(existing) => {
-            let attached = contains_only(apple, &existing, version_id)?;
-            (existing, attached)
-        }
+    let (review, attached) = match draft(apple, app, Some(version_id))? {
+        Some(existing) => existing,
         None => {
             ensure!(live.editable(), "The version is already attached to a review but its draft is unavailable. Check App Store Connect.");
             let created = apple.write(
@@ -527,13 +547,11 @@ pub(super) fn run_with_confirmation(
             version(apple, &account.app_id, &p.version)? == current,
             "The draft changed. Check App Store Connect before continuing."
         );
-        if let Some(existing) = draft(apple, &account.app_id)? {
-            contains_only(
-                apple,
-                &existing,
-                current.as_ref().map(|v| v.id.as_str()).unwrap_or(""),
-            )?;
-        }
+        draft(
+            apple,
+            &account.app_id,
+            current.as_ref().map(|v| v.id.as_str()),
+        )?;
         prepare(apple, &account.app_id, &p.version, build, current.as_ref())?
     };
     ui::ok(format!("Selected {label} · Manual release"));

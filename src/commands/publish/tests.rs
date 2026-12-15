@@ -787,7 +787,13 @@ fn submits_only_the_selected_version_and_can_resume_a_matching_draft() {
             (200, build_reply("READY_FOR_BETA_TESTING")),
         ];
         if resume {
-            replies.extend([(200, draft()), (200, items())]);
+            let mut existing = draft();
+            existing["data"][0]["relationships"]["appStoreVersionForReview"]["data"] =
+                json!({"type":"appStoreVersions","id":"v-1"});
+            existing["meta"]["paging"]["total"] = json!(1);
+            let mut linked = items();
+            linked["data"][0]["relationships"]["appStoreVersion"]["data"]["meta"] = json!({});
+            replies.extend([(200, existing), (200, linked)]);
         } else {
             replies.extend([
                 (200, json!({"data":[]})),
@@ -1047,11 +1053,74 @@ fn interrupted_review_writes_resume_without_a_second_submission_or_release() {
 }
 
 #[test]
+fn contradictory_review_records_never_trigger_a_second_attachment() {
+    let linked = |key: &str| {
+        let mut record = draft();
+        record["data"][0]["relationships"]["appStoreVersionForReview"]["data"] =
+            json!({"type":"appStoreVersions","id":key});
+        record
+    };
+    // The catalog and the item list can update at different times after a
+    // lost write. An empty list alone cannot prove it is safe to attach.
+    for (record, expected) in [
+        (linked("v-2"), "another version"),
+        (linked("v-1"), "already linked"),
+    ] {
+        let mut replies = vec![
+            (200, version("b-7")),
+            (200, build_reply("IN_BETA_TESTING")),
+            (200, record),
+        ];
+        if expected == "already linked" {
+            replies.push((200, json!({"data":[]})));
+        }
+        let (api, calls) = server(replies);
+        let problem = review::submit(&api, "123", "1.0", "v-1", &selected())
+            .unwrap_err()
+            .to_string();
+        assert!(problem.contains(expected), "{problem}");
+        assert!(calls
+            .join()
+            .unwrap()
+            .iter()
+            .all(|call| call.method == "GET"));
+    }
+}
+
+#[test]
+fn interrupted_manual_release_is_checked_before_a_second_confirmation() {
+    let mut p = demo_project();
+    p.version = "1.0".into();
+    let mut approved = version("b-7");
+    approved["data"][0]["attributes"]["appVersionState"] = json!("PENDING_DEVELOPER_RELEASE");
+    approved["included"] = json!([{"type":"builds","id":"b-7","attributes":{"version":"7"}}]);
+    let mut processing = approved.clone();
+    processing["data"][0]["attributes"]["appVersionState"] = json!("PROCESSING_FOR_DISTRIBUTION");
+    let (api, calls) = server(vec![
+        (200, approved.clone()),
+        (200, approved),
+        (0, Value::Null),
+        (200, processing),
+    ]);
+    let problem = review::release(&api, &account(), &p, |_| Ok(true)).unwrap_err();
+    assert!(problem.to_string().contains("Check App Store Connect"));
+    assert!(review::release(&api, &account(), &p, |_| panic!("already requested")).is_err());
+    let calls = calls.join().unwrap();
+    assert_eq!(calls.iter().filter(|call| call.method != "GET").count(), 1);
+    assert_eq!(calls[2].url, "/v1/appStoreVersionReleaseRequests");
+    assert_eq!(calls[3].method, "GET");
+}
+
+#[test]
 fn an_incomplete_review_list_or_missing_ready_item_is_not_an_empty_draft() {
     let mut ready = version("b-7");
     ready["data"][0]["attributes"]["appVersionState"] = json!("READY_FOR_REVIEW");
     for (v, reviews) in [
         (version("b-7"), json!({"data":[], "links":{"next":"more"}})),
+        (
+            version("b-7"),
+            json!({"data":[], "meta":{"paging":{"total":1}}}),
+        ),
         (ready, json!({"data":[]})),
     ] {
         let (api, calls) = server(vec![
@@ -1062,6 +1131,41 @@ fn an_incomplete_review_list_or_missing_ready_item_is_not_an_empty_draft() {
         assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
         assert!(calls.join().unwrap().iter().all(|c| c.method == "GET"));
     }
+}
+
+#[test]
+fn incomplete_results_without_a_next_link_cannot_authorize_store_changes() {
+    let mut incomplete_item = items();
+    incomplete_item["meta"]["paging"]["total"] = json!(2);
+    let mut incomplete_build = build_reply("IN_BETA_TESTING");
+    incomplete_build["meta"]["paging"]["total"] = json!(2);
+    let mut incomplete_version = version("b-7");
+    incomplete_version["meta"]["paging"]["total"] = json!(2);
+    let empty = json!({"data":[], "meta":{"paging":{"total":1}}});
+    let (api, calls) = server(vec![
+        (200, empty.clone()),
+        (200, empty),
+        (200, incomplete_version),
+        (200, version("b-7")),
+        (200, incomplete_build),
+        (200, version("b-7")),
+        (200, build_reply("READY_FOR_BETA_TESTING")),
+        (200, draft()),
+        (200, incomplete_item),
+    ]);
+    assert!(api.find_app(&account().bundle).is_err());
+    assert!(review::prepare(&api, "123", "1.0", &selected(), None).is_err());
+    assert!(review::version(&api, "123", "1.0").is_err());
+    for _ in 0..2 {
+        assert!(review::submit(&api, "123", "1.0", "v-1", &selected()).is_err());
+    }
+    let calls = calls.join().unwrap();
+    assert!(calls.iter().all(|call| call.method == "GET"));
+    assert!(calls
+        .last()
+        .unwrap()
+        .url
+        .contains("reviewSubmissions/r-1/items"));
 }
 
 #[test]

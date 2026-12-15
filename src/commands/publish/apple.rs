@@ -165,11 +165,11 @@ impl Apple {
     pub(super) fn find_app(&self, bundle: &str) -> Result<Option<(String, String)>> {
         let response = self.get("apps", &[("filter[bundleId]", bundle), ("limit", "2")])?;
         let list = rows(&response)?;
-        if list.is_empty() && response["links"]["next"].is_null() {
+        if list.is_empty() && complete(&response) {
             return Ok(None);
         }
         ensure!(
-            list.len() == 1 && response["links"]["next"].is_null()
+            list.len() == 1 && complete(&response)
                 && list[0]["attributes"]["bundleId"] == bundle,
             "Apple did not return one exact match for {bundle}. Check the app and team in App Store Connect."
         );
@@ -213,6 +213,17 @@ pub(super) fn rows(v: &Value) -> Result<&[Value]> {
         .as_array()
         .context("Expected an App Store Connect list")?
         .as_slice())
+}
+
+// A filtered list is used as evidence that an item is unique or absent
+// before a write. If the response includes a total, it must agree with
+// the rows even when the next-page link was omitted.
+pub(super) fn complete(v: &Value) -> bool {
+    v["links"]["next"].is_null()
+        && v["data"].as_array().is_some_and(|items| {
+            v.pointer("/meta/paging/total")
+                .is_none_or(|total| total.as_u64() == Some(items.len() as u64))
+        })
 }
 
 // Only resource IDs, never a link supplied by a response, enter a request path.

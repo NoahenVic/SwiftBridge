@@ -203,6 +203,12 @@ seconds of continuous motion. After each turn it checks the coordinates
 sent to the input helper for an off-center control. Use `--motion 30` for
 30 seconds of motion at 40 fps. Compare frames sent, received, decoded
 and painted, plus the minimum fps and number of full samples below 30 fps.
+`motion.idle_git_checks` counts local Git status checks during the same
+period, when the demo is moving but nobody is editing source. In two
+30-second runs on a local Windows drive on 15 December 2026, polling made
+47 checks. With [Windows change notifications](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstchangenotificationw)
+the watcher made 10. Both runs painted all 1,200 frames. The check count
+measures process launches. CPU usage and network traffic can vary separately.
 
 The default window changes between 480 × 720 and 720 × 480. Repeat with
 `--fixed` to turn the colored area inside a 720 × 720 window, using one

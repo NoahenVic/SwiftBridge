@@ -5,6 +5,8 @@ use super::*;
 use std::io::Write;
 use std::path::PathBuf;
 
+pub(super) static STATUS_CHECKS: AtomicUsize = AtomicUsize::new(0);
+
 #[test]
 #[ignore = "started by python tests/relay_check.py with a local agent and isolated browser"]
 fn serve_loopback_viewer() -> Result<()> {
@@ -72,7 +74,9 @@ fn serve_loopback_viewer() -> Result<()> {
                     && body.len() <= 2_000_000
                 {
                     if let Ok(reply) = viewer.remote.post("/fixture", &body) {
-                        return send(req, reply.status, &reply.kind, reply.body, None);
+                        let count = STATUS_CHECKS.load(Ordering::Relaxed);
+                        let checks = header("X-Status-Checks", &count.to_string());
+                        return send(req, reply.status, &reply.kind, reply.body, Some(checks));
                     }
                 }
                 return send(req, 502, "text/plain", vec![], None);

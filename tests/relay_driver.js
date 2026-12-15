@@ -14,7 +14,9 @@
   async function fixture(command = {}) {
     const reply = await fetch("fixture", { method: "POST", body: JSON.stringify(command) });
     assert(reply.ok, "fixture did not answer");
-    return reply.json();
+    const data = await reply.json();
+    data.checks = Number(reply.headers.get("X-Status-Checks"));
+    return data;
   }
   const fail = error => fixture({ result: { ok: false, error: String(error), stack: error?.stack } })
     .catch(() => {}); // The harness times out if the relay itself is down.
@@ -236,10 +238,13 @@
     const initial = snapshot();
     const before = structuredClone(initial.frames);
     const began = performance.now();
-    await fixture({ motion: true });
+    const idle = await fixture({ motion: true });
+    let checks;
     await until(async () => {
       await wait(100);
-      return (await fixture()).finished;
+      const progress = await fixture();
+      checks = progress.checks - idle.checks;
+      return progress.finished;
     }, "motion stalled", sent * 25 + 5000);
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const duration = performance.now() - began;
@@ -257,7 +262,8 @@
       rotation_ms: rotations.map(action => action.click_to_paint_ms),
       blocked_revisions: offline.blocked, reconnect_to_frame_ms: report.interruptions[0].after_reconnection_ms,
       restored_to_edit_ms: toEdit, launches: status.launches, edits: report.reloads,
-      motion: { sent, received: delta("received"), decoded: delta("decoded"), painted: delta("painted"),
+      motion: { sent, idle_git_checks: checks, received: delta("received"),
+        decoded: delta("decoded"), painted: delta("painted"),
         missed: delta("missed_before_browser"), replaced: delta("replaced_before_paint"),
         h264_kbps: Math.round((after.h264_bytes - initial.h264_bytes) * 8 / duration),
         samples: samples.length, below_30_fps: samples.filter(item => item.fps < 30).length,

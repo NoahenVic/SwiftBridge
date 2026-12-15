@@ -775,6 +775,11 @@ change is pushed, the app is rebuilt on the same Mac and launched again in the
 simulator, so you see it without starting a new session. Compiler errors show
 up in the terminal and in the viewer. Pass `--no-watch` to turn this off.
 
+On a local Windows drive the watcher uses file notifications and checks
+Git about every three seconds while idle. Git still determines which files
+belong in the change. On network drives, other systems or when notifications
+are unavailable, SwiftBridge continues to poll Git.
+
 The watcher follows the branch and Git push destination that opened the
 session. It keeps checking for edits during a build. If the connection
 drops during a push, it retries the checked commit for up to four minutes.

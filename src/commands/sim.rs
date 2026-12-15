@@ -35,6 +35,8 @@ mod relay_test;
 mod resume;
 #[cfg(test)]
 mod watch_tests;
+#[cfg(windows)]
+mod windows_changes;
 
 pub(crate) use launch::release;
 
@@ -631,6 +633,8 @@ impl Pending {
 }
 
 fn pending_changes(dir: &Path) -> Option<Pending> {
+    #[cfg(test)]
+    relay_test::STATUS_CHECKS.fetch_add(1, Ordering::Relaxed);
     let out = proc::run(
         "git",
         &[
@@ -740,11 +744,19 @@ fn watch_saves(
     let branch = source.branch.as_str();
     let mut failed = None;
     let mut queued = None;
+    #[cfg(windows)]
+    let mut changes = windows_changes::Changes::new(dir);
     while watching.load(Ordering::Relaxed) {
         let pending = if let Some(newer) = queued.take() {
             newer
         } else {
+            #[cfg(windows)]
+            changes.wait(watching);
+            #[cfg(not(windows))]
             thread::sleep(WATCH_EVERY);
+            if !watching.load(Ordering::Relaxed) {
+                break;
+            }
             let Some(pending) = pending_changes(dir) else {
                 continue;
             };

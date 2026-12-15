@@ -35,7 +35,11 @@ fn company() -> Dictionary {
 
 // Only the choice and its confirmation are simulated. No Apple login or
 // network connection is needed to exercise either team.
-fn select(rows: &[Dictionary], method: Signing, answers: &[&str]) -> Result<Option<Choice>, String> {
+fn select(
+    rows: &[Dictionary],
+    method: Signing,
+    answers: &[&str],
+) -> Result<Option<Choice>, String> {
     let mut answers = answers.iter();
     let result = choose(rows, method, "org.example.Demo", "Test phone", |_| {
         Ok(answers.next().expect("unexpected question").to_string())
@@ -76,26 +80,39 @@ fn the_same_apple_id_can_choose_either_team_in_either_order() {
 #[test]
 fn no_default_team_and_no_registration_without_confirmation() {
     let rows = [company(), personal()];
-    for answers in [&[""][..], &["2", ""], &["1", "n"], &["1,2", "0", "3", "no", ""]] {
-        assert!(select(&rows, Signing::Automatic, answers).unwrap().is_none());
+    for answers in [
+        &[""][..],
+        &["2", ""],
+        &["1", "n"],
+        &["1,2", "0", "3", "no", ""],
+    ] {
+        assert!(select(&rows, Signing::Automatic, answers)
+            .unwrap()
+            .is_none());
     }
     let choice = select(&rows, Signing::Automatic, &["bad", "2", "Y"])
         .unwrap()
         .unwrap();
     assert_eq!(choice.team.team_id, "FREE000001");
-    assert!(
-        choose(&rows, Signing::Automatic, "org.example.Demo", "Phone", |_| Err(
-            "closed".into()
-        ))
-        .is_err()
-    );
+    assert!(choose(
+        &rows,
+        Signing::Automatic,
+        "org.example.Demo",
+        "Phone",
+        |_| Err("closed".into())
+    )
+    .is_err());
 }
 
 #[test]
 fn automatic_signing_uses_the_selected_team_suffix_only_once() {
     let company = Choice::read(&company()).unwrap();
     let expected = "org.example.Demo.TEAM000001";
-    for input in ["org.example.Demo", expected, "org.example.Demo.TEAM000001.TEAM000001"] {
+    for input in [
+        "org.example.Demo",
+        expected,
+        "org.example.Demo.TEAM000001.TEAM000001",
+    ] {
         assert_eq!(company.signing_base(input), "org.example.Demo");
         assert_eq!(company.installed_id(input), expected);
     }
@@ -106,7 +123,9 @@ fn automatic_signing_uses_the_selected_team_suffix_only_once() {
 
 #[test]
 fn even_a_single_company_team_requires_approval() {
-    assert!(select(&[company()], Signing::Automatic, &[""]).unwrap().is_none());
+    assert!(select(&[company()], Signing::Automatic, &[""])
+        .unwrap()
+        .is_none());
     let selected = select(&[company()], Signing::Automatic, &["yes"])
         .unwrap()
         .unwrap();

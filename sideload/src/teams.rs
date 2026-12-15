@@ -44,14 +44,21 @@ impl Choice {
                 .and_then(Value::as_string),
             _ => None,
         };
-        let kind = match text("type").unwrap_or_default().to_ascii_lowercase().as_str() {
+        let kind = match text("type")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "individual"
-                if membership.is_some_and(|m| m.eq_ignore_ascii_case("Xcode Free Provisioning Program")) =>
+                if membership
+                    .is_some_and(|m| m.eq_ignore_ascii_case("Xcode Free Provisioning Program")) =>
             {
                 Kind::Personal
             }
             "company/organization" | "company" | "organization" => Kind::Organization,
-            _ if membership.is_some_and(|m| m.eq_ignore_ascii_case("Apple Developer Program")) => Kind::Paid,
+            _ if membership.is_some_and(|m| m.eq_ignore_ascii_case("Apple Developer Program")) => {
+                Kind::Paid
+            }
             _ => Kind::Other,
         };
         Some(Self {
@@ -74,7 +81,10 @@ impl Choice {
     pub fn signing_base<'a>(&self, bundle: &'a str) -> &'a str {
         let mut base = bundle;
         while let Some((rest, last)) = base.rsplit_once('.') {
-            if !last.eq_ignore_ascii_case(&self.team.team_id) || rest.is_empty() || rest.ends_with('.') {
+            if !last.eq_ignore_ascii_case(&self.team.team_id)
+                || rest.is_empty()
+                || rest.ends_with('.')
+            {
                 break;
             }
             base = rest;
@@ -125,11 +135,10 @@ pub(super) fn choose(
     }
 
     let index = match choices.len() {
-        0 => {
-            return Err(
-                "Apple returned no active teams. Check your team membership. Nothing was registered.".into(),
-            )
-        }
+        0 => return Err(
+            "Apple returned no active teams. Check your team membership. Nothing was registered."
+                .into(),
+        ),
         1 => 0,
         count => {
             println!("\nWhich team should sign this app?");

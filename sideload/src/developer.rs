@@ -25,7 +25,8 @@ pub async fn install(app: &App, phone: &Phone, verbose: bool) -> Result<(), Stri
     }
     println!("Manual signing · Local certificate and profile");
     println!("Your team must already have registered this iPhone and the app.");
-    let entry = Entry::new(NAME, &key_for(&app.id)).map_err(|_| "cannot open Windows Credential Manager")?;
+    let entry = Entry::new(NAME, &key_for(&app.id))
+        .map_err(|_| "cannot open Windows Credential Manager")?;
     let saved = match Settings::load(&entry) {
         Ok(saved) => saved,
         Err(problem) => {
@@ -64,8 +65,13 @@ pub async fn install(app: &App, phone: &Phone, verbose: bool) -> Result<(), Stri
         .validity
         .not_after
         .to_system_time();
-    println!("Certificate ends  {}", plist::Date::from(expiry).to_xml_format());
-    if !crate::confirmed(&ask("Sign with this team and install on this iPhone? [y/N] ")?) {
+    println!(
+        "Certificate ends  {}",
+        plist::Date::from(expiry).to_xml_format()
+    );
+    if !crate::confirmed(&ask(
+        "Sign with this team and install on this iPhone? [y/N] ",
+    )?) {
         println!("Stopped. Nothing was signed or installed.");
         return Ok(());
     }
@@ -158,16 +164,20 @@ fn choose(saved: Option<Settings>) -> Result<Option<(Settings, bool)>, String> {
                 println!("Ask its admin for an iOS development profile covering the bundle ID");
                 println!("and iPhone UDID shown above, with your Apple Development certificate.");
                 println!("Export your certificate and private key together as a .p12 file.");
-                println!("Keep both files outside the project. Only the signed app goes to the phone.");
+                println!(
+                    "Keep both files outside the project. Only the signed app goes to the phone."
+                );
             }
             "1" if saved.is_some() => return Ok(saved.map(|files| (files, false))),
             "2" if saved.is_none() => println!("Choose one of the lines above."),
             "1" | "2" => {
                 println!("Paste the paths to the two files outside the project. Leave either blank to stop.");
-                let Some(certificate) = ask_path("Apple Development certificate and key (.p12): ")? else {
+                let Some(certificate) = ask_path("Apple Development certificate and key (.p12): ")?
+                else {
                     return Ok(None);
                 };
-                let Some(profile) = ask_path("iOS development profile (.mobileprovision): ")? else {
+                let Some(profile) = ask_path("iOS development profile (.mobileprovision): ")?
+                else {
                     return Ok(None);
                 };
                 return Ok(Some((
@@ -215,7 +225,9 @@ fn read_file(path: &Path, extension: &str) -> Result<Vec<u8>, String> {
         .skip(1)
         .any(|p| p.join("swiftbridge.toml").is_file())
     {
-        return Err("move the signing files outside the SwiftBridge project before using them".into());
+        return Err(
+            "move the signing files outside the SwiftBridge project before using them".into(),
+        );
     }
     fs::read(file).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
@@ -240,7 +252,8 @@ impl Settings {
             Err(_) => return Err("Could not read the saved signing settings.".into()),
         };
         let (certificate, profile, password): (PathBuf, PathBuf, Option<String>) =
-            serde_json::from_slice(&bytes).map_err(|_| "The saved signing settings are unreadable.")?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| "The saved signing settings are unreadable.")?;
         Ok(Some(Self {
             certificate,
             profile,

@@ -50,6 +50,10 @@ def github(args):
                                number=1, databaseId=int(label),
                                url=f"https://github.com/test/demo/actions/runs/{label}")]))
     elif args[0] == "api" and args[1].endswith("/jobs"):
+        if label == "31":
+            step = dict(name="Keep session open", status="in_progress", number=19)
+            print(json.dumps(dict(jobs=[dict(id=123, status="in_progress", steps=[step])])))
+            return
         (base / f"watching-{label}").touch()
         wait_for(base / f"finish-{label}")
         print(json.dumps(dict(jobs=[dict(id=123, status="completed", conclusion="cancelled")])))
@@ -57,6 +61,18 @@ def github(args):
         print(json.dumps([dict(message="not acquired by Runner")] if label == "11" else []))
     elif call == "run view":
         print("error: simulated cancellation")
+    elif call == "run download" and label == "31":
+        folder = Path(args[args.index("--dir") + 1])
+        assert folder.is_dir()
+        with (base / "downloads").open("a", encoding="utf-8") as log:
+            print(folder, file=log)
+        if not (base / "one-failure").exists():
+            (base / "one-failure").touch()
+            (folder / "partial").touch()
+            sys.exit("artifact not ready")
+        # Fail before any remote connection, after reading the artifact.
+        assert not (folder / "partial").exists()
+        (folder / "session.json").write_text(json.dumps(dict(url="invalid")))
     else:
         sys.exit(f"unexpected gh command {call}")
 
@@ -123,11 +139,20 @@ def check(base, sb):
         finish(old, "replaced this request" if older == "11" else "simulated cancellation")
         (base / f"finish-{newer}").touch()
         finish(new, "simulated cancellation")
+    # An old CLI used this shared location. A failed download or a second
+    # session must not clear its contents, even on a retry.
+    previous = app / ".swiftbridge" / "session" / "notes"
+    previous.parent.mkdir(parents=True, exist_ok=True)
+    previous.write_text("keep")
+    finish(start("31", "--no-open"), "not a Cloudflare tunnel")
+    assert previous.exists() and previous.read_text() == "keep", "overwrote a previous session"
+    downloads = [Path(p) for p in (base / "downloads").read_text(encoding="utf-8").splitlines()]
+    assert len(set(downloads)) == 2 and not any(p.exists() or app in p.parents for p in downloads), downloads
     calls = (base / "calls").read_text().splitlines()
-    assert [line.split()[0] for line in calls if line.endswith("secret delete")] == ["reject", "20", "21"], calls
-    assert sum(line.endswith("workflow run") for line in calls) == 5, calls
+    assert [line.split()[0] for line in calls if line.endswith("secret delete")] == ["reject", "20", "21", "31"], calls
+    assert sum(line.endswith("workflow run") for line in calls) == 6, calls
     assert not any(line.startswith(("reopen ", "gone ")) for line in calls), calls
-    print("Dispatch rejection, simultaneous starts, replacements and late retries passed.")
+    print("Dispatch rejection, simultaneous starts, replacements, late retries and isolated downloads passed.")
 
 
 if __name__ == "__main__":

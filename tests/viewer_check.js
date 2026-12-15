@@ -405,6 +405,34 @@ async function checkBackgroundTab() {
   assert(context.canAct());
   handlers.paste({ clipboardData: { getData: () => "België" }, preventDefault: noop });
   assert.deepEqual(posts.pop(), ["/type", { text: "België" }]);
+  await new Promise(resolve => setImmediate(resolve));
+
+  // A slow connection can rest on a still image, but an input response
+  // must wake it immediately. Never postpone an in-flight change.
+  const timers = new Map();
+  context.setTimeout = (fn, delay) => { timers.set(fn, delay); return fn; };
+  context.clearTimeout = fn => timers.delete(fn);
+  vm.runInContext("info.runner = { low_bandwidth: true }", context);
+  now += 1100;
+  const idle = context.waitAfterRepeat(now - 40);
+  assert.deepEqual([...timers.values()], [460]);
+  handlers["home.click"]({ currentTarget: { blur: noop } });
+  now += 25;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(posts.pop(), ["/home", {}]);
+  assert.equal(timers.size, 0, "HTTP input had to wait for the next idle poll");
+  await idle;
+  assert.equal(context.waitAfterRepeat(now - 40), undefined);
+  now += 60;
+  context.waitAfterRepeat(now - 40);
+  assert.deepEqual([...timers.values()], [60]);
+  context.pictureActivity();
+  now += 1100;
+  vm.runInContext('info.build = { state: "building" }', context);
+  context.waitAfterRepeat(now - 40);
+  assert.deepEqual([...timers.values()], [60], "polling slowed down during a rebuild");
+  context.pictureActivity();
+  context.setTimeout = context.clearTimeout = noop;
 }
 
 async function checkBenchmark() {

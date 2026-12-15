@@ -312,17 +312,37 @@
     const speed = document.getElementById("speed");
     await until(() => speed.textContent === "still" && speed.title.includes("Single pictures 0 kbit/s"),
       "unchanged pictures were reported as stalled or downloading");
-    pasteThenTap();
-    await until(() => visible(0), "changed JPEG was suppressed");
+    async function idleThenTap(channel) {
+      const before = (await fixture()).jpeg;
+      const start = performance.now();
+      await wait(2000);
+      const after = (await fixture()).jpeg;
+      const press = performance.now();
+      assert(before.sent === after.sent, "duplicate JPEG during idle check");
+      pasteThenTap();
+      await until(() => visible(channel), "changed JPEG was suppressed");
+      return { idle_ms: Math.round(press - start), requests: after.requests - before.requests,
+        captured: after.captured - before.captured, input_to_paint_ms: Math.round(performance.now() - press) };
+    }
+    const regular = await idleThenTap(0);
+    await fixture({ limited: true });
+    await loadInfo();
+    await until(() => info?.runner?.low_bandwidth, "no bandwidth setting for the JPEG check");
+    await wait(1400);
+    const limited = await idleThenTap(1);
+    const budget = Math.ceil(limited.idle_ms / 500) + 1;
+    assert(limited.requests > 0 && limited.requests <= budget && limited.captured <= budget,
+      "unexpected activity during a low-bandwidth pause " + JSON.stringify(limited));
     const fallback = await fixture();
-    assert(fallback.taps === 14 && fallback.ordered === 2, "HTTP tap missed, replayed or overtook the paste");
+    assert(fallback.taps === 15 && fallback.ordered === 3, "HTTP tap missed, replayed or overtook the paste");
     hide(true);
     await until(() => !canAct(), "JPEG viewer did not pause");
     hide(false);
-    await until(() => visible(0), "returning viewer did not receive a fresh JPEG");
-    await fixture({ stills: {} });
+    await until(() => visible(1), "returning viewer did not receive a fresh JPEG");
+    await fixture({ stills: {}, limited: false });
     await fixture({ result: { ok: true, stall_s: stall, inputs: status.taps, unicode: status.typed,
-      jpeg, ordered_pastes: fallback.ordered, backlog: { buffered, current_ms: catchUp, taps: 1, tap_ms: lastTap },
+      jpeg: { ...jpeg, regular, limited }, ordered_pastes: fallback.ordered,
+      backlog: { buffered, current_ms: catchUp, taps: 1, tap_ms: lastTap },
       window: fixed ? "fixed" : "resizing", turns: status.turns, delta_turns: status.delta_turns,
       background_streams: sleeping.streams, pause_to_release_ms: releaseDelay,
       tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),

@@ -188,11 +188,13 @@ def check_requested_pictures():
     # MCP, a returning tab and a viewer lagging behind a change all need it.
     frames.put(b"shared")
     assert frames.after(4, 0, changes_only=True) == (5, "image/jpeg", None)
+    assert not frames.wanted.is_set(), "a duplicate prefetched a stale picture before the next input"
     assert frames.after(4, 0) == (5, "image/jpeg", b"shared")
     assert frames.after(0, 0, changes_only=True)[2] == b"shared"
     frames.put(b"different")
     frames.put(b"different")
     assert frames.after(5, 0, changes_only=True)[2] == b"different"
+    assert frames.wanted.is_set(), "a changing screen should still prefetch"
     assert frames.after(6, 0, changes_only=True)[2] is None
     frames.put(b"different", "image/png")
     assert frames.after(7, 0, changes_only=True) == (8, "image/png", b"different")

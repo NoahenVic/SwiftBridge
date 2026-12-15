@@ -242,11 +242,21 @@ encoder across the turns. `delta_turns` counts rotations that arrived as
 dependent frames before another key frame was needed. These models test
 window behavior. The two actual devices still need a hosted run each.
 
-The final check blocks both WebSockets and supplies identical JPEGs.
+The final check blocks both WebSockets and captures a JPEG on demand.
 `jpeg.requests` counts frame requests on a still screen, `sent` counts
-image bodies and `bytes` counts image payloads. The browser must show the
-image, receive a changed color after an HTTP tap and fetch the complete
-picture again after switching back to the tab.
+image bodies and `bytes` counts image payloads. Each simulated capture
+takes 60 ms. The test compares two seconds of inactivity in the regular
+and low-bandwidth modes. It pastes text ending in an emoji across two
+messages and clicks the next field immediately. The helper must receive
+the complete text before the tap on both HTTP and live input. The browser
+must show the color change and request a full image on returning to the tab.
+
+On 15 December, the local test counted 20 requests and 20 captures in
+regular mode and four of each in low-bandwidth mode. Neither interval
+transferred another image. The paste and tap took 127 ms and 148 ms
+respectively to show the new color. Before idle pacing, the same
+low-bandwidth check made 20 requests in two seconds. Request counts
+exclude the status checks and are not a measure of total Wi-Fi traffic.
 
 The test edits `Demo.swift` during the interruption. The real file watcher
 commits, pushes and requests a rebuild. The Python agent fetches the latest

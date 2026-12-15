@@ -219,6 +219,17 @@ class VideoPipe:
         self.sink.flush()
 
 
+def take_pictures(server):
+    """Run the same on-demand capture loop as the window helper."""
+    while server.stills:
+        if agent.FRAMES.wanted.wait(.5) and (stills := server.stills):
+            agent.FRAMES.wanted.clear()
+            data = stills[agent.DEVICE.color]
+            time.sleep(.06)
+            server.jpeg["captured"] += 1
+            agent.FRAMES.put(data)
+
+
 class Handler(agent.Handler):
     def stream_video(self):
         sink = self.wfile
@@ -245,11 +256,6 @@ class Handler(agent.Handler):
         self.screenshot = self.path.startswith("/frame?") and bool(stills)
         if self.path.startswith("/frame?"):
             self.server.pictures += 1
-            if self.screenshot:
-                # One new capture per request. Keep the bytes identical
-                # while the same color is on screen.
-                time.sleep(.06)
-                agent.FRAMES.put(stills[agent.DEVICE.color])
         if self.path == "/info" and self.server.resume:
             with self.server.lock:
                 self.server.probes += 1
@@ -284,6 +290,10 @@ class Handler(agent.Handler):
         if "stills" in command:
             self.server.stills = {key: base64.b64decode(data, validate=True)
                                   for key, data in command["stills"].items()}
+            if self.server.stills:
+                threading.Thread(target=take_pictures, args=(self.server,), daemon=True).start()
+        if "limited" in command:
+            agent.STARTUP["low_bandwidth"] = command["limited"]
         if "clips" in command:
             demo.clips = {key: [base64.b64decode(frame, validate=True) for frame in frames]
                           for key, frames in command["clips"].items()}
@@ -376,7 +386,7 @@ def check(folder, stall, fixed, motion, resumes, delay_ms):
         server.lock = threading.Lock()
         server.streams = server.pictures = 0
         server.stills = {}
-        server.jpeg = {"bytes": 0, "requests": 0, "sent": 0}
+        server.jpeg = {"bytes": 0, "requests": 0, "sent": 0, "captured": 0}
         server.source = source
         server.blocked = set()
         server.stall = stall

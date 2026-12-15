@@ -765,8 +765,10 @@ with motion and the capture method. The fallback window recorder reduces
 the video size without imposing a fixed bitrate.
 
 If the browser uses individual screenshots, an unchanged image can stay
-on screen while the Mac sends only its new frame number. Returning to the
-tab always requests a full image. Hover over the frame rate to see the
+on screen while the Mac sends only its new frame number. In low-bandwidth
+mode, a still screen is checked about twice per second after one quiet
+second. Input and completed rebuilds interrupt that wait. Returning to
+the tab always requests a full image. Hover over the frame rate to see the
 H.264 or screenshot data received in the last interval. This excludes
 connection overhead and other traffic such as Git pushes.
 

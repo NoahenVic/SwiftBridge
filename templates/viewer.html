@@ -303,6 +303,8 @@
   let videoBytes = 0;   // H.264 payload only, without transport overhead
   let pictureBytes = 0;
   let repeatedPicture = false;
+  let pictureActivityAt = 0;
+  let wakePicture = null;
   let secondsLeft = null;
   let picture = null;   // object URL of the frame on screen
   let videoLive = false; // true while video frames are arriving and showing
@@ -341,6 +343,7 @@
   function waitForPicture() {
     waitingForPicture = true;
     pictureEpoch++;
+    pictureActivity();
     screen.style.visibility = "hidden";
     if (picture) URL.revokeObjectURL(picture);
     picture = null;
@@ -516,6 +519,7 @@
   screen.onload = () => {
     if (ended || away || videoLive || !picture || screen.src !== picture) return;
     screen.style.visibility = "visible";
+    pictureActivity();
     shown++;
     firstPicture();
     if (windowMode && !videoLive) fitPicture(screen.naturalWidth, screen.naturalHeight);
@@ -566,6 +570,7 @@
       }
       const update = await reply.json();
       if (ended) return;
+      if (info && info.build?.finished !== update.build?.finished) pictureActivity();
       info = update;
       const local = reply.headers?.get("X-SwiftBridge-Initial") === "1";
       window.swiftBridgeBenchmark?.session(info, local ? null : performance.now() - began);
@@ -592,6 +597,30 @@
       clearTimeout(timer);
       infoBusy = false;
     }
+  }
+
+  // On a slow link, check a still screen less often. Input or a completed
+  // rebuild can interrupt the wait. Keep only one request in flight.
+  function pictureActivity() {
+    if (videoLive) return;
+    pictureActivityAt = performance.now();
+    wakePicture?.();
+  }
+  function waitAfterRepeat(began) {
+    const now = performance.now();
+    const idle = info?.runner?.low_bandwidth && info.build?.state !== "building" &&
+      now - pictureActivityAt >= 1000;
+    const rest = (idle ? 500 : 100) - (now - began);
+    if (rest <= 0 || began < pictureActivityAt) return;
+    return new Promise(resolve => {
+      function finish() {
+        clearTimeout(timer);
+        wakePicture = null;
+        resolve();
+      }
+      const timer = setTimeout(finish, rest);
+      wakePicture = finish;
+    });
   }
 
   // Single pictures, asked for one at a time. This is what shows until video
@@ -657,9 +686,7 @@
           frame = unchanged;
           repeatedPicture = true;
           lastContact = performance.now();
-          // Avoid a tight loop over an unchanged screen on fast links.
-          const rest = 100 - (lastContact - began);
-          if (rest > 0) await sleep(rest);
+          await waitAfterRepeat(began);
         }
       } else {
         await sleep(1000);
@@ -862,6 +889,7 @@
     if (ended || away || !live || live.readyState !== WebSocket.OPEN) return false;
     sentAt = performance.now();
     live.send(text);
+    if (text !== "p" && text !== "ping") pictureActivity();
     return true;
   }
   function checkInput() {
@@ -1065,6 +1093,7 @@
       }
       return;
     }
+    pictureActivity();
     drainInput();
   }
   function drainInput() {
@@ -1085,6 +1114,7 @@
       if (!path && windowMode && sendLive("t " + encodeText(text))) {
         pendingInput = live;
       } else {
+        if (path === "swipe" || !path) pictureActivity();
         const request = path ? post(path, body) : post("type", { text });
         pendingInput = request;
         request.then(ok => { if (pendingInput === request) finishInput(ok); });

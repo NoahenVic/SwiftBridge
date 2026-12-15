@@ -311,11 +311,12 @@ class Frames:
 
             if not self.changed.wait_for(ready, wait):
                 return None
-            if continuing:
-                # Overlap one more screenshot with a JPEG viewer's round
-                # trip. A single initial request never starts a capture loop.
-                self.wanted.set()
             unchanged = visible and visible >= self.changed_at
+            if continuing and not unchanged:
+                # Overlap a changing picture with the viewer's round trip.
+                # Once the screen is still, a prefetched picture would be
+                # from before the next input. Wait for the next request.
+                self.wanted.set()
             return self.number, self.kind, None if unchanged else self.data
 
 

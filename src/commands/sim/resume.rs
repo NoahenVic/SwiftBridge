@@ -150,6 +150,9 @@ fn clear(path: &Path) {
 enum Outcome {
     Missing,
     Starting,
+    Ended,
+    Unavailable,
+    OpenFailed,
     Opened(u64),
 }
 
@@ -187,9 +190,21 @@ pub(super) fn reopen(dir: &Path, cfg: &Config, explicit: bool) -> Result<bool> {
             Ok(true)
         }
         Ok(Outcome::Missing) => Ok(false),
+        Ok(Outcome::Ended) => Err(ui::hinted(
+            "The previous simulator session has ended",
+            "Run 'sb sim --fresh' to start a new session.",
+        )),
+        Ok(Outcome::Unavailable) => Err(ui::hinted(
+            "The original terminal could not reach the simulator",
+            "Leave it open and retry 'sb sim --resume' when the connection recovers.",
+        )),
+        Ok(Outcome::OpenFailed) => Err(ui::hinted(
+            "The simulator is running but the browser could not open",
+            "Open the viewer link from the original terminal.",
+        )),
         Err(_) => Err(ui::hinted(
             "The previous simulator did not confirm it could reopen",
-            "Check the original terminal. Use 'sb sim --fresh' to start a new session.",
+            "Check the original terminal and retry 'sb sim --resume'.",
         )),
     }
 }
@@ -234,17 +249,21 @@ fn request(folder: &Path, explicit: bool) -> Result<Outcome> {
         bail!("invalid local registration");
     }
     let address = format!("http://127.0.0.1:{}/resume", ticket.port);
-    let reply = ureq::AgentBuilder::new()
+    let response = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
         .timeout(Duration::from_secs(10))
         .build()
         .post(&address)
         .set(HEADER, &ticket.nonce)
-        .call()?;
-    if reply.status() != 200 {
-        bail!("unexpected local reply");
-    }
+        .call();
+    let reply = match response {
+        Ok(reply) if reply.status() == 200 => reply,
+        Err(ureq::Error::Status(410, _)) => return Ok(Outcome::Ended),
+        Err(ureq::Error::Status(504, _)) => return Ok(Outcome::Unavailable),
+        Err(ureq::Error::Status(500, _)) => return Ok(Outcome::OpenFailed),
+        _ => bail!("unexpected local reply"),
+    };
     let seconds = reply
         .header("X-SwiftBridge-Seconds")
         .and_then(|value| value.parse::<u64>().ok())
@@ -267,6 +286,9 @@ pub(super) fn accepts(request: &Request, nonce: Option<&str>) -> bool {
 }
 
 pub(super) fn answer(request: Request, viewer: &Viewer, open: impl FnOnce(&str) -> bool) {
+    if viewer.ended.load(Ordering::Relaxed) {
+        return super::send(request, 410, "text/plain", vec![], None);
+    }
     // Measure from receipt of this local request, including the live
     // status check. A fragment belongs to this new tab only and is never
     // sent to the tunnel or returned to the other terminal.
@@ -280,19 +302,23 @@ pub(super) fn answer(request: Request, viewer: &Viewer, open: impl FnOnce(&str) 
         .ok()
         .filter(|reply| reply.status == 200)
         .and_then(|reply| serde_json::from_slice::<serde_json::Value>(&reply.body).ok())
-        .and_then(|info| Some((info["seconds_left"].as_u64()?, info)))
-        .filter(|(seconds, _)| *seconds > 0 && !viewer.ended.load(Ordering::Relaxed));
-    if let Some((seconds, info)) = current {
-        viewer.prepare_open(info, std::time::Instant::now());
-        if open(&format!(
-            "http://{}/{}/#resume={requested}",
-            viewer.host, viewer.key
-        )) {
-            let left = super::header("X-SwiftBridge-Seconds", &seconds.to_string());
-            return super::send(request, 200, "text/plain", vec![], Some(left));
-        }
+        .and_then(|info| Some((info["seconds_left"].as_u64()?, info)));
+    viewer.heard(current.is_some());
+    let Some((seconds, info)) = current else {
+        return super::send(request, 504, "text/plain", vec![], None);
+    };
+    if seconds == 0 || viewer.ended.load(Ordering::Relaxed) {
+        return super::send(request, 410, "text/plain", vec![], None);
     }
-    super::send(request, 503, "text/plain", vec![], None);
+    viewer.prepare_open(info, std::time::Instant::now());
+    if !open(&format!(
+        "http://{}/{}/#resume={requested}",
+        viewer.host, viewer.key
+    )) {
+        return super::send(request, 500, "text/plain", vec![], None);
+    }
+    let left = super::header("X-SwiftBridge-Seconds", &seconds.to_string());
+    super::send(request, 200, "text/plain", vec![], Some(left));
 }
 
 #[cfg(test)]
@@ -408,7 +434,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         thread::scope(|scope| {
             scope.spawn(|| {
-                for left in [43, 0] {
+                for (status, left) in [(200, 43), (200, 0), (504, 43), (200, 41)] {
                     let request = agent.recv_timeout(wait).unwrap().unwrap();
                     assert_eq!(request.url(), "/info");
                     assert!(request
@@ -417,9 +443,10 @@ mod tests {
                         .any(|h| h.field.equiv("Authorization")
                             && h.value.as_str() == "Bearer agent-token"));
                     request
-                        .respond(Response::from_string(format!(
-                            r#"{{"seconds_left":{left}}}"#
-                        )))
+                        .respond(
+                            Response::from_string(format!(r#"{{"seconds_left":{left}}}"#))
+                                .with_status_code(status),
+                        )
                         .unwrap();
                 }
             });
@@ -428,7 +455,9 @@ mod tests {
                     let incoming = server.recv_timeout(wait).unwrap().unwrap();
                     handle(incoming, &viewer);
                 }
-                for expected in [true, false] {
+                for (expected, success) in
+                    [(true, true), (false, false), (false, false), (true, false)]
+                {
                     let incoming = server.recv_timeout(wait).unwrap().unwrap();
                     assert!(accepts(&incoming, viewer.resume.as_deref()));
                     let mut opened = false;
@@ -440,7 +469,7 @@ mod tests {
                             .parse::<u64>()
                             .is_ok());
                         opened = true;
-                        true
+                        success
                     });
                     assert_eq!(opened, expected);
                 }
@@ -460,7 +489,11 @@ mod tests {
                 assert!(matches!(bad.call(), Err(ureq::Error::Status(404, _))));
             }
             assert_eq!(request(&dir, false).unwrap(), Outcome::Opened(43));
-            assert!(request(&dir, true).is_err());
+            assert_eq!(request(&dir, true).unwrap(), Outcome::Ended);
+            assert_eq!(request(&dir, false).unwrap(), Outcome::Unavailable);
+            assert!(viewer.silence.lock().unwrap().since.is_some());
+            assert_eq!(request(&dir, true).unwrap(), Outcome::OpenFailed);
+            assert_eq!(viewer.silent_for(), Duration::ZERO);
         });
         slot.clear();
         drop(slot);

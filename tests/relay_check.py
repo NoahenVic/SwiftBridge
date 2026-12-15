@@ -295,20 +295,25 @@ class Handler(agent.Handler):
             self.server.result.put(command["result"])
 
 
-def reopen(cli, server, settings, address):
-    """Reopen the original watcher from a separate CLI with no test token."""
-    before = agent.DEVICE.taps
+def resume_cli(cli, server, settings, address):
+    """Ask the original watcher to reopen from a separate CLI with no test token."""
     env = dict(os.environ, SWIFTBRIDGE_HOME=str(settings), GH_CONFIG_DIR=str(settings / "gh"))
     env.pop("SWIFTBRIDGE_TEST_TOKEN", None)
     env.pop("SWIFTBRIDGE_VIEWER", None)
-    server.probes = 0
-    server.resume = {"color": agent.DEVICE.color, "started": time.time_ns() // 1_000_000}
     began = time.monotonic()
     result = subprocess.run([cli, "sim", "--resume"], cwd=server.source.parent, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
     cli_ms = round((time.monotonic() - began) * 1000)
-    assert result.returncode == 0 and b"Reopened the active simulator" in result.stdout, "resume failed"
     assert all(value.encode() not in result.stdout for value in (agent.TOKEN, address, address.split("/")[-2]))
+    return result, cli_ms
+
+
+def reopen(cli, server, settings, address):
+    before = agent.DEVICE.taps
+    server.probes = 0
+    server.resume = {"color": agent.DEVICE.color, "started": time.time_ns() // 1_000_000}
+    result, cli_ms = resume_cli(cli, server, settings, address)
+    assert result.returncode == 0 and b"Reopened the active simulator" in result.stdout, "resume failed"
     requested = int((settings / "requested").read_text())
     assert requested >= server.resume["started"]
     report = run_browser(address + f"#resume={requested}", server.result, timeout=15, emit=False)
@@ -367,6 +372,14 @@ def check(folder, stall, fixed, motion, resumes, delay_ms):
                 report = run_browser(address + "#benchmark", server.result, timeout=85 + stall + motion,
                                      emit=False)
                 if resumes:
+                    agent.DEVICE.offline = True
+                    try:
+                        failed, _ = resume_cli(binary, server, settings, address)
+                        assert failed.returncode != 0 and not (settings / "requested").exists()
+                        assert b"sb sim --resume" in failed.stdout and b"--fresh" not in failed.stdout, \
+                            "temporary outage suggested replacing the session"
+                    finally:
+                        agent.DEVICE.offline = False
                     report["resume"] = [reopen(binary, server, settings, address) for _ in range(resumes)]
                 print(json.dumps(report, indent=2))
             finally:

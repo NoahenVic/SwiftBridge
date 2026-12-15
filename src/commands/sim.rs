@@ -1445,8 +1445,12 @@ impl Remote {
             }
             match self.get("/info") {
                 Ok(reply) if reply.status == 200 => {
-                    return serde_json::from_slice(&reply.body)
-                        .context("the simulator's description could not be read");
+                    let info: Value = serde_json::from_slice(&reply.body)
+                        .context("the simulator's description could not be read")?;
+                    if info["seconds_left"].as_u64() == Some(0) {
+                        bail!("the simulator session expired before the viewer could connect");
+                    }
+                    return Ok(info);
                 }
                 Ok(reply) if reply.status == 401 => {
                     bail!("the simulator rejected this session's token")
@@ -2068,6 +2072,34 @@ mod tests {
 
         silence.heard(false, later(600));
         assert_eq!(silence.lasted(later(605)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_session_that_has_already_expired_is_not_ready() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let remote = Remote::new(&format!("http://{}", server.server_addr()), "secret");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for body in [
+                    r#"{"seconds_left":0}"#,
+                    r#"{"seconds_left":42}"#,
+                    r#"{"device":"older"}"#,
+                ] {
+                    let request = server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(request.url(), "/info");
+                    request
+                        .respond(tiny_http::Response::from_string(body))
+                        .unwrap();
+                }
+            });
+            let error = remote.wait_until_ready().unwrap_err().to_string();
+            assert!(error.contains("expired"));
+            assert_eq!(remote.wait_until_ready().unwrap()["seconds_left"], 42);
+            assert_eq!(remote.wait_until_ready().unwrap()["device"], "older");
+        });
     }
 
     #[test]

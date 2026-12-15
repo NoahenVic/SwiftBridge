@@ -650,7 +650,9 @@ drag to swipe, scroll with the wheel or type on your keyboard.
 `sb sim --resume` from a second terminal in the same folder and branch.
 It asks the original process to open its viewer again. It never pushes
 files or starts a GitHub run. If startup is still in progress, it points
-you to the original terminal. The original watcher and time limit stay
+you to the original terminal. If the Mac is briefly unreachable, leave that
+terminal open and retry `sb sim --resume` once the connection recovers.
+The original watcher and time limit stay
 in effect. After **End session**, Ctrl+C, expiry or three idle minutes,
 you need a new session.
 

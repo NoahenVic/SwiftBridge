@@ -5,10 +5,21 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
+
+
+def screenshot(width, height):
+    """A small, valid one-bit PNG with the requested pixel dimensions."""
+    def chunk(name, data=b""):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    pixels = (b"\0" + b"\xff" * ((width + 7) // 8)) * height
+    header = struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND")
 
 
 def wait_for(path, process=None):
@@ -39,6 +50,7 @@ def github(args):
     if call == "workflow run":
         stream_options = [arg for arg in args if arg.startswith("low_bandwidth=")]
         assert stream_options == (["low_bandwidth=true"] if label == "21" else [])
+        assert ("both_displays=true" in args) == (label in ("40", "41", "42"))
         if label == "reject":
             (base / "dispatching").touch()
             wait_for(base / "reject-now")
@@ -47,9 +59,12 @@ def github(args):
         (base / label).write_text(title)
     elif call == "run list":
         print(json.dumps([dict(displayTitle=(base / label).read_text(),
-                               number=1, databaseId=int(label),
+                               number=2 if label == "43" else 1, databaseId=int(label),
                                url=f"https://github.com/test/demo/actions/runs/{label}")]))
     elif args[0] == "api" and args[1].endswith("/jobs"):
+        if label.startswith("4"):
+            print(json.dumps(dict(jobs=[dict(id=123, status="completed", conclusion="success")])))
+            return
         if label == "31":
             step = dict(name="Keep session open", status="in_progress", number=19)
             print(json.dumps(dict(jobs=[dict(id=123, status="in_progress", steps=[step])])))
@@ -73,6 +88,17 @@ def github(args):
         # Fail before any remote connection, after reading the artifact.
         assert not (folder / "partial").exists()
         (folder / "session.json").write_text(json.dumps(dict(url="invalid")))
+    elif call == "run download" and label.startswith("4"):
+        folder = Path(args[args.index("--dir") + 1])
+        assert "swiftbridge-output" in args
+        if label == "43":
+            (folder / "screenshot.png").write_bytes(screenshot(1170, 2532))
+            return
+        outer, inner = screenshot(1398, 2034), screenshot(2853, 2007)
+        (folder / "screenshot.png").write_bytes(outer)
+        (folder / "screenshot-outer.png").write_bytes(outer)
+        (folder / "screenshot-inner.png").write_bytes(
+            outer if label == "40" else inner[:-20] if label == "41" else inner)
     else:
         sys.exit(f"unexpected gh command {call}")
 
@@ -153,6 +179,32 @@ def check(base, sb):
     assert sum(line.endswith("workflow run") for line in calls) == 6, calls
     assert not any(line.startswith(("reopen ", "gone ")) for line in calls), calls
     print("Dispatch rejection, simultaneous starts, replacements, late retries and isolated downloads passed.")
+
+    workflow = Path(__file__).resolve().parents[1] / "templates/workflow.yml"
+    shutil.copyfile(workflow, app / ".github/workflows/swiftbridge.yml")
+    builds = app / ".swiftbridge/builds"
+    prior = builds / "1"
+    prior.mkdir(parents=True)
+    (prior / "notes").write_text("keep")
+
+    def build(label, expected, success=False):
+        extra = ["--both-displays", "--device", "iphone duo"] if label != "43" else []
+        job = subprocess.Popen([sb, "build", "--no-open", *extra], cwd=app, env=dict(env, MOCK_RUN=label),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               encoding="utf-8", errors="replace")
+        finish(job, expected, success)
+
+    build("40", "screenshot-inner.png is 1398")
+    build("41", "Invalid or incomplete PNG in screenshot-inner.png")
+    assert list(builds.iterdir()) == [prior] and (prior / "notes").read_text() == "keep"
+    build("42", "screenshot-inner.png", True)
+    assert (prior / "screenshot.png").read_bytes() == (prior / "screenshot-outer.png").read_bytes()
+    assert (prior / "screenshot-inner.png").read_bytes() == screenshot(2853, 2007)
+    [backup] = builds.glob("1-previous*")
+    assert (backup / "notes").read_text() == "keep"
+    build("43", "screenshot.png", True)
+    assert sorted(p.name for p in (builds / "2").iterdir()) == ["screenshot.png"]
+    print("Duo dimensions, truncated download, previous results and single-panel compatibility passed.")
 
 
 if __name__ == "__main__":

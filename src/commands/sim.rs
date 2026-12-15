@@ -9,6 +9,7 @@
 //! This is a prototype: expect a few frames a second and a short delay.
 
 use crate::cli::SimArgs;
+use crate::commands::artifact::Artifact;
 use crate::commands::build::{self, LiveSource, Run, Watched};
 use crate::commands::device;
 use crate::config::{self, Config};
@@ -20,7 +21,7 @@ use console::style;
 use serde_json::Value;
 use std::fs;
 use std::io::{IsTerminal, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -1157,82 +1158,37 @@ fn random_hex(bytes: usize) -> Result<String> {
     Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Each attempt owns its own directory. A replacement session may already
-/// be connecting, and a failed download can leave partial files behind.
-struct SessionDownload(PathBuf);
-
-impl SessionDownload {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("sb-session-{}", random_hex(16)?));
-        let builder = &mut fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&path)
-            .context("cannot create the session folder")?;
-        Ok(Self(path))
+fn session_details(download: &Artifact) -> Result<Value> {
+    let path = download.path().join("session.json");
+    let meta = path
+        .symlink_metadata()
+        .context("the session's address is missing")?;
+    // A tunnel URL and a device list normally fit in a few kilobytes.
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        bail!("the session address file is invalid");
     }
-
-    fn details(&self) -> Result<Value> {
-        let path = self.0.join("session.json");
-        let meta = path
-            .symlink_metadata()
-            .context("the session's address is missing")?;
-        // A tunnel URL and a device list normally fit in a few kilobytes.
-        if !meta.is_file() || meta.len() > 256 * 1024 {
-            bail!("the session address file is invalid");
-        }
-        let text = fs::read_to_string(path).context("the session's address could not be read")?;
-        serde_json::from_str(&text).context("the session's address could not be read")
-    }
+    let text = fs::read_to_string(path).context("the session's address could not be read")?;
+    serde_json::from_str(&text).context("the session's address could not be read")
 }
 
-impl Drop for SessionDownload {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Reads the tunnel's address from the artifact the workflow uploads once the
-/// session is open.
+/// Read the address the workflow uploads once the session is open.
 fn session_address(slug: &str, run: &Run) -> Result<String> {
-    let mut last_error = String::new();
-
-    for attempt in 0..10 {
-        if attempt > 0 {
-            thread::sleep(Duration::from_secs(2));
-        }
-        let download = SessionDownload::new()?;
-        let target = download
-            .0
-            .to_str()
-            .context("cannot read the session folder name")?;
-        let out = proc::exec(
-            "gh",
-            &[
-                "run", "download", &run.id, "--repo", slug, "--name", ARTIFACT, "--dir", target,
-            ],
-            None,
-        )?;
-        if !out.ok {
-            last_error = out.stderr;
-            continue;
-        }
-        let details = download.details()?;
-        let address = details["url"].as_str().unwrap_or_default().to_string();
-        // The token is sent to this address, so it must be a tunnel and
-        // nothing else.
-        if !is_tunnel_address(&address) {
-            bail!("the session reported an address that is not a Cloudflare tunnel");
-        }
-        // Learn devices only from a valid session.
-        device::learn(&details);
-        return Ok(address);
+    let download = Artifact::fetch(
+        &std::env::temp_dir(),
+        slug,
+        &run.id,
+        ARTIFACT,
+        10,
+        Duration::from_secs(2),
+    )?;
+    let details = session_details(&download)?;
+    let address = details["url"].as_str().unwrap_or_default().to_string();
+    // The token is sent to this address, so it must be a tunnel and nothing else.
+    if !is_tunnel_address(&address) {
+        bail!("the session reported an address that is not a Cloudflare tunnel");
     }
-    bail!("could not get the session's address: {last_error}")
+    device::learn(&details);
+    Ok(address)
 }
 
 /// True for `https://<name>.trycloudflare.com` and nothing else.
@@ -2143,27 +2099,27 @@ mod tests {
 
     #[test]
     fn overlapping_session_downloads_are_private_and_clean_up_only_their_own_files() {
-        let current = SessionDownload::new().unwrap();
-        let file = current.0.join("session.json");
+        let current = Artifact::new(&std::env::temp_dir()).unwrap();
+        let file = current.path().join("session.json");
         fs::write(&file, br#"{"url":"https://demo.trycloudflare.com"}"#).unwrap();
-        let older = SessionDownload::new().unwrap();
-        let folder = older.0.clone();
-        assert_ne!(folder, current.0);
+        let older = Artifact::new(&std::env::temp_dir()).unwrap();
+        let folder = older.path().to_owned();
+        assert_ne!(folder, current.path());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o077, 0);
         }
         let partial = folder.join("session.json");
-        assert!(older.details().is_err());
+        assert!(session_details(&older).is_err());
         fs::write(&partial, "{").unwrap();
-        assert!(older.details().is_err());
+        assert!(session_details(&older).is_err());
         fs::write(&partial, format!("{}null", " ".repeat(256 * 1024))).unwrap();
-        assert!(older.details().is_err());
+        assert!(session_details(&older).is_err());
         drop(older);
         assert!(!folder.exists());
         assert_eq!(
-            current.details().unwrap()["url"],
+            session_details(&current).unwrap()["url"],
             "https://demo.trycloudflare.com"
         );
         drop(current);

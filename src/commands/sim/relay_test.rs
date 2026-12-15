@@ -3,6 +3,7 @@
 //! stop via the same loopback URL a real viewer would use.
 use super::*;
 use std::io::Write;
+use std::path::PathBuf;
 
 #[test]
 #[ignore = "started by python tests/relay_check.py with a local agent and isolated browser"]

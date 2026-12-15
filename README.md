@@ -226,6 +226,9 @@ swiftbridge build
 Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, a
 smaller copy of it, the zipped `.app`, and a small `build.json` describing the
 simulator and toolchain. With `--ipa` the `.ipa` is there as well.
+SwiftBridge keeps partial downloads out of the numbered folders. If a
+successful download reuses a run number, the CLI prints the folder where
+it kept the previous results.
 
 Which simulators exist depends on the Xcode on the Mac, so the list comes from
 there: every build and session reports it, and the CLI keeps the latest. The
@@ -245,9 +248,11 @@ In the same build folder, `screenshot-outer.png` is the 1398 × 2034 outer
 screen and `screenshot-inner.png` is the 2007 × 2853 inner screen. The
 dimensions reverse in landscape. The original `screenshot.png` and JPEG
 preview still show the outer screen. SwiftBridge switches panels, brings
-the app forward and checks the size and brightness of each capture. Check
-the app content in both files before uploading them. The optional capture
-needs macOS Accessibility access for Device Hub's pose buttons.
+the app forward and checks the size and brightness of each capture.
+For `--both-displays`, the CLI also checks the PNG dimensions and end
+markers after downloading. Check the app content in both files before
+uploading them. The optional capture needs macOS Accessibility access for
+Device Hub's pose buttons.
 
 What the CLI remembers between runs (your apps, where new ones go, the
 simulator list, publishing settings and whether you agreed to the sideload

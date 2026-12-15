@@ -921,31 +921,21 @@ fn succeed(
     args: &BuildArgs,
     live: Live,
 ) -> Result<()> {
-    let out_dir = dir
-        .join(".swiftbridge")
-        .join("builds")
-        .join(run.number.to_string());
-
+    let builds = dir.join(".swiftbridge").join("builds");
+    let out_dir = builds.join(run.number.to_string());
     live.set_message("Downloading results");
-    if let Err(err) = download(slug, run, &out_dir) {
-        live.clear();
-        return Err(err);
+    match download(slug, run, &builds, args.both_displays) {
+        Ok(Some(previous)) => live.println(ui::info_line(format!(
+            "Previous results are in {}",
+            previous.display()
+        ))),
+        Ok(None) => {}
+        Err(err) => {
+            live.clear();
+            return Err(err);
+        }
     }
-    if args.both_displays
-        && ![
-            "screenshot.png",
-            "screenshot-outer.png",
-            "screenshot-inner.png",
-        ]
-        .iter()
-        .all(|name| out_dir.join(name).is_file())
-    {
-        live.clear();
-        bail!(
-            "The build did not return both iPhone Duo screenshots. Check the capture step at {}.",
-            run.url
-        );
-    }
+
     live.finish(
         Mood::Success,
         "Build succeeded",
@@ -1057,31 +1047,59 @@ fn fail(
     Err(ui::reported())
 }
 
-fn download(slug: &str, run: &Run, out_dir: &Path) -> Result<()> {
-    let target = out_dir.to_string_lossy().to_string();
-    let mut last_error = String::new();
-    // The artifact can take a few seconds to appear after the job ends.
-    for attempt in 0..4 {
-        if attempt > 0 {
-            sleep(Duration::from_secs(3));
-        }
-        if out_dir.exists() {
-            fs::remove_dir_all(out_dir).context("cannot clear the previous results")?;
-        }
-        fs::create_dir_all(out_dir).context("cannot create the results folder")?;
-        let out = proc::exec(
-            "gh",
-            &[
-                "run", "download", &run.id, "--repo", slug, "--name", ARTIFACT, "--dir", &target,
-            ],
-            None,
-        )?;
-        if out.ok {
-            return Ok(());
-        }
-        last_error = out.stderr;
+fn download(slug: &str, run: &Run, builds: &Path, both_displays: bool) -> Result<Option<PathBuf>> {
+    fs::create_dir_all(builds).context("cannot create the results folder")?;
+    let download = super::artifact::Artifact::fetch(
+        builds,
+        slug,
+        &run.id,
+        ARTIFACT,
+        4,
+        Duration::from_secs(3),
+    )?;
+    if both_displays {
+        check_duo_results(download.path())
+            .with_context(|| format!("Check the iPhone Duo capture step at {}.", run.url))?;
     }
-    bail!("could not download the build results: {last_error}")
+    download.keep(run.number)
+}
+
+// The Mac decodes the images and checks that the display is lit. Check the
+// downloaded files too, including older and customized workflows. Read only
+// the dimensions and end marker, even for full-resolution captures.
+fn check_duo_results(folder: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    for (name, expected) in [
+        ("screenshot.png", (1398, 2034)),
+        ("screenshot-outer.png", (1398, 2034)),
+        ("screenshot-inner.png", (2007, 2853)),
+    ] {
+        let path = folder.join(name);
+        let meta = path
+            .symlink_metadata()
+            .with_context(|| format!("Missing {name}"))?;
+        anyhow::ensure!(meta.is_file() && meta.len() >= 58, "Incomplete {name}");
+        let mut file = fs::File::open(&path)?;
+        let mut header = [0; 24];
+        let mut end = [0; 12];
+        file.read_exact(&mut header)?;
+        file.seek(SeekFrom::End(-12))?;
+        file.read_exact(&mut end)?;
+        anyhow::ensure!(
+            &header[..16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+                && &end == b"\0\0\0\0IEND\xae\x42\x60\x82",
+            "Invalid or incomplete PNG in {name}"
+        );
+        let w = u32::from_be_bytes(header[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(header[20..24].try_into().unwrap());
+        anyhow::ensure!(
+            (w.min(h), w.max(h)) == expected,
+            "{name} is {w} × {h}. Expected {} × {} or landscape.",
+            expected.0,
+            expected.1
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn open_file(path: &Path) {

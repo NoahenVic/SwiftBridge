@@ -78,7 +78,9 @@ impl Version {
     pub fn parse(text: &str) -> Option<Version> {
         let text = text.trim();
         let text = text.strip_prefix('v').unwrap_or(text);
-        let text = text.split_once('+').map_or(text, |(version, _build)| version);
+        let text = text
+            .split_once('+')
+            .map_or(text, |(version, _build)| version);
         let (core, pre) = match text.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
             None => (text, None),
@@ -108,7 +110,10 @@ impl Version {
         if pre.is_some() && found.is_empty() {
             return None;
         }
-        Some(Version { numbers, pre: found })
+        Some(Version {
+            numbers,
+            pre: found,
+        })
     }
 
     /// The version of the program that is running.
@@ -279,8 +284,14 @@ fn fetch(address: &str, limit: u64, wait: Duration) -> Result<Option<Vec<u8>>> {
     // Only the program's name and version go along; nothing about the user.
     let response = agent
         .get(address)
-        .set("User-Agent", concat!("swiftbridge/", env!("CARGO_PKG_VERSION")))
-        .set("Accept", "application/vnd.github+json, application/octet-stream")
+        .set(
+            "User-Agent",
+            concat!("swiftbridge/", env!("CARGO_PKG_VERSION")),
+        )
+        .set(
+            "Accept",
+            "application/vnd.github+json, application/octet-stream",
+        )
         .call();
     let response = match response {
         Ok(response) => response,
@@ -322,12 +333,18 @@ fn newest(source: &Source, beta: bool, wait: Duration) -> Result<Option<Release>
         Value::Array(all) => all.iter().filter_map(Release::read).collect(),
         one => Release::read(one).into_iter().collect(),
     };
-    Ok(releases.into_iter().max_by(|a, b| a.version.cmp(&b.version)))
+    Ok(releases
+        .into_iter()
+        .max_by(|a, b| a.version.cmp(&b.version)))
 }
 
 /// Finds one published version by its number. `None` means that version was
 /// never published.
-pub(crate) fn release_of(source: &Source, version: &Version, wait: Duration) -> Result<Option<Release>> {
+pub(crate) fn release_of(
+    source: &Source,
+    version: &Version,
+    wait: Duration,
+) -> Result<Option<Release>> {
     let address = format!("{}/releases/tags/v{version}", source.api);
     let Some(body) = fetch(&address, MAX_ANSWER, wait)? else {
         return Ok(None);
@@ -369,12 +386,20 @@ fn checksums(source: &Source, release: &Release) -> Result<Vec<(String, String)>
 }
 
 /// Downloads one of a release's files and checks it against the list.
-fn download(source: &Source, release: &Release, name: &str, sums: &[(String, String)]) -> Result<Vec<u8>> {
+fn download(
+    source: &Source,
+    release: &Release,
+    name: &str,
+    sums: &[(String, String)],
+) -> Result<Vec<u8>> {
     let address = release
         .address(name)
         .ok_or_else(|| anyhow!("version {} has no {name}", release.version))?;
     if !address.starts_with(&source.downloads) {
-        bail!("version {} points to a download outside its own repository", release.version);
+        bail!(
+            "version {} points to a download outside its own repository",
+            release.version
+        );
     }
     let expected = sums
         .iter()
@@ -412,7 +437,10 @@ impl Busy {
             how.share_mode(0);
         }
         match how.open(&path) {
-            Ok(file) => Ok(Busy { file: Some(file), path }),
+            Ok(file) => Ok(Busy {
+                file: Some(file),
+                path,
+            }),
             // Windows: the file is in use by another program.
             Err(err) if err.raw_os_error() == Some(32) && cfg!(windows) => {
                 bail!("another update is at work in {}", dir.display())
@@ -510,7 +538,10 @@ fn install(
         .filter(|program| dir.join(platform.file(program)).is_file())
         .collect();
     if programs.is_empty() {
-        bail!("there is no SwiftBridge program in {} to update", dir.display());
+        bail!(
+            "there is no SwiftBridge program in {} to update",
+            dir.display()
+        );
     }
     // The helper goes along when the user has it, and stays away when not.
     if helper_goes_along(release, platform, dir) {
@@ -537,10 +568,11 @@ fn install(
             file,
             done: false,
         };
-        let written = download(source, release, &platform.asset(program), &sums).and_then(|bytes| {
-            fs::write(&swap.fresh, bytes)
-                .with_context(|| format!("cannot write in {}", dir.display()))
-        });
+        let written =
+            download(source, release, &platform.asset(program), &sums).and_then(|bytes| {
+                fs::write(&swap.fresh, bytes)
+                    .with_context(|| format!("cannot write in {}", dir.display()))
+            });
         swaps.push(swap);
         if let Err(err) = written {
             put_back(&swaps);
@@ -578,7 +610,10 @@ fn install(
     for swap in &swaps {
         let _ = fs::remove_file(&swap.aside);
     }
-    Ok(programs.iter().map(|program| platform.file(program)).collect())
+    Ok(programs
+        .iter()
+        .map(|program| platform.file(program))
+        .collect())
 }
 
 /// Whether an update replaces the helper too: when it is installed, and the
@@ -642,7 +677,10 @@ pub(crate) fn add(
         } else {
             let _ = fs::remove_file(&swap.file);
         }
-        return Err(err.context(format!("the downloaded {} did not start, so it was not kept", platform.file(program))));
+        return Err(err.context(format!(
+            "the downloaded {} did not start, so it was not kept",
+            platform.file(program)
+        )));
     }
     let _ = fs::remove_file(&swap.aside);
     Ok(swap.file)
@@ -720,13 +758,21 @@ pub fn run(args: UpdateArgs) -> Result<()> {
         _ => Vec::new(),
     };
     if release.version <= current && behind.is_empty() {
-        let kind = if beta { "newest version, betas included" } else { "newest version" };
+        let kind = if beta {
+            "newest version, betas included"
+        } else {
+            "newest version"
+        };
         ui::ok(format!("You have the {kind}  {}", style(&current).dim()));
         println!();
         return Ok(());
     }
     if behind.is_empty() {
-        let what = if release.version.is_beta() { "Beta version" } else { "Version" };
+        let what = if release.version.is_beta() {
+            "Beta version"
+        } else {
+            "Version"
+        };
         ui::info(format!(
             "{what} {} is out  {}",
             style(&release.version).bold(),
@@ -759,7 +805,8 @@ pub fn run(args: UpdateArgs) -> Result<()> {
     }
 
     // A release made without the helper leaves the one installed as it is.
-    let helper_stays = dir.join(platform.file(HELPER)).is_file() && !helper_goes_along(&release, &platform, &dir);
+    let helper_stays =
+        dir.join(platform.file(HELPER)).is_file() && !helper_goes_along(&release, &platform, &dir);
 
     let spinner = ui::spinner(format!("Downloading {}", release.version));
     let installed = install(&Source::github(), &release, &platform, &dir, |file| {
@@ -826,7 +873,10 @@ fn recover_in(dir: &Path, suffix: &str) {
         // Newest last: the number at the end is the time it was made.
         let left = |kind: &str| -> Vec<&String> {
             let start = format!("{file}.{kind}-");
-            let mut found: Vec<&String> = names.iter().filter(|name| name.starts_with(&start)).collect();
+            let mut found: Vec<&String> = names
+                .iter()
+                .filter(|name| name.starts_with(&start))
+                .collect();
             found.sort_by_key(|name| name[start.len()..].parse::<u128>().unwrap_or(0));
             found
         };
@@ -883,7 +933,11 @@ pub fn standing() -> Standing {
     if std::env::var_os("SWIFTBRIDGE_NO_UPDATE_CHECK").is_some() {
         return Standing::NotAsked;
     }
-    let standing = standing_at(&Source::github(), &Version::current(), Duration::from_secs(8));
+    let standing = standing_at(
+        &Source::github(),
+        &Version::current(),
+        Duration::from_secs(8),
+    );
     memory::update(|memory| match &standing {
         Standing::Behind(newer) => {
             memory.update_checked = now();
@@ -951,7 +1005,17 @@ pub(crate) mod tests {
         assert_eq!(version("v1.2.3").to_string(), "1.2.3");
         assert_eq!(version("0.3.0-beta.1").to_string(), "0.3.0-beta.1");
         assert_eq!(version("1.0.0+build5").to_string(), "1.0.0");
-        for bad in ["", "1.2", "1.2.3.4", "1.x.3", "v", "1.2.3-", "1.2.3-be ta", "latest", "1.-2.3"] {
+        for bad in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "1.x.3",
+            "v",
+            "1.2.3-",
+            "1.2.3-be ta",
+            "latest",
+            "1.-2.3",
+        ] {
             assert!(Version::parse(bad).is_none(), "{bad} should be refused");
         }
     }
@@ -959,11 +1023,24 @@ pub(crate) mod tests {
     #[test]
     fn versions_are_ordered_the_way_releases_are() {
         let ordered = [
-            "0.1.0", "0.2.0-alpha", "0.2.0-beta.1", "0.2.0-beta.2", "0.2.0-beta.10", "0.2.0-rc.1",
-            "0.2.0", "0.2.1", "0.10.0", "1.0.0",
+            "0.1.0",
+            "0.2.0-alpha",
+            "0.2.0-beta.1",
+            "0.2.0-beta.2",
+            "0.2.0-beta.10",
+            "0.2.0-rc.1",
+            "0.2.0",
+            "0.2.1",
+            "0.10.0",
+            "1.0.0",
         ];
         for pair in ordered.windows(2) {
-            assert!(version(pair[0]) < version(pair[1]), "{} < {}", pair[0], pair[1]);
+            assert!(
+                version(pair[0]) < version(pair[1]),
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
         }
         assert_eq!(version("v0.2.0"), version("0.2.0"));
         assert!(version("0.2.0-beta.1").is_beta());
@@ -977,7 +1054,10 @@ pub(crate) mod tests {
         let text = format!("{a}  one.exe\n{b} *two.exe\nnot a line\nshort  three.exe\n");
         assert_eq!(
             read_checksums(&text),
-            [("one.exe".to_string(), a), ("two.exe".to_string(), "b".repeat(64))]
+            [
+                ("one.exe".to_string(), a),
+                ("two.exe".to_string(), "b".repeat(64))
+            ]
         );
         assert_eq!(
             sha256(b"abc"),
@@ -988,10 +1068,18 @@ pub(crate) mod tests {
     #[test]
     fn a_copy_in_cargos_folder_counts_as_built_from_source() {
         let sep = std::path::MAIN_SEPARATOR;
-        assert!(built_from_source(Path::new(&format!("work{sep}SwiftBridge{sep}target{sep}debug"))));
-        assert!(built_from_source(Path::new(&format!("work{sep}Target{sep}Release"))));
-        assert!(!built_from_source(Path::new(&format!("home{sep}.cargo{sep}bin"))));
-        assert!(!built_from_source(Path::new(&format!("apps{sep}target{sep}SwiftBridge"))));
+        assert!(built_from_source(Path::new(&format!(
+            "work{sep}SwiftBridge{sep}target{sep}debug"
+        ))));
+        assert!(built_from_source(Path::new(&format!(
+            "work{sep}Target{sep}Release"
+        ))));
+        assert!(!built_from_source(Path::new(&format!(
+            "home{sep}.cargo{sep}bin"
+        ))));
+        assert!(!built_from_source(Path::new(&format!(
+            "apps{sep}target{sep}SwiftBridge"
+        ))));
     }
 
     /// A stand-in for GitHub on this machine, serving what it is given.
@@ -1037,7 +1125,11 @@ pub(crate) mod tests {
         published_with(base, versions, &[PROGRAMS[0], PROGRAMS[1], HELPER])
     }
 
-    fn published_with(base: &str, versions: &[&str], programs: &[&str]) -> HashMap<String, Vec<u8>> {
+    fn published_with(
+        base: &str,
+        versions: &[&str],
+        programs: &[&str],
+    ) -> HashMap<String, Vec<u8>> {
         let mut pages = HashMap::new();
         let mut all = Vec::new();
         for tag in versions {
@@ -1060,12 +1152,21 @@ pub(crate) mod tests {
                 "tag_name": tag, "draft": false, "prerelease": tag.contains('-'),
                 "html_url": format!("{base}/page/{tag}"), "assets": assets,
             });
-            pages.insert(format!("/api/releases/tags/{tag}"), release.to_string().into_bytes());
+            pages.insert(
+                format!("/api/releases/tags/{tag}"),
+                release.to_string().into_bytes(),
+            );
             all.push(release);
         }
         let finals: Vec<&Value> = all.iter().filter(|r| r["prerelease"] == false).collect();
-        if let Some(latest) = finals.iter().max_by_key(|r| version(r["tag_name"].as_str().unwrap())) {
-            pages.insert("/api/releases/latest".to_string(), latest.to_string().into_bytes());
+        if let Some(latest) = finals
+            .iter()
+            .max_by_key(|r| version(r["tag_name"].as_str().unwrap()))
+        {
+            pages.insert(
+                "/api/releases/latest".to_string(),
+                latest.to_string().into_bytes(),
+            );
         }
         pages.insert(
             "/api/releases?per_page=30".to_string(),
@@ -1075,7 +1176,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn installed(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("swiftbridge-test-update-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "swiftbridge-test-update-{name}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for program in PROGRAMS {
@@ -1099,7 +1203,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        list.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
     }
 
     pub(crate) const WAIT: Duration = Duration::from_secs(10);
@@ -1111,26 +1217,39 @@ pub(crate) mod tests {
         assert_eq!(ask("0.2.0"), Standing::Behind(version("0.3.0")));
         assert_eq!(ask("0.3.0"), Standing::Newest);
         // A beta is only news to someone who is on one.
-        assert_eq!(ask("0.3.1-beta.1"), Standing::Behind(version("0.4.0-beta.1")));
+        assert_eq!(
+            ask("0.3.1-beta.1"),
+            Standing::Behind(version("0.4.0-beta.1"))
+        );
         // Ahead of everything published, as a copy being worked on is.
         assert_eq!(ask("9.0.0"), Standing::Newest);
 
         // Nothing published yet is not something to report.
         let empty = stand(|_| HashMap::new());
-        assert_eq!(standing_at(&empty.source, &version("0.2.0"), WAIT), Standing::Newest);
+        assert_eq!(
+            standing_at(&empty.source, &version("0.2.0"), WAIT),
+            Standing::Newest
+        );
 
         // Nobody answers at an address that was just let go of.
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let gone = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let nowhere = Source {
             api: format!("http://{gone}/api"),
             downloads: format!("http://{gone}/dl/"),
         };
-        assert_eq!(standing_at(&nowhere, &version("0.2.0"), WAIT), Standing::Unknown);
+        assert_eq!(
+            standing_at(&nowhere, &version("0.2.0"), WAIT),
+            Standing::Unknown
+        );
     }
 
     #[test]
     fn the_newest_final_version_is_found_and_betas_only_when_asked() {
-        let github = stand(|base| published(base, &["v0.2.0", "v0.3.0", "v0.4.0-beta.1", "v0.2.5"]));
+        let github =
+            stand(|base| published(base, &["v0.2.0", "v0.3.0", "v0.4.0-beta.1", "v0.2.5"]));
         let stable = newest(&github.source, false, WAIT).unwrap().unwrap();
         assert_eq!(stable.version, version("0.3.0"));
         assert_eq!(stable.page, format!("{}/page/v0.3.0", github.base));
@@ -1150,9 +1269,12 @@ pub(crate) mod tests {
         fs::write(&helper, "swiftbridge-sideload v0.7.0").unwrap();
         let before = contents(&dir);
         let error = install(&github.source, &release, &PLATFORM, &dir, |file| {
-            if file == helper { bail!("helper version mismatch"); }
+            if file == helper {
+                bail!("helper version mismatch");
+            }
             Ok(())
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert!(format!("{error:#}").contains("helper version mismatch"));
         assert_eq!(contents(&dir), before);
         fs::remove_dir_all(dir).unwrap();
@@ -1168,7 +1290,11 @@ pub(crate) mod tests {
         assert_eq!(done, ["swiftbridge.bin", "sb.bin"]);
         assert_eq!(
             contents(&dir),
-            pairs(&[("sb.bin", "sb v0.3.0"), ("settings.json", "mine"), ("swiftbridge.bin", "swiftbridge v0.3.0")])
+            pairs(&[
+                ("sb.bin", "sb v0.3.0"),
+                ("settings.json", "mine"),
+                ("swiftbridge.bin", "swiftbridge v0.3.0")
+            ])
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1184,7 +1310,10 @@ pub(crate) mod tests {
         assert_eq!(done, ["swiftbridge.bin"]);
         assert_eq!(
             contents(&dir),
-            pairs(&[("settings.json", "mine"), ("swiftbridge.bin", "swiftbridge v0.3.0")])
+            pairs(&[
+                ("settings.json", "mine"),
+                ("swiftbridge.bin", "swiftbridge v0.3.0")
+            ])
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1203,9 +1332,16 @@ pub(crate) mod tests {
 
         // Someone who has it gets the new one, at the same version.
         let dir = installed("with-helper");
-        fs::write(dir.join("swiftbridge-sideload.bin"), "swiftbridge-sideload old").unwrap();
+        fs::write(
+            dir.join("swiftbridge-sideload.bin"),
+            "swiftbridge-sideload old",
+        )
+        .unwrap();
         let done = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap();
-        assert_eq!(done, ["swiftbridge.bin", "sb.bin", "swiftbridge-sideload.bin"]);
+        assert_eq!(
+            done,
+            ["swiftbridge.bin", "sb.bin", "swiftbridge-sideload.bin"]
+        );
         assert_eq!(
             contents(&dir),
             pairs(&[
@@ -1223,7 +1359,11 @@ pub(crate) mod tests {
         let github = stand(|base| published(base, &["v0.3.0"]));
         let release = newest(&github.source, false, WAIT).unwrap().unwrap();
         let dir = installed("helper-left");
-        fs::write(dir.join("swiftbridge-sideload.bin"), "swiftbridge-sideload old").unwrap();
+        fs::write(
+            dir.join("swiftbridge-sideload.bin"),
+            "swiftbridge-sideload old",
+        )
+        .unwrap();
 
         let done = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap();
         assert_eq!(done, ["swiftbridge.bin", "sb.bin"]);
@@ -1238,16 +1378,26 @@ pub(crate) mod tests {
     fn a_tampered_helper_stops_the_whole_update() {
         let github = stand(|base| {
             let mut pages = published_with_helper(base, &["v0.3.0"]);
-            pages.insert(format!("/dl/v0.3.0/{}", PLATFORM.asset(HELPER)), b"something else".to_vec());
+            pages.insert(
+                format!("/dl/v0.3.0/{}", PLATFORM.asset(HELPER)),
+                b"something else".to_vec(),
+            );
             pages
         });
         let release = newest(&github.source, false, WAIT).unwrap().unwrap();
         let dir = installed("helper-tampered");
-        fs::write(dir.join("swiftbridge-sideload.bin"), "swiftbridge-sideload old").unwrap();
+        fs::write(
+            dir.join("swiftbridge-sideload.bin"),
+            "swiftbridge-sideload old",
+        )
+        .unwrap();
         let before = contents(&dir);
 
         let err = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap_err();
-        assert!(err.to_string().contains("does not match its checksum"), "{err:#}");
+        assert!(
+            err.to_string().contains("does not match its checksum"),
+            "{err:#}"
+        );
         assert_eq!(contents(&dir), before);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1255,11 +1405,17 @@ pub(crate) mod tests {
     #[test]
     fn one_version_is_found_by_its_number() {
         let github = stand(|base| published(base, &["v0.2.0", "v0.3.0", "v0.4.0-beta.1"]));
-        let found = release_of(&github.source, &version("0.2.0"), WAIT).unwrap().unwrap();
+        let found = release_of(&github.source, &version("0.2.0"), WAIT)
+            .unwrap()
+            .unwrap();
         assert_eq!(found.version, version("0.2.0"));
-        let beta = release_of(&github.source, &version("0.4.0-beta.1"), WAIT).unwrap().unwrap();
+        let beta = release_of(&github.source, &version("0.4.0-beta.1"), WAIT)
+            .unwrap()
+            .unwrap();
         assert_eq!(beta.version, version("0.4.0-beta.1"));
-        assert!(release_of(&github.source, &version("0.9.0"), WAIT).unwrap().is_none());
+        assert!(release_of(&github.source, &version("0.9.0"), WAIT)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1267,7 +1423,10 @@ pub(crate) mod tests {
         let github = stand(|base| {
             let mut pages = published(base, &["v0.3.0"]);
             // The second program was tampered with after the list was made.
-            pages.insert(format!("/dl/v0.3.0/{}", PLATFORM.asset("sb")), b"something else".to_vec());
+            pages.insert(
+                format!("/dl/v0.3.0/{}", PLATFORM.asset("sb")),
+                b"something else".to_vec(),
+            );
             pages
         });
         let release = newest(&github.source, false, WAIT).unwrap().unwrap();
@@ -1275,7 +1434,10 @@ pub(crate) mod tests {
         let before = contents(&dir);
 
         let err = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap_err();
-        assert!(err.to_string().contains("does not match its checksum"), "{err:#}");
+        assert!(
+            err.to_string().contains("does not match its checksum"),
+            "{err:#}"
+        );
         assert_eq!(contents(&dir), before);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1318,7 +1480,10 @@ pub(crate) mod tests {
             bail!("it crashed")
         })
         .unwrap_err();
-        assert!(format!("{err:#}").contains("the previous version was put back"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("the previous version was put back"),
+            "{err:#}"
+        );
         assert_eq!(contents(&dir), before);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1406,7 +1571,11 @@ pub(crate) mod tests {
         put_back(&[Swap { done: true, ..swap }]);
         assert_eq!(
             contents(&dir),
-            pairs(&[("sb.bin", "sb old"), ("settings.json", "mine"), ("swiftbridge.bin", "swiftbridge old")])
+            pairs(&[
+                ("sb.bin", "sb old"),
+                ("settings.json", "mine"),
+                ("swiftbridge.bin", "swiftbridge old")
+            ])
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1427,13 +1596,19 @@ pub(crate) mod tests {
             bail!("it crashed")
         })
         .unwrap_err();
-        assert!(format!("{err:#}").contains("the previous version was put back"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("the previous version was put back"),
+            "{err:#}"
+        );
         assert_eq!(contents(&dir), before);
 
         // And two updates do not run in one folder at the same time.
         let first = Busy::take(&dir).unwrap();
         let err = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap_err();
-        assert!(err.to_string().contains("another update is at work"), "{err:#}");
+        assert!(
+            err.to_string().contains("another update is at work"),
+            "{err:#}"
+        );
         drop(first);
         assert_eq!(contents(&dir), before);
         let _ = fs::remove_dir_all(dir);
@@ -1460,7 +1635,10 @@ pub(crate) mod tests {
         let err = install(&github.source, &release, &PLATFORM, &dir, |_| Ok(())).unwrap_err();
         drop(held);
 
-        assert!(format!("{err:#}").contains("the previous version was kept"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("the previous version was kept"),
+            "{err:#}"
+        );
         assert_eq!(contents(&dir), before);
         let _ = fs::remove_dir_all(dir);
     }

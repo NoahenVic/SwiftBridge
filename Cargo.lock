@@ -1225,19 +1225,24 @@ dependencies = [
  "base64",
  "clap",
  "console",
+ "crc32fast",
  "crossterm",
  "ctrlc",
  "dialoguer",
  "getrandom 0.2.17",
  "indicatif",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "tiny_http",
  "toml 0.8.23",
  "tungstenite",
+ "unicode-segmentation",
  "ureq",
+ "windows-sys 0.61.2",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
@@ -1438,6 +1443,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"

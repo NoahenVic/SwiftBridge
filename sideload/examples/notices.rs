@@ -108,7 +108,9 @@ fn main() {
     let lgpl = libraries
         .iter()
         .find(|library| library.name == LGPL_LIBRARY)
-        .unwrap_or_else(|| panic!("{LGPL_LIBRARY} is no longer among the dependencies: rewrite this part"));
+        .unwrap_or_else(|| {
+            panic!("{LGPL_LIBRARY} is no longer among the dependencies: rewrite this part")
+        });
     for library in &libraries {
         let free_of_conditions = !library.licence.contains("GPL") || library.name == LGPL_LIBRARY;
         assert!(
@@ -205,15 +207,26 @@ fn main() {
     ));
     let mut by_licence: BTreeMap<&str, Vec<&Library>> = BTreeMap::new();
     for library in &libraries {
-        by_licence.entry(&library.licence).or_default().push(library);
+        by_licence
+            .entry(&library.licence)
+            .or_default()
+            .push(library);
     }
     // The licence most libraries are under first.
     let mut by_licence: Vec<(&str, Vec<&Library>)> = by_licence.into_iter().collect();
     by_licence.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
     for (licence, under) in &by_licence {
         let taken = taken(licence);
-        let choice = if taken == *licence { String::new() } else { format!(", taken under {taken}") };
-        let count = if under.len() == 1 { "1 library".to_string() } else { format!("{} libraries", under.len()) };
+        let choice = if taken == *licence {
+            String::new()
+        } else {
+            format!(", taken under {taken}")
+        };
+        let count = if under.len() == 1 {
+            "1 library".to_string()
+        } else {
+            format!("{} libraries", under.len())
+        };
         let names: Vec<String> = under
             .iter()
             .map(|library| match numbers.get(&library.label()) {
@@ -224,7 +237,10 @@ fn main() {
                 None => library.label(),
             })
             .collect();
-        out.push_str(&format!("\n### {licence}{choice} ({count})\n\n{}\n", wrapped(&names, "")));
+        out.push_str(&format!(
+            "\n### {licence}{choice} ({count})\n\n{}\n",
+            wrapped(&names, "")
+        ));
     }
 
     out.push_str(
@@ -242,7 +258,10 @@ fn main() {
         let heading = match (text.name, &text.file) {
             (Some(name), _) => format!("Text {number}: {name}"),
             (None, Some(file)) if all.len() == 1 => {
-                format!("Text {number}: `{file}` of {}", all.iter().next().expect("one library"))
+                format!(
+                    "Text {number}: `{file}` of {}",
+                    all.iter().next().expect("one library")
+                )
             }
             _ => format!("Text {number}"),
         };
@@ -268,7 +287,10 @@ fn main() {
         if all.len() > 1 {
             out.push('\n');
         }
-        out.push_str(&format!("````text\n{}\n````\n", text.body.trim_matches('\n').trim_end()));
+        out.push_str(&format!(
+            "````text\n{}\n````\n",
+            text.body.trim_matches('\n').trim_end()
+        ));
     }
     if !without.is_empty() {
         out.push_str(
@@ -287,11 +309,19 @@ fn main() {
         let label = library.label();
         // In the list by licence a name is followed by its texts' numbers,
         // or by a comma or the end of the line when it came with none.
-        let listed = [" [", ",", "\n"].iter().any(|end| out.contains(&format!("{label}{end}")));
+        let listed = [" [", ",", "\n"]
+            .iter()
+            .any(|end| out.contains(&format!("{label}{end}")));
         assert!(listed, "{label} is missing from NOTICES.md");
         for (_, text) in licence_files(library) {
-            for line in text.lines().filter(|line| is_copyright(line) && !is_form(line)) {
-                assert!(out.contains(line.trim()), "a copyright line of {label} is missing: {line}");
+            for line in text
+                .lines()
+                .filter(|line| is_copyright(line) && !is_form(line))
+            {
+                assert!(
+                    out.contains(line.trim()),
+                    "a copyright line of {label} is missing: {line}"
+                );
             }
         }
     }
@@ -331,7 +361,11 @@ fn texts<'a>(libraries: &'a [Library], apache_text: &str) -> (Vec<Text>, Vec<&'a
         for (file, text) in files {
             let (marked, lines) = set_aside(&text);
             if is_apache(&text, &apache_words) {
-                apache.with.entry(lines).or_default().insert(library.label());
+                apache
+                    .with
+                    .entry(lines)
+                    .or_default()
+                    .insert(library.label());
             } else {
                 alike.entry(spaced_evenly(&marked)).or_default().push(Copy {
                     library: library.label(),
@@ -350,17 +384,27 @@ fn texts<'a>(libraries: &'a [Library], apache_text: &str) -> (Vec<Text>, Vec<&'a
     }
     for copies in alike.into_values() {
         let first = &copies[0];
-        let same_throughout = copies.iter().all(|copy| spaced_evenly(&copy.text) == spaced_evenly(&first.text));
+        let same_throughout = copies
+            .iter()
+            .all(|copy| spaced_evenly(&copy.text) == spaced_evenly(&first.text));
         let mut with: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
         for copy in &copies {
             // A text that is the same in every copy is printed as it came,
             // copyright lines and all, so there is nothing to list apart.
-            let lines = if same_throughout { Vec::new() } else { copy.lines.clone() };
+            let lines = if same_throughout {
+                Vec::new()
+            } else {
+                copy.lines.clone()
+            };
             with.entry(lines).or_default().insert(copy.library.clone());
         }
         texts.push(Text {
             name: None,
-            body: if same_throughout { first.text.clone() } else { first.marked.clone() },
+            body: if same_throughout {
+                first.text.clone()
+            } else {
+                first.marked.clone()
+            },
             with,
             file: Some(first.file.clone()),
         });
@@ -376,7 +420,9 @@ fn texts<'a>(libraries: &'a [Library], apache_text: &str) -> (Vec<Text>, Vec<&'a
 /// "(c) 2024 Someone", "Copyright 2016 Someone". A sentence that merely
 /// begins with the word is not one.
 fn is_copyright(line: &str) -> bool {
-    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '(' && c != '©').to_lowercase();
+    let line = line
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '(' && c != '©')
+        .to_lowercase();
     let dated = |rest: &str| rest.trim_start().starts_with(|c: char| c.is_ascii_digit());
     match line.strip_prefix("copyright") {
         Some(rest) => {
@@ -391,9 +437,15 @@ fn is_copyright(line: &str) -> bool {
 /// of the Apache License: "Copyright [yyyy] [name of copyright owner]".
 fn is_form(line: &str) -> bool {
     let line = line.to_lowercase();
-    ["yyyy", "<year>", "[year]", "name of copyright owner", "copyright holder"]
-        .iter()
-        .any(|blank| line.contains(blank))
+    [
+        "yyyy",
+        "<year>",
+        "[year]",
+        "name of copyright owner",
+        "copyright holder",
+    ]
+    .iter()
+    .any(|blank| line.contains(blank))
 }
 
 /// A text with one mark in place of each run of copyright lines, and those
@@ -404,7 +456,10 @@ fn set_aside(text: &str) -> (String, Vec<String>) {
     let mut lines = Vec::new();
     let mut in_a_run = false;
     for line in text.lines() {
-        let reserved = line.trim().trim_end_matches('.').eq_ignore_ascii_case("all rights reserved");
+        let reserved = line
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("all rights reserved");
         if is_copyright(line) || (in_a_run && reserved) {
             if !in_a_run {
                 marked.push_str(MARK);
@@ -480,15 +535,23 @@ fn taken(licence: &str) -> String {
         .split(" AND ")
         .map(|part| {
             let part = part.trim();
-            let part = part.strip_prefix('(').and_then(|part| part.strip_suffix(')')).unwrap_or(part);
-            assert!(!part.contains(['(', ')']), "say by hand which licence of `{licence}` is taken");
+            let part = part
+                .strip_prefix('(')
+                .and_then(|part| part.strip_suffix(')'))
+                .unwrap_or(part);
+            assert!(
+                !part.contains(['(', ')']),
+                "say by hand which licence of `{licence}` is taken"
+            );
             let choices: Vec<&str> = part.split(" OR ").map(str::trim).collect();
             match choices[..] {
                 [only] => only.to_string(),
                 _ => PREFERRED
                     .iter()
                     .find(|preferred| choices.contains(preferred))
-                    .unwrap_or_else(|| panic!("`{licence}` offers none of {PREFERRED:?}: add the one to take"))
+                    .unwrap_or_else(|| {
+                        panic!("`{licence}` offers none of {PREFERRED:?}: add the one to take")
+                    })
                     .to_string(),
             }
         })
@@ -506,7 +569,11 @@ fn wrapped(items: &[String], indent: &str) -> String {
     let mut out = String::new();
     let mut width = indent.len();
     for (index, item) in items.iter().enumerate() {
-        let item = if index + 1 < items.len() { format!("{item},") } else { item.clone() };
+        let item = if index + 1 < items.len() {
+            format!("{item},")
+        } else {
+            item.clone()
+        };
         if index > 0 {
             if width + 1 + item.len() > WIDTH {
                 out.push('\n');
@@ -527,7 +594,14 @@ fn wrapped(items: &[String], indent: &str) -> String {
 fn libraries(here: &Path) -> Vec<Library> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let answer = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--filter-platform",
+            TARGET,
+        ])
         .current_dir(here)
         .output()
         .expect("cargo can be run");
@@ -536,7 +610,8 @@ fn libraries(here: &Path) -> Vec<Library> {
         "cargo metadata failed: {}",
         String::from_utf8_lossy(&answer.stderr)
     );
-    let metadata: Value = serde_json::from_slice(&answer.stdout).expect("cargo metadata answers in JSON");
+    let metadata: Value =
+        serde_json::from_slice(&answer.stdout).expect("cargo metadata answers in JSON");
 
     let packages: HashMap<&str, &Value> = metadata["packages"]
         .as_array()
@@ -551,9 +626,11 @@ fn libraries(here: &Path) -> Vec<Library> {
         .map(|node| (node["id"].as_str().expect("id"), node))
         .collect();
     let is_macro = |id: &str| {
-        packages[id]["targets"]
-            .as_array()
-            .is_some_and(|targets| targets.iter().any(|target| target["kind"].to_string().contains("proc-macro")))
+        packages[id]["targets"].as_array().is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|target| target["kind"].to_string().contains("proc-macro"))
+        })
     };
 
     let root = metadata["resolve"]["root"].as_str().expect("root");
@@ -614,7 +691,14 @@ fn libraries(here: &Path) -> Vec<Library> {
 /// The licence texts a library came with and the files they were in, in the
 /// order of the file names.
 fn licence_files(library: &Library) -> Vec<(String, String)> {
-    const STARTS: [&str; 6] = ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT"];
+    const STARTS: [&str; 6] = [
+        "LICENSE",
+        "LICENCE",
+        "COPYING",
+        "NOTICE",
+        "UNLICENSE",
+        "COPYRIGHT",
+    ];
     let mut files: BTreeSet<PathBuf> = fs::read_dir(&library.folder)
         .into_iter()
         .flatten()

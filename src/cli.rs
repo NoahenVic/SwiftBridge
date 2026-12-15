@@ -40,12 +40,51 @@ pub enum Command {
     Device(DeviceArgs),
     /// Put an app on your own iPhone, over USB (an optional part, asks first)
     Install(InstallArgs),
+    /// Upload to TestFlight or submit an existing build for App Store review
+    Publish(PublishArgs),
     /// Check that this machine is ready
     Doctor,
     /// Install the newest version of SwiftBridge
     Update(UpdateArgs),
     /// Let an AI agent build and drive the simulator (an MCP server)
     Mcp,
+}
+
+#[derive(Args, Default)]
+pub struct PublishArgs {
+    #[command(subcommand)]
+    pub action: Option<PublishAction>,
+}
+
+#[derive(Subcommand)]
+pub enum PublishAction {
+    /// Check the project and app icon offline without changing anything
+    Check,
+    /// Reuse an iSideload or project ID, or register a new ID and connect the app
+    Setup,
+    /// Show recent iOS builds and the App Store review state
+    Status,
+    /// Build a release on GitHub, sign it with Xcode and upload it to Apple
+    Testflight {
+        /// Override the suggested build number
+        #[arg(long, value_name = "NUMBER")]
+        build: Option<String>,
+        /// Add the processed build to an existing internal TestFlight group
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+    },
+    /// Choose an uploaded build and submit it for review with manual release
+    #[command(alias = "app-store")]
+    Appstore {
+        /// Select an existing build of this app version
+        #[arg(long, value_name = "NUMBER")]
+        build: Option<String>,
+        /// Attach the build and stop before sending anything to App Review
+        #[arg(long)]
+        prepare_only: bool,
+    },
+    /// Request public release of an approved iOS version after confirmation
+    Release,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -108,11 +147,23 @@ pub struct DeviceArgs {
     pub auto: bool,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct SimArgs {
-    /// Longest the session may stay open, in minutes (1 to 30)
-    #[arg(long, value_name = "N", default_value_t = 10)]
-    pub minutes: u32,
+    /// Reopen this project's running viewer without starting a new session
+    #[arg(long, exclusive = true)]
+    pub resume: bool,
+
+    /// Start a new session even if a matching viewer is running
+    #[arg(long)]
+    pub fresh: bool,
+
+    /// Try a faster start on iPhone 17 Pro, iOS 26.5 (one macos-26 job, requires Xcode 26 compatibility)
+    #[arg(long, conflicts_with = "device")]
+    pub fast: bool,
+
+    /// Longest a new session may stay open, in minutes (1 to 30, default 10)
+    #[arg(long, value_name = "N")]
+    pub minutes: Option<u32>,
 
     /// Simulator to run on, for example "iPhone 16 Pro"
     #[arg(long, value_name = "NAME")]
@@ -125,6 +176,14 @@ pub struct SimArgs {
     /// Do not rebuild the app in the session when your files change
     #[arg(long)]
     pub no_watch: bool,
+
+    /// Stream smaller video at up to 30 fps on a limited connection
+    #[arg(long)]
+    pub low_bandwidth: bool,
+
+    /// Measure video and visible changes in the color demo (local report)
+    #[arg(long)]
+    pub benchmark: bool,
 
     /// Open the session only once the simulator lists and pictures its
     /// screen quickly, which a small Mac takes a minute or two to get to.
@@ -172,6 +231,10 @@ pub struct BuildArgs {
     /// Simulator to run on, for example "iPhone 16 Pro"
     #[arg(long, value_name = "NAME")]
     pub device: Option<String>,
+
+    /// Capture outer and inner screenshots on an iPhone Duo
+    #[arg(long)]
+    pub both_displays: bool,
 
     /// Also build for a real iPhone and bring back an unsigned .ipa, which
     /// a sideloading tool signs and installs

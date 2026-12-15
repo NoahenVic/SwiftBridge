@@ -60,16 +60,37 @@ fn the_server_speaks_the_protocol_over_its_pipes_and_leaves_when_they_close() {
             .find(|answer| answer["id"] == id)
             .unwrap_or_else(|| panic!("no answer to request {id}"))
     };
-    assert_eq!(answers.len(), 4, "one answer for each request, none for the notification");
+    assert_eq!(
+        answers.len(),
+        4,
+        "one answer for each request, none for the notification"
+    );
     assert!(answers.iter().all(|answer| answer["jsonrpc"] == "2.0"));
 
     assert_eq!(answer(1)["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(answer(1)["result"]["serverInfo"]["name"], "swiftbridge");
-    assert!(answer(1)["result"]["instructions"].as_str().unwrap().contains("sim_start"));
+    assert!(answer(1)["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("sim_start"));
 
     let tools = answer(2)["result"]["tools"].as_array().unwrap();
-    for name in ["doctor", "build", "sim_start", "sim_screenshot", "sim_elements", "sim_wait", "sim_logs", "sim_tap", "sim_reload", "sim_end"] {
-        assert!(tools.iter().any(|tool| tool["name"] == name), "{name} is missing");
+    for name in [
+        "doctor",
+        "build",
+        "sim_start",
+        "sim_screenshot",
+        "sim_elements",
+        "sim_wait",
+        "sim_logs",
+        "sim_tap",
+        "sim_reload",
+        "sim_end",
+    ] {
+        assert!(
+            tools.iter().any(|tool| tool["name"] == name),
+            "{name} is missing"
+        );
     }
 
     assert_eq!(answer(3)["result"]["isError"], false);

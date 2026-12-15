@@ -10,7 +10,9 @@ fn python() -> Option<&'static str> {
         Command::new(name)
             .arg("--version")
             .output()
-            .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("Python 3"))
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("Python 3")
+            })
     })
 }
 
@@ -27,6 +29,15 @@ fn the_macs_agent_passes_its_check() {
         return;
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime = Command::new(python)
+        .arg(root.join("tests").join("sim_runtime_check.py"))
+        .output()
+        .unwrap();
+    assert!(
+        runtime.status.success(),
+        "simulator runtime checks failed:\n{}",
+        String::from_utf8_lossy(&runtime.stderr)
+    );
     let out = Command::new(python)
         .arg(root.join("tests").join("sim_agent_check.py"))
         .arg(root.join("templates").join("sim_agent.py"))

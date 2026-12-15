@@ -183,7 +183,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                             _ => Signing::Automatic,
                         };
                         if signing.replace(method).is_some() {
-                            return Err("choose a single signing method, --automatic or --manual".into());
+                            return Err(
+                                "choose a single signing method, --automatic or --manual".into()
+                            );
                         }
                     }
                     "--verbose" => verbose = true,
@@ -433,7 +435,8 @@ fn choose_phone(phones: Vec<Phone>, udid: Option<&str>) -> Result<Phone, String>
 // ---------------------------------------------------------------------------
 
 async fn install(args: InstallArgs) -> Result<(), String> {
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()
+    if !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
         || std::env::var_os("SWIFTBRIDGE_WINDOWLESS").is_some()
     {
         return Err("run this yourself in a terminal to choose and confirm the install".into());
@@ -532,7 +535,11 @@ async fn install(args: InstallArgs) -> Result<(), String> {
     // DeveloperTeam alone omits memberships. Read them for labels and free
     // team limits, then pass the confirmed team to both operations below.
     let teams: Vec<plist::Dictionary> = session
-        .send_dev_request(&dev_url("listTeams", DeveloperDeviceType::Any), None, "teams")
+        .send_dev_request(
+            &dev_url("listTeams", DeveloperDeviceType::Any),
+            None,
+            "teams",
+        )
         .await
         .map_err(|e| install_failure(anisette, &e.to_string()))?;
     let Some(choice) = teams::choose(&teams, args.signing, &app.id, &phone.summary(), ask)? else {
@@ -541,9 +548,12 @@ async fn install(args: InstallArgs) -> Result<(), String> {
     };
     let free = choice.is_free();
     let installed_id = choice.installed_id(&app.id);
+    app.prepare_for_automatic(choice.signing_base(&app.id))?;
     let team = choice.team;
     let provider = phone.device.to_provider(UsbmuxdAddr::default(), NAME);
-    let device = IdeviceInfo::from_device(&provider).await.map_err(|e| e.to_string())?;
+    let device = IdeviceInfo::from_device(&provider)
+        .await
+        .map_err(|e| e.to_string())?;
     if !device.udid.eq_ignore_ascii_case(&phone.device.udid) {
         return Err("the iPhone changed during sign-in. Reconnect it and try again.".into());
     }
@@ -861,8 +871,15 @@ fn provisioning_failure(server: &str, error: &str, free: bool) -> String {
              Check with the team admin or use Manual signing with an existing certificate and profile."
         );
     }
-    if ["permission", "not authorized", "not allowed", "not permitted", "access denied"]
-        .iter().any(|phrase| lower.contains(phrase))
+    if [
+        "permission",
+        "not authorized",
+        "not allowed",
+        "not permitted",
+        "access denied",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
     {
         return format!(
             "{message}\n\nAsk the team admin about automatic signing permissions, or use Manual signing\n\
@@ -921,7 +938,8 @@ fn kept_as(entry: &str) -> Option<Kept> {
     }
     // The key is filed under the SHA-256 of the Apple ID it belongs to.
     let hash = what.strip_suffix("/key")?;
-    (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(Kept::CertificateKey)
+    (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+        .then_some(Kept::CertificateKey)
 }
 
 /// The names of this program's entries in the Windows Credential Manager.
@@ -946,7 +964,9 @@ fn kept_entries() -> Result<Vec<String>, String> {
         return if code == ERROR_NOT_FOUND {
             Ok(Vec::new())
         } else {
-            Err(format!("Windows did not list the Credential Manager's entries (error {code})"))
+            Err(format!(
+                "Windows did not list the Credential Manager's entries (error {code})"
+            ))
         };
     }
     let mut found = Vec::new();
@@ -959,7 +979,9 @@ fn kept_entries() -> Result<Vec<String>, String> {
             if entry.Type != CRED_TYPE_GENERIC || entry.TargetName.is_null() {
                 continue;
             }
-            let length = (0..).take_while(|&at| *entry.TargetName.add(at) != 0).count();
+            let length = (0..)
+                .take_while(|&at| *entry.TargetName.add(at) != 0)
+                .count();
             String::from_utf16_lossy(std::slice::from_raw_parts(entry.TargetName, length))
         };
         if kept_as(&name).is_some() {
@@ -1176,8 +1198,14 @@ mod tests {
         assert_eq!(parse_args(&args("--version")), Ok(Command::Version));
         assert_eq!(parse_args(&args("check")), Ok(Command::Check));
         assert_eq!(parse_args(&args("licenses")), Ok(Command::Licenses));
-        assert_eq!(parse_args(&args("forget")), Ok(Command::Forget { yes: false }));
-        assert_eq!(parse_args(&args("forget --yes")), Ok(Command::Forget { yes: true }));
+        assert_eq!(
+            parse_args(&args("forget")),
+            Ok(Command::Forget { yes: false })
+        );
+        assert_eq!(
+            parse_args(&args("forget --yes")),
+            Ok(Command::Forget { yes: true })
+        );
         assert!(parse_args(&args("forget everything")).is_err());
         assert!(parse_args(&args("forget --yes twice")).is_err());
         assert!(parse_args(&args("check now")).is_err());
@@ -1205,34 +1233,54 @@ mod tests {
     fn swiftbridge_warns_about_the_server_that_is_used() {
         let warnings = include_str!("../../src/commands/install.rs");
         assert!(
-            warnings.contains(&format!("const ANISETTE: &str = \"{DEFAULT_ANISETTE_V3_URL}\";")),
+            warnings.contains(&format!(
+                "const ANISETTE: &str = \"{DEFAULT_ANISETTE_V3_URL}\";"
+            )),
             "src/commands/install.rs names another helper server than {DEFAULT_ANISETTE_V3_URL}"
         );
     }
 
     #[test]
     fn the_device_service_is_summed_up_in_one_line() {
-        assert_eq!(service_summary(0), "Apple's device service answers; no device is connected");
-        assert_eq!(service_summary(1), "Apple's device service answers; 1 device is connected");
-        assert_eq!(service_summary(3), "Apple's device service answers; 3 devices are connected");
+        assert_eq!(
+            service_summary(0),
+            "Apple's device service answers; no device is connected"
+        );
+        assert_eq!(
+            service_summary(1),
+            "Apple's device service answers; 1 device is connected"
+        );
+        assert_eq!(
+            service_summary(3),
+            "Apple's device service answers; 3 devices are connected"
+        );
     }
 
     #[test]
     fn only_this_programs_own_entries_are_cleared() {
         let hash = "ab".repeat(32);
-        assert_eq!(kept_as("ani_state.swiftbridge-sideload"), Some(Kept::MacData));
+        assert_eq!(
+            kept_as("ani_state.swiftbridge-sideload"),
+            Some(Kept::MacData)
+        );
         assert_eq!(
             kept_as(&format!("{hash}/key.swiftbridge-sideload")),
             Some(Kept::CertificateKey)
         );
         // What it kept while it was still a probe goes too.
-        assert_eq!(kept_as("ani_state.swiftbridge-sideload-probe"), Some(Kept::MacData));
+        assert_eq!(
+            kept_as("ani_state.swiftbridge-sideload-probe"),
+            Some(Kept::MacData)
+        );
         assert_eq!(
             kept_as(&format!("{hash}/key.swiftbridge-sideload-probe")),
             Some(Kept::CertificateKey)
         );
         assert_eq!(
-            kept_as(&format!("{}.swiftbridge-sideload", developer::key_for("org.example.Demo"))),
+            kept_as(&format!(
+                "{}.swiftbridge-sideload",
+                developer::key_for("org.example.Demo")
+            )),
             Some(Kept::Developer)
         );
 
@@ -1248,7 +1296,11 @@ mod tests {
             "ani_state.swiftbridge-sideload.backup",
             "MicrosoftAccount:user=someone",
         ] {
-            assert_eq!(kept_as(somebody_elses), None, "{somebody_elses} is not this program's");
+            assert_eq!(
+                kept_as(somebody_elses),
+                None,
+                "{somebody_elses} is not this program's"
+            );
         }
         let not_a_hash = format!("{}/key.swiftbridge-sideload", "zz".repeat(32));
         assert_eq!(kept_as(&not_a_hash), None);
@@ -1331,7 +1383,15 @@ mod tests {
             };
             assert_eq!(args.signing, expected);
         }
-        for extra in ["--automatic", "--manual", "--personal", "--developer", "--anisette server", "--password test", "--apple-id user"] {
+        for extra in [
+            "--automatic",
+            "--manual",
+            "--personal",
+            "--developer",
+            "--anisette server",
+            "--password test",
+            "--apple-id user",
+        ] {
             assert!(parse_args(&args(&format!("install Demo.ipa --manual {extra}"))).is_err());
         }
     }
@@ -1501,7 +1561,11 @@ mod tests {
 
     #[test]
     fn a_team_refusal_explains_the_options_without_suggesting_revocation() {
-        let refusal = provisioning_failure("server", "You are not authorized to register this device", false);
+        let refusal = provisioning_failure(
+            "server",
+            "You are not authorized to register this device",
+            false,
+        );
         assert!(refusal.contains("team admin"));
         assert!(refusal.contains("Manual signing"));
         let limit = provisioning_failure("server", "Developer error 7460: no", false);

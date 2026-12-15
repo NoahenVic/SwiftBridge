@@ -156,10 +156,12 @@ pub fn accent(text: &str, (r, g, b): Rgb) -> String {
 pub fn beside(art: &[String], text: &[String]) -> Vec<String> {
     art.iter()
         .enumerate()
-        .map(|(row, art)| match row.checked_sub(1).and_then(|i| text.get(i)) {
-            Some(line) => format!("  {art}  {line}"),
-            None => format!("  {art}"),
-        })
+        .map(
+            |(row, art)| match row.checked_sub(1).and_then(|i| text.get(i)) {
+                Some(line) => format!("  {art}  {line}"),
+                None => format!("  {art}"),
+            },
+        )
         .collect()
 }
 
@@ -260,10 +262,23 @@ pub fn overview() {
     let commands = [
         ("(no command)", "Open the interactive menu"),
         ("create [name]", "Create a new SwiftUI app project"),
-        ("build", "Build on a macOS runner and fetch a simulator screenshot"),
-        ("sim", "Open a live simulator you can see and touch (prototype)"),
+        (
+            "build",
+            "Build on a macOS runner and fetch a simulator screenshot",
+        ),
+        (
+            "sim",
+            "Open a live simulator you can see and touch (prototype)",
+        ),
         ("device [name]", "Choose the simulator this app runs on"),
-        ("install [ipa]", "Put an app on your own iPhone, over USB (optional part)"),
+        (
+            "install [ipa]",
+            "Put an app on your own iPhone, over USB (optional part)",
+        ),
+        (
+            "publish",
+            "Upload to TestFlight or submit for App Store review",
+        ),
         ("doctor", "Check that this machine is ready"),
         ("update", "Install the newest version of SwiftBridge"),
         ("mcp", "Let an AI agent build and drive the simulator"),

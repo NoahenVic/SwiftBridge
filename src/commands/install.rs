@@ -47,8 +47,16 @@ const ANISETTE: &str = "https://ani.iloader.app";
 
 /// Also used by the main menu, so the two ways in offer the same choices.
 pub(super) const METHODS: [(Signing, &str, &str); 2] = [
-    (Signing::Automatic, "Automatic signing", "Recommended · Sign in with Apple ID and choose a team"),
-    (Signing::Manual, "Manual signing", "Advanced · Use a .p12 and .mobileprovision"),
+    (
+        Signing::Automatic,
+        "Automatic signing",
+        "Recommended · Sign in with Apple ID and choose a team",
+    ),
+    (
+        Signing::Manual,
+        "Manual signing",
+        "Advanced · Use a .p12 and .mobileprovision",
+    ),
 ];
 
 const LICENCE: (&str, &str) = (
@@ -98,7 +106,8 @@ const WARNINGS: [(&str, &str); 6] = [
 ];
 
 /// What is said under the warnings, whatever the helper's state.
-const CREDENTIALS: &str = "The helper asks for your Apple ID, its password and the code Apple sends,\n\
+const CREDENTIALS: &str =
+    "The helper asks for your Apple ID, its password and the code Apple sends,\n\
      here in this terminal. SwiftBridge does not see them, and they go to\n\
      Apple only.";
 
@@ -169,7 +178,11 @@ fn notice(method: Signing, why: Why, server: &str) -> Vec<String> {
     for &(heading, body) in method.warnings() {
         lines.push(String::new());
         lines.push(heading.to_string());
-        lines.extend(body.replace("{server}", server).lines().map(|line| format!("  {line}")));
+        lines.extend(
+            body.replace("{server}", server)
+                .lines()
+                .map(|line| format!("  {line}")),
+        );
     }
     if method != Signing::Manual {
         lines.push(String::new());
@@ -247,13 +260,20 @@ fn signing_version(helper: &Path) -> Option<Version> {
 }
 
 fn parse_protocol(reply: &str) -> Option<Version> {
-    Version::parse(reply.trim().strip_prefix("swiftbridge-sideload signing-v1 ")?)
+    Version::parse(
+        reply
+            .trim()
+            .strip_prefix("swiftbridge-sideload signing-v1 ")?,
+    )
 }
 
 fn check_local(setting: &Setting, file: &Path) -> Result<()> {
     if (setting.reports)(file).as_ref() != Some(setting.version) {
         return Err(ui::hinted(
-            format!("The local helper does not support signing with SwiftBridge {}", setting.version),
+            format!(
+                "The local helper does not support signing with SwiftBridge {}",
+                setting.version
+            ),
             format!("Rebuild the sideload helper from this checkout and check {LOCAL}."),
         ));
     }
@@ -313,7 +333,10 @@ fn ready(setting: &Setting) -> Result<Ready> {
     }
 
     if !installed {
-        let spinner = ui::spinner(format!("Downloading the sideload helper for {}", setting.version));
+        let spinner = ui::spinner(format!(
+            "Downloading the sideload helper for {}",
+            setting.version
+        ));
         let fetched = fetch(setting, platform);
         spinner.finish_and_clear();
         fetched?;
@@ -325,14 +348,20 @@ fn ready(setting: &Setting) -> Result<Ready> {
     } else if setting.from_source {
         check_local(setting, &helper)?;
     } else if (setting.reports)(&helper).as_ref() != Some(setting.version) {
-        let spinner = ui::spinner(format!("Updating the sideload helper to {}", setting.version));
+        let spinner = ui::spinner(format!(
+            "Updating the sideload helper to {}",
+            setting.version
+        ));
         let fetched = fetch(setting, platform);
         spinner.finish_and_clear();
         fetched.with_context(|| format!(
             "Could not get a compatible sideload helper for {}. Nothing was signed. Reconnect and run `sb install` again.",
             setting.version
         ))?;
-        ui::ok(format!("Updated the sideload helper to {}", setting.version));
+        ui::ok(format!(
+            "Updated the sideload helper to {}",
+            setting.version
+        ));
     }
     Ok(Ready::Go(helper))
 }
@@ -343,7 +372,11 @@ fn agrees(setting: &Setting, why: Why) -> bool {
     println!();
     for line in notice(setting.method, why, setting.server) {
         // A heading is the one kind of line that starts a paragraph of its own.
-        let heading = setting.method.warnings().iter().any(|(heading, _)| *heading == line);
+        let heading = setting
+            .method
+            .warnings()
+            .iter()
+            .any(|(heading, _)| *heading == line);
         if heading {
             println!("  {}", style(line).bold());
         } else {
@@ -381,13 +414,20 @@ fn fetch(setting: &Setting, platform: &Platform) -> Result<PathBuf> {
             "`swiftbridge update` may bring a version that has it. Sideloadly installs an .ipa as well.",
         ));
     }
-    update::add(setting.source, &release, platform, setting.dir, HELPER, |file| {
-        match (setting.reports)(file) {
+    update::add(
+        setting.source,
+        &release,
+        platform,
+        setting.dir,
+        HELPER,
+        |file| {
+            match (setting.reports)(file) {
             Some(found) if &found == version => Ok(()),
             Some(found) => Err(anyhow::anyhow!("it reported {found} where {version} was expected")),
             None => Err(anyhow::anyhow!("the helper did not confirm support for automatic and manual signing. Use a matching release of SwiftBridge and its helper")),
         }
-    })
+        },
+    )
 }
 
 /// The `.ipa` of the newest build that brought one back, with the build's
@@ -419,7 +459,10 @@ fn pick_ipa(dir: &Path, named: Option<&Path>) -> Result<PathBuf> {
             "Leave the path out to take the newest .ipa a build brought back.",
         ));
     }
-    if !path.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("ipa")) {
+    if !path
+        .extension()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("ipa"))
+    {
         return Err(ui::hinted(
             format!("{} is not an .ipa", path.display()),
             "`swiftbridge build --ipa` brings one back.",
@@ -438,7 +481,9 @@ fn at_a_terminal() -> bool {
 
 /// The helper built from source that `SWIFTBRIDGE_SIDELOAD` names, if any.
 fn local_helper() -> Option<PathBuf> {
-    std::env::var_os(LOCAL).filter(|value| !value.is_empty()).map(PathBuf::from)
+    std::env::var_os(LOCAL)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Prints a question and reads the line typed in answer.
@@ -461,7 +506,11 @@ pub fn run(args: InstallArgs) -> Result<()> {
 
     let here = std::env::current_dir().context("cannot read the current folder")?;
     let ipa = pick_ipa(&here, args.ipa.as_deref())?;
-    let shown = ipa.strip_prefix(&here).unwrap_or(&ipa).display().to_string();
+    let shown = ipa
+        .strip_prefix(&here)
+        .unwrap_or(&ipa)
+        .display()
+        .to_string();
     ui::title("install", &shown);
     let method = match (args.method, args.anisette.is_some()) {
         (Some(Signing::Manual), true) => {
@@ -473,7 +522,8 @@ pub fn run(args: InstallArgs) -> Result<()> {
         (Some(method), _) => method,
         (None, true) => Signing::Automatic,
         (None, false) => {
-            let mut labels: Vec<_> = METHODS.into_iter()
+            let mut labels: Vec<_> = METHODS
+                .into_iter()
                 .map(|(_, name, about)| format!("{name:<21}{about}"))
                 .collect();
             labels.push("Cancel".to_string());
@@ -620,7 +670,10 @@ fn remove_in(
         }
     }
     forget();
-    Removed { helper: gone, secrets }
+    Removed {
+        helper: gone,
+        secrets,
+    }
 }
 
 fn remove() -> Result<()> {
@@ -651,10 +704,12 @@ fn remove() -> Result<()> {
         println!();
         done
     };
-    let forget = || memory::update(|memory| {
-        memory.sideload_notice = 0;
-        memory.developer_notice = 0;
-    });
+    let forget = || {
+        memory::update(|memory| {
+            memory.sideload_notice = 0;
+            memory.developer_notice = 0;
+        })
+    };
     let removed = remove_in(&dir, &file, local.as_deref(), &offer, &clear, &forget);
 
     if removed.helper {
@@ -666,7 +721,9 @@ fn remove() -> Result<()> {
         ui::info("The sideload helper is not installed");
     }
     if let Some(local) = &local {
-        ui::info(format!("{LOCAL} names a helper you built yourself; it was left alone"));
+        ui::info(format!(
+            "{LOCAL} names a helper you built yourself; it was left alone"
+        ));
         ui::hint(local.display().to_string());
     }
     ui::ok("Forgot that you agreed to its warnings; next time they are shown again");
@@ -683,7 +740,9 @@ fn remove() -> Result<()> {
             ui::hint(format!("To remove it by hand: {by_hand}"));
         }
         Secrets::NoHelper => {
-            ui::hint(format!("If a helper was ever used on this PC, what it kept is in the {by_hand}"));
+            ui::hint(format!(
+                "If a helper was ever used on this PC, what it kept is in the {by_hand}"
+            ));
         }
     }
     ui::hint("Your own signing files and anything registered with Apple stay as they are.");
@@ -705,7 +764,9 @@ fn present_helper() -> Option<PathBuf> {
         let file = format!("{HELPER}{}", std::env::consts::EXE_SUFFIX);
         update::home().ok().map(|dir| dir.join(file))
     };
-    local_helper().or_else(downloaded).filter(|helper| helper.is_file())
+    local_helper()
+        .or_else(downloaded)
+        .filter(|helper| helper.is_file())
 }
 
 /// The part of `swiftbridge doctor` about the iPhone. It prints nothing when
@@ -720,7 +781,9 @@ pub fn doctor() {
     match signing_version(&helper) {
         Some(version) if version == current => ui::ok(format!("Sideload helper {version}")),
         Some(version) => {
-            ui::warn(format!("Sideload helper {version}, where SwiftBridge is at {current}"));
+            ui::warn(format!(
+                "Sideload helper {version}, where SwiftBridge is at {current}"
+            ));
             ui::hint("`swiftbridge update` brings them level.");
         }
         None => {
@@ -738,11 +801,18 @@ pub fn doctor() {
     match command.output() {
         Ok(out) if out.status.success() => {
             let said = String::from_utf8_lossy(&out.stdout);
-            ui::ok(said.lines().next().unwrap_or("Apple's device service answers").trim());
+            ui::ok(
+                said.lines()
+                    .next()
+                    .unwrap_or("Apple's device service answers")
+                    .trim(),
+            );
         }
         _ => {
             ui::warn("Apple's device service cannot be reached, so no iPhone can be seen");
-            ui::hint("It comes with the \"Apple Devices\" app from the Microsoft Store, or with iTunes.");
+            ui::hint(
+                "It comes with the \"Apple Devices\" app from the Microsoft Store, or with iTunes.",
+            );
             ui::hint("Open that app, plug the iPhone in, and check again. Builds do not need it.");
         }
     }
@@ -759,6 +829,7 @@ pub fn from_menu(dir: &Path, ipa: Option<PathBuf>, method: Signing) -> Result<Mo
             build::run(BuildArgs {
                 release: true,
                 device: None,
+                both_displays: false,
                 ipa: true,
                 no_open: false,
                 yes: false,
@@ -783,14 +854,18 @@ pub fn from_menu(dir: &Path, ipa: Option<PathBuf>, method: Signing) -> Result<Mo
 /// Says after a build that brought back an `.ipa` how it gets onto a phone.
 pub fn after_build() {
     ui::info("The .ipa is not signed, so an iPhone does not take it as it is.");
-    ui::hint("`swiftbridge install` lets you choose how to sign it and puts it on your iPhone over USB.");
+    ui::hint(
+        "`swiftbridge install` lets you choose how to sign it and puts it on your iPhone over USB.",
+    );
     ui::hint("Sign in and choose a personal or paid team, or sign manually with local files.");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::update::tests::{contents, installed, pairs, published, published_with_helper, stand, version, PLATFORM};
+    use crate::commands::update::tests::{
+        contents, installed, pairs, published, published_with_helper, stand, version, PLATFORM,
+    };
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
@@ -844,7 +919,9 @@ mod tests {
             };
             let ask = |question: &str| {
                 self.asked.borrow_mut().push(question.to_string());
-                self.typed.expect("nobody should have been asked").to_string()
+                self.typed
+                    .expect("nobody should have been asked")
+                    .to_string()
             };
             let remember = |number: u32| self.remembered.set(Some(number));
             ready(&Setting {
@@ -878,9 +955,15 @@ mod tests {
     #[test]
     fn a_yes_downloads_the_helper_for_this_version_and_is_remembered() {
         let github = stand(|base| published_with_helper(base, &["v0.3.0", "v0.4.0"]));
-        let scene = Scene { typed: Some("yes"), ..Scene::new("accepted") };
+        let scene = Scene {
+            typed: Some("yes"),
+            ..Scene::new("accepted")
+        };
 
-        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
+        assert_eq!(
+            scene.ready(&github.source).unwrap(),
+            Ready::Go(scene.helper())
+        );
         // The running version's helper, not the newest one, and nothing else
         // in the folder was touched or left behind.
         assert_eq!(
@@ -913,9 +996,15 @@ mod tests {
         assert_eq!(scene.ready(&github.source).unwrap(), Ready::Declined);
         assert_eq!(scene.remembered.get(), None);
         scene.typed = Some("yes");
-        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
+        assert_eq!(
+            scene.ready(&github.source).unwrap(),
+            Ready::Go(scene.helper())
+        );
         assert_eq!(scene.remembered.get(), Some(NOTICE));
-        assert_eq!(*scene.asked.borrow(), [question(Why::Use), question(Why::Use)]);
+        assert_eq!(
+            *scene.asked.borrow(),
+            [question(Why::Use), question(Why::Use)]
+        );
         assert_eq!(contents(&scene.dir), before);
         scene.done();
     }
@@ -924,10 +1013,17 @@ mod tests {
     fn anything_but_a_yes_downloads_nothing_and_is_not_remembered() {
         for typed in ["", "y", "no", "yes please", "ok"] {
             let github = silent();
-            let scene = Scene { typed: Some(typed), ..Scene::new("declined") };
+            let scene = Scene {
+                typed: Some(typed),
+                ..Scene::new("declined")
+            };
             let before = contents(&scene.dir);
 
-            assert_eq!(scene.ready(&github.source).unwrap(), Ready::Declined, "typed `{typed}`");
+            assert_eq!(
+                scene.ready(&github.source).unwrap(),
+                Ready::Declined,
+                "typed `{typed}`"
+            );
             assert_eq!(contents(&scene.dir), before);
             assert_eq!(scene.remembered.get(), None);
             assert_eq!(scene.asked.borrow().len(), 1);
@@ -938,8 +1034,14 @@ mod tests {
     #[test]
     fn a_yes_is_a_yes_however_it_is_typed() {
         let github = stand(|base| published_with_helper(base, &["v0.3.0"]));
-        let scene = Scene { typed: Some("  YES "), ..Scene::new("shouted") };
-        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
+        let scene = Scene {
+            typed: Some("  YES "),
+            ..Scene::new("shouted")
+        };
+        assert_eq!(
+            scene.ready(&github.source).unwrap(),
+            Ready::Go(scene.helper())
+        );
         scene.done();
     }
 
@@ -949,7 +1051,11 @@ mod tests {
         // script or an agent gets no further than this.
         for (there, agreed) in [(false, 0), (true, 0), (true, NOTICE), (false, NOTICE)] {
             let github = stand(|base| published_with_helper(base, &["v0.3.0"]));
-            let scene = Scene { terminal: false, agreed, ..Scene::new("no-terminal") };
+            let scene = Scene {
+                terminal: false,
+                agreed,
+                ..Scene::new("no-terminal")
+            };
             if there {
                 fs::write(scene.helper(), "swiftbridge-sideload v0.3.0").unwrap();
             }
@@ -970,14 +1076,23 @@ mod tests {
         let github = stand(|base| {
             let mut pages = published_with_helper(base, &["v0.3.0"]);
             // Tampered with after the list of checksums was made.
-            pages.insert(format!("/dl/v0.3.0/{}", PLATFORM.asset(HELPER)), b"something else".to_vec());
+            pages.insert(
+                format!("/dl/v0.3.0/{}", PLATFORM.asset(HELPER)),
+                b"something else".to_vec(),
+            );
             pages
         });
-        let scene = Scene { typed: Some("yes"), ..Scene::new("tampered") };
+        let scene = Scene {
+            typed: Some("yes"),
+            ..Scene::new("tampered")
+        };
         let before = contents(&scene.dir);
 
         let err = scene.ready(&github.source).unwrap_err();
-        assert!(err.to_string().contains("does not match its checksum"), "{err:#}");
+        assert!(
+            err.to_string().contains("does not match its checksum"),
+            "{err:#}"
+        );
         assert_eq!(contents(&scene.dir), before);
         assert!(!scene.helper().exists());
         scene.done();
@@ -995,11 +1110,17 @@ mod tests {
             pages.insert("/dl/v0.3.0/SHA256SUMS".to_string(), sums.into_bytes());
             pages
         });
-        let scene = Scene { typed: Some("yes"), ..Scene::new("wrong-version") };
+        let scene = Scene {
+            typed: Some("yes"),
+            ..Scene::new("wrong-version")
+        };
         let before = contents(&scene.dir);
 
         let err = scene.ready(&github.source).unwrap_err();
-        assert!(format!("{err:#}").contains("did not start, so it was not kept"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("did not start, so it was not kept"),
+            "{err:#}"
+        );
         assert_eq!(contents(&scene.dir), before);
         scene.done();
     }
@@ -1007,11 +1128,17 @@ mod tests {
     #[test]
     fn a_helper_that_is_there_and_agreed_to_is_used_as_it_is() {
         let github = silent();
-        let scene = Scene { agreed: NOTICE, ..Scene::new("present") };
+        let scene = Scene {
+            agreed: NOTICE,
+            ..Scene::new("present")
+        };
         fs::write(scene.helper(), "swiftbridge-sideload v0.3.0").unwrap();
         let before = contents(&scene.dir);
 
-        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
+        assert_eq!(
+            scene.ready(&github.source).unwrap(),
+            Ready::Go(scene.helper())
+        );
         assert_eq!(contents(&scene.dir), before);
         assert!(scene.asked.borrow().is_empty());
         assert_eq!(scene.remembered.get(), None);
@@ -1021,16 +1148,27 @@ mod tests {
     #[test]
     fn a_changed_warning_asks_again_without_downloading_again() {
         let github = silent();
-        let scene = Scene { agreed: NOTICE + 1, typed: Some("yes"), ..Scene::new("changed") };
+        let scene = Scene {
+            agreed: NOTICE + 1,
+            typed: Some("yes"),
+            ..Scene::new("changed")
+        };
         fs::write(scene.helper(), "swiftbridge-sideload v0.3.0").unwrap();
 
-        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
+        assert_eq!(
+            scene.ready(&github.source).unwrap(),
+            Ready::Go(scene.helper())
+        );
         assert_eq!(*scene.asked.borrow(), [question(Why::Changed)]);
         assert_eq!(scene.remembered.get(), Some(NOTICE));
         scene.done();
 
         // And a no to the new text leaves the helper unused.
-        let scene = Scene { agreed: NOTICE + 1, typed: Some("no"), ..Scene::new("changed-no") };
+        let scene = Scene {
+            agreed: NOTICE + 1,
+            typed: Some("no"),
+            ..Scene::new("changed-no")
+        };
         fs::write(scene.helper(), "swiftbridge-sideload v0.3.0").unwrap();
         assert_eq!(scene.ready(&github.source).unwrap(), Ready::Declined);
         assert_eq!(scene.remembered.get(), None);
@@ -1040,25 +1178,47 @@ mod tests {
     #[test]
     fn a_helper_left_at_another_version_is_brought_level() {
         let github = stand(|base| published_with_helper(base, &["v0.2.0", "v0.3.0"]));
-        let scene = Scene { agreed: NOTICE, ..Scene::new("behind") };
+        let scene = Scene {
+            agreed: NOTICE,
+            ..Scene::new("behind")
+        };
         fs::write(scene.helper(), "swiftbridge-sideload v0.2.0").unwrap();
 
-        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
-        assert_eq!(fs::read_to_string(scene.helper()).unwrap(), "swiftbridge-sideload v0.3.0");
+        assert_eq!(
+            scene.ready(&github.source).unwrap(),
+            Ready::Go(scene.helper())
+        );
+        assert_eq!(
+            fs::read_to_string(scene.helper()).unwrap(),
+            "swiftbridge-sideload v0.3.0"
+        );
         // Agreed to before, so not asked again.
         assert!(scene.asked.borrow().is_empty());
         scene.done();
 
         // An older helper must never be given a signing request, even offline.
         let github = silent();
-        let scene = Scene { agreed: NOTICE, version: version("0.8.0"), ..Scene::new("behind-offline") };
+        let scene = Scene {
+            agreed: NOTICE,
+            version: version("0.8.0"),
+            ..Scene::new("behind-offline")
+        };
         fs::write(scene.helper(), "swiftbridge-sideload v0.7.0").unwrap();
         let err = scene.ready(&github.source).unwrap_err();
         assert!(err.to_string().contains("Nothing was signed"));
-        assert_eq!(fs::read_to_string(scene.helper()).unwrap(), "swiftbridge-sideload v0.7.0");
+        assert_eq!(
+            fs::read_to_string(scene.helper()).unwrap(),
+            "swiftbridge-sideload v0.7.0"
+        );
         let github = stand(|base| published_with_helper(base, &["v0.8.0"]));
-        assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(scene.helper()));
-        assert_eq!(fs::read_to_string(scene.helper()).unwrap(), "swiftbridge-sideload v0.8.0");
+        assert_eq!(
+            scene.ready(&github.source).unwrap(),
+            Ready::Go(scene.helper())
+        );
+        assert_eq!(
+            fs::read_to_string(scene.helper()).unwrap(),
+            "swiftbridge-sideload v0.8.0"
+        );
         scene.done();
     }
 
@@ -1066,18 +1226,31 @@ mod tests {
     fn a_version_without_a_helper_says_so() {
         // Published, but before the helper existed.
         let github = stand(|base| published(base, &["v0.3.0"]));
-        let scene = Scene { typed: Some("yes"), ..Scene::new("no-helper") };
+        let scene = Scene {
+            typed: Some("yes"),
+            ..Scene::new("no-helper")
+        };
         let before = contents(&scene.dir);
         let err = scene.ready(&github.source).unwrap_err();
-        assert!(err.to_string().contains("published without the sideload helper"), "{err:#}");
+        assert!(
+            err.to_string()
+                .contains("published without the sideload helper"),
+            "{err:#}"
+        );
         assert_eq!(contents(&scene.dir), before);
         scene.done();
 
         // Not published at all.
         let github = stand(|base| published_with_helper(base, &["v0.4.0"]));
-        let scene = Scene { typed: Some("yes"), ..Scene::new("unpublished") };
+        let scene = Scene {
+            typed: Some("yes"),
+            ..Scene::new("unpublished")
+        };
         let err = scene.ready(&github.source).unwrap_err();
-        assert!(err.to_string().contains("not among the published versions"), "{err:#}");
+        assert!(
+            err.to_string().contains("not among the published versions"),
+            "{err:#}"
+        );
         assert!(!scene.helper().exists());
         scene.done();
     }
@@ -1086,16 +1259,27 @@ mod tests {
     fn a_matching_version_alone_does_not_confirm_signing_support() {
         assert!(parse_protocol("swiftbridge-sideload 0.7.0").is_none());
         assert!(parse_protocol("swiftbridge-sideload signing-v2 0.7.0").is_none());
-        assert_eq!(parse_protocol("swiftbridge-sideload signing-v1 0.7.0\r\n"), Some(version("0.7.0")));
+        assert_eq!(
+            parse_protocol("swiftbridge-sideload signing-v1 0.7.0\r\n"),
+            Some(version("0.7.0"))
+        );
     }
 
     #[test]
     fn a_helper_built_from_source_is_used_and_nothing_is_downloaded() {
         let github = silent();
-        let scene = Scene { typed: Some("yes"), from_source: true, ..Scene::new("local") };
+        let scene = Scene {
+            typed: Some("yes"),
+            from_source: true,
+            ..Scene::new("local")
+        };
         let built = scene.dir.join("built-by-hand.bin");
         fs::write(&built, "my own build").unwrap();
-        let mut scene = Scene { local: Some(built.clone()), installed_reports: Some(version("0.3.0")), ..scene };
+        let mut scene = Scene {
+            local: Some(built.clone()),
+            installed_reports: Some(version("0.3.0")),
+            ..scene
+        };
 
         assert_eq!(scene.ready(&github.source).unwrap(), Ready::Go(built));
         // Building it oneself does not replace hearing what it does.
@@ -1105,10 +1289,16 @@ mod tests {
         scene.agreed = NOTICE;
         scene.installed_reports = None;
         assert!(scene.ready(&github.source).is_err());
-        assert_eq!(fs::read_to_string(scene.local.as_ref().unwrap()).unwrap(), "my own build");
+        assert_eq!(
+            fs::read_to_string(scene.local.as_ref().unwrap()).unwrap(),
+            "my own build"
+        );
         scene.done();
 
-        let scene = Scene { local: Some(PathBuf::from("nowhere.bin")), ..Scene::new("local-missing") };
+        let scene = Scene {
+            local: Some(PathBuf::from("nowhere.bin")),
+            ..Scene::new("local-missing")
+        };
         let err = scene.ready(&github.source).unwrap_err();
         assert!(err.to_string().contains(LOCAL), "{err:#}");
         scene.done();
@@ -1117,7 +1307,10 @@ mod tests {
     #[test]
     fn a_copy_built_from_source_is_pointed_at_the_variable() {
         let github = silent();
-        let scene = Scene { from_source: true, ..Scene::new("from-source") };
+        let scene = Scene {
+            from_source: true,
+            ..Scene::new("from-source")
+        };
         let err = scene.ready(&github.source).unwrap_err();
         assert!(err.to_string().contains("built from source"), "{err:#}");
         assert!(ui::plain(&err).contains(LOCAL));
@@ -1130,7 +1323,11 @@ mod tests {
         let dir = installed("install-remove");
         let helper = dir.join("swiftbridge-sideload.bin");
         fs::write(&helper, "the helper").unwrap();
-        fs::write(dir.join("swiftbridge-sideload.bin.old-7"), "left by an update").unwrap();
+        fs::write(
+            dir.join("swiftbridge-sideload.bin.old-7"),
+            "left by an update",
+        )
+        .unwrap();
         let cleared_with = RefCell::new(None);
         let forgotten = Cell::new(false);
 
@@ -1147,12 +1344,22 @@ mod tests {
             },
             &|| forgotten.set(true),
         );
-        assert_eq!(removed, Removed { helper: true, secrets: Secrets::Cleared });
+        assert_eq!(
+            removed,
+            Removed {
+                helper: true,
+                secrets: Secrets::Cleared
+            }
+        );
         assert_eq!(*cleared_with.borrow(), Some(helper));
         assert!(forgotten.get());
         assert_eq!(
             contents(&dir),
-            pairs(&[("sb.bin", "sb old"), ("settings.json", "mine"), ("swiftbridge.bin", "swiftbridge old")])
+            pairs(&[
+                ("sb.bin", "sb old"),
+                ("settings.json", "mine"),
+                ("swiftbridge.bin", "swiftbridge old")
+            ])
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1171,7 +1378,13 @@ mod tests {
             &|_| panic!("nothing was to be cleared"),
             &|| forgotten.set(true),
         );
-        assert_eq!(removed, Removed { helper: true, secrets: Secrets::Kept });
+        assert_eq!(
+            removed,
+            Removed {
+                helper: true,
+                secrets: Secrets::Kept
+            }
+        );
         assert!(forgotten.get());
         assert!(!dir.join("swiftbridge-sideload.bin").exists());
         let _ = fs::remove_dir_all(dir);
@@ -1191,7 +1404,13 @@ mod tests {
             &|_| panic!("there is nothing to clear with"),
             &|| forgotten.set(true),
         );
-        assert_eq!(removed, Removed { helper: false, secrets: Secrets::NoHelper });
+        assert_eq!(
+            removed,
+            Removed {
+                helper: false,
+                secrets: Secrets::NoHelper
+            }
+        );
         assert!(forgotten.get());
         assert_eq!(contents(&dir), before);
         let _ = fs::remove_dir_all(dir);
@@ -1203,8 +1422,21 @@ mod tests {
         let built = dir.join("built-by-hand.bin");
         fs::write(&built, "my own build").unwrap();
 
-        let removed = remove_in(&dir, "swiftbridge-sideload.bin", Some(&built), &|| true, &|_| true, &|| {});
-        assert_eq!(removed, Removed { helper: false, secrets: Secrets::Cleared });
+        let removed = remove_in(
+            &dir,
+            "swiftbridge-sideload.bin",
+            Some(&built),
+            &|| true,
+            &|_| true,
+            &|| {},
+        );
+        assert_eq!(
+            removed,
+            Removed {
+                helper: false,
+                secrets: Secrets::Cleared
+            }
+        );
         assert!(built.is_file());
         let _ = fs::remove_dir_all(dir);
     }
@@ -1213,15 +1445,25 @@ mod tests {
     fn the_newest_ipa_a_build_brought_back_is_taken() {
         let dir = installed("install-ipa");
         let builds = dir.join(".swiftbridge").join("builds");
-        for (number, files) in [("7", vec!["Demo.ipa", "screenshot.png"]), ("12", vec!["Demo.ipa"]), ("31", vec!["screenshot.png"])] {
+        for (number, files) in [
+            ("7", vec!["Demo.ipa", "screenshot.png"]),
+            ("12", vec!["Demo.ipa"]),
+            ("31", vec!["screenshot.png"]),
+        ] {
             fs::create_dir_all(builds.join(number)).unwrap();
             for file in files {
                 fs::write(builds.join(number).join(file), number).unwrap();
             }
         }
         // Build 31 is newer but made no .ipa; 12 comes after 7 as a number.
-        assert_eq!(newest_ipa(&dir), Some((12, builds.join("12").join("Demo.ipa"))));
-        assert_eq!(pick_ipa(&dir, None).unwrap(), builds.join("12").join("Demo.ipa"));
+        assert_eq!(
+            newest_ipa(&dir),
+            Some((12, builds.join("12").join("Demo.ipa")))
+        );
+        assert_eq!(
+            pick_ipa(&dir, None).unwrap(),
+            builds.join("12").join("Demo.ipa")
+        );
 
         // A file that is named is the one that is taken.
         let named = builds.join("7").join("Demo.ipa");
@@ -1249,12 +1491,21 @@ mod tests {
         assert_eq!(*Signing::Automatic.agreement(&mut memory), 0);
         assert_eq!(memory.developer_notice, NOTICE);
         let text = notice(Signing::Manual, Why::Download, "https://example.test").join("\n");
-        for needed in [".p12", ".mobileprovision", "Credential Manager", "LGPL 2.1", "on this PC"] {
+        for needed in [
+            ".p12",
+            ".mobileprovision",
+            "Credential Manager",
+            "LGPL 2.1",
+            "on this PC",
+        ] {
             assert!(text.contains(needed));
         }
         assert!(!text.contains("example.test"));
         assert!(!text.contains("asks for your Apple ID"));
-        assert!(text.lines().all(|line| line.chars().count() <= 76), "{text}");
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 76),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1267,15 +1518,32 @@ mod tests {
             verbose: false,
             remove: false,
         };
-        let command = |method| helper_command(Path::new("helper"), Path::new("My App.ipa"), method, &args);
+        let command =
+            |method| helper_command(Path::new("helper"), Path::new("My App.ipa"), method, &args);
         assert!(command(Signing::Manual).get_args().eq([
-            "install", "My App.ipa", "--manual", "--udid", "phone",
+            "install",
+            "My App.ipa",
+            "--manual",
+            "--udid",
+            "phone",
         ]));
         assert!(command(Signing::Automatic).get_args().eq([
-            "install", "My App.ipa", "--automatic", "--udid", "phone", "--anisette", "server",
+            "install",
+            "My App.ipa",
+            "--automatic",
+            "--udid",
+            "phone",
+            "--anisette",
+            "server",
         ]));
         assert!(command(Signing::Personal).get_args().eq([
-            "install", "My App.ipa", "--personal", "--udid", "phone", "--anisette", "server",
+            "install",
+            "My App.ipa",
+            "--personal",
+            "--udid",
+            "phone",
+            "--anisette",
+            "server",
         ]));
     }
 
@@ -1305,10 +1573,16 @@ mod tests {
             "--remove",
             "SwiftBridge does not see them",
         ] {
-            assert!(text.contains(needed), "the warnings no longer mention `{needed}`");
+            assert!(
+                text.contains(needed),
+                "the warnings no longer mention `{needed}`"
+            );
         }
         // Narrow enough for the narrowest terminal the menu draws in.
-        assert!(text.lines().all(|line| line.chars().count() <= 76), "{text}");
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 76),
+            "{text}"
+        );
         assert!(question(Why::Download).contains("download"));
     }
 
@@ -1324,7 +1598,10 @@ mod tests {
         let agreed_to = (NOTICE, update::sha256(text.as_bytes()));
         assert_eq!(
             agreed_to,
-            (3, "124a33fd9b0e2efb0a2b1eebeb311e57651b624f599df565fec63a21310a8904".to_string()),
+            (
+                3,
+                "124a33fd9b0e2efb0a2b1eebeb311e57651b624f599df565fec63a21310a8904".to_string()
+            ),
             "the warning text changed: raise NOTICE, then put the new pair here"
         );
     }

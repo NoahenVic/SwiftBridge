@@ -7,7 +7,7 @@ scheme = "__APP_NAME__"
 
 [build]
 # GitHub Actions runner label. Use your own label for a self-hosted Mac.
-runner = "macos-latest"
-# Simulator to launch on, for example "iPhone 16 Pro".
+runner = "xcode-27"
+# Simulator to launch on, for example "iPhone 18 Pro" or "iPhone Duo".
 # Leave empty to use the newest iPhone available on the runner.
 device = ""

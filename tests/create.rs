@@ -6,7 +6,8 @@ use std::process::Command;
 
 /// A folder of this test's own, empty at the start.
 fn workspace(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("swiftbridge-create-{name}-{}", std::process::id()));
+    let folder =
+        std::env::temp_dir().join(format!("swiftbridge-create-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
     folder
@@ -31,6 +32,58 @@ fn create(folder: &Path, args: &[&str]) -> (bool, String) {
         String::from_utf8_lossy(&output.stderr)
     );
     (output.status.success(), printed)
+}
+
+#[test]
+fn resume_without_an_active_session_cannot_start_a_new_one() {
+    let folder = workspace("resume");
+    let (ok, log) = create(&folder, &["Demo"]);
+    assert!(ok, "{log}");
+    let app = folder.join("Demo");
+    let output = Command::new(env!("CARGO_BIN_EXE_sb"))
+        .args(["sim", "--resume"])
+        .current_dir(&app)
+        .env("SWIFTBRIDGE_HOME", folder.join("unused"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(message.contains("No active simulator"), "{message}");
+    assert!(!folder.join("unused").exists());
+    assert!(!app.join(".github/workflows/swiftbridge-sim.yml").exists());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn requesting_both_displays_on_an_ipad_stops_before_github() {
+    let folder = workspace("duo");
+    let (ok, log) = create(&folder, &["Demo"]);
+    assert!(ok, "{log}");
+    let app = folder.join("Demo");
+    let out = Command::new(env!("CARGO_BIN_EXE_sb"))
+        .args([
+            "build",
+            "--device",
+            "iPad Pro 13-inch (M5)",
+            "--both-displays",
+        ])
+        .current_dir(&app)
+        .env("SWIFTBRIDGE_HOME", folder.join("home"))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("iPhone Duo"),
+        "{out:?}"
+    );
+    assert!(!app.join(".github/swiftbridge/sim_screen.swift").exists());
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
@@ -87,7 +140,10 @@ fn a_template_that_does_not_exist_is_refused() {
     let folder = workspace("unknown");
     let (succeeded, printed) = create(&folder, &["Plain", "--template", "flutter"]);
     assert!(!succeeded, "{printed}");
-    assert!(printed.contains("swiftui") && printed.contains("demo"), "{printed}");
+    assert!(
+        printed.contains("swiftui") && printed.contains("demo"),
+        "{printed}"
+    );
     assert!(!folder.join("Plain").exists());
 
     let _ = fs::remove_dir_all(&folder);

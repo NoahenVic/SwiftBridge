@@ -15,8 +15,10 @@ pub struct App {
 
 impl App {
     pub fn unpack(ipa: &Path) -> Result<Self, String> {
-        let scratch = tempfile::tempdir().map_err(|e| format!("cannot make a temporary folder: {e}"))?;
-        let path = extract(ipa, scratch.path()).map_err(|e| format!("cannot unpack the .ipa: {e}"))?;
+        let scratch =
+            tempfile::tempdir().map_err(|e| format!("cannot make a temporary folder: {e}"))?;
+        let path =
+            extract(ipa, scratch.path()).map_err(|e| format!("cannot unpack the .ipa: {e}"))?;
         let id = check_bundle(&path)?;
         Ok(Self { scratch, path, id })
     }
@@ -25,6 +27,23 @@ impl App {
         ["PlugIns", "Extensions", "Watch", "AppClips"]
             .iter()
             .any(|folder| self.path.join(folder).exists())
+    }
+
+    // Only the unpacked scratch copy changes. Keep extension IDs aligned
+    // with the main ID when removing an existing automatic signing suffix.
+    pub fn prepare_for_automatic(&self, base: &str) -> Result<(), String> {
+        if base == self.id {
+            return Ok(());
+        }
+        let mut app = isideload::sideload::application::Application::new(self.path.clone())
+            .map_err(|e| format!("cannot read the app for automatic signing: {e}"))?;
+        app.update_bundle_id(&self.id, base)
+            .map_err(|e| e.to_string())?;
+        app.bundle.write_info().map_err(|e| e.to_string())?;
+        for extension in app.bundle.app_extensions() {
+            extension.write_info().map_err(|e| e.to_string())?;
+        }
+        check_installed_id(&self.path, base)
     }
 
     pub fn profile_expiry(&self) -> Option<plist::Date> {
@@ -53,7 +72,9 @@ impl App {
                 if !kind.is_file() {
                     return Err(io::Error::other("unexpected link in the signed app"));
                 }
-                let relative = path.strip_prefix(self.scratch.path()).map_err(io::Error::other)?;
+                let relative = path
+                    .strip_prefix(self.scratch.path())
+                    .map_err(io::Error::other)?;
                 let name = format!("Payload/{}", relative.to_string_lossy().replace('\\', "/"));
                 let binary = executable.is_some_and(|exe| entry.file_name() == exe)
                     || path.extension().is_some_and(|ext| ext == "dylib");
@@ -96,7 +117,9 @@ fn extract(ipa: &Path, root: &Path) -> io::Result<PathBuf> {
             || name.contains(['\\', ':'])
             || name.split('/').any(|s| s.ends_with(['.', ' ']))
         {
-            return Err(io::Error::other("the archive contains a link or unsafe path"));
+            return Err(io::Error::other(
+                "the archive contains a link or unsafe path",
+            ));
         }
         let Some(payload) = name.strip_prefix("Payload/") else {
             continue;
@@ -131,7 +154,8 @@ fn extract(ipa: &Path, root: &Path) -> io::Result<PathBuf> {
 // The signer uses CFBundleExecutable as a file name when writing the new
 // signature. Check nested bundles too, before either signer touches them.
 fn check_bundle(path: &Path) -> Result<String, String> {
-    let bundle = Bundle::open(path).map_err(|e| format!("cannot read the app's Info.plist: {e}"))?;
+    let bundle =
+        Bundle::open(path).map_err(|e| format!("cannot read the app's Info.plist: {e}"))?;
     let id = bundle.bundle_identifier().map_err(|e| e.to_string())?;
     if id.is_empty()
         || !id
@@ -141,7 +165,10 @@ fn check_bundle(path: &Path) -> Result<String, String> {
         return Err("invalid bundle identifier in Info.plist".into());
     }
     let exe = bundle.executable_name().map_err(|e| e.to_string())?;
-    if exe.contains(['/', '\\', ':', '\0']) || exe.ends_with(['.', ' ']) || !path.join(exe).is_file() {
+    if exe.contains(['/', '\\', ':', '\0'])
+        || exe.ends_with(['.', ' '])
+        || !path.join(exe).is_file()
+    {
         return Err(format!("invalid or missing executable for {id}"));
     }
     for folder in ["Frameworks", "PlugIns", "Extensions"] {

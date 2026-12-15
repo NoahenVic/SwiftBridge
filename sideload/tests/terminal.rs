@@ -9,7 +9,10 @@ fn advertises_the_signing_protocol_without_a_terminal_or_phone() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        format!("swiftbridge-sideload signing-v1 {}", env!("CARGO_PKG_VERSION"))
+        format!(
+            "swiftbridge-sideload signing-v1 {}",
+            env!("CARGO_PKG_VERSION")
+        )
     );
 }
 

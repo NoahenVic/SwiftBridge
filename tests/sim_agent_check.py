@@ -6,18 +6,547 @@ describing its screen is waited for.
 
 Prints "ok" when everything holds. `cargo test` runs it (tests/agent.rs).
 """
+import base64
 import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 # The agent is loaded from the templates folder, which is to stay as it is.
 sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
 
 spec = importlib.util.spec_from_file_location("sim_agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(agent)
+with patch.dict(os.environ, SIM_INSTALL_CMD_S="0", SIM_LAUNCH_CMD_S="13", SIM_WINDOW_PREP_MS="975",
+                SIM_PRODUCT_S="1", SIM_BOOT_CHECK_S="2", SIM_DEVICE_CHECK_MS="43",
+                SIM_WINDOW_WAIT_S="0", SIM_APP_SCRIPT_S="16", SIM_DISPLAY_PREP_MS="127",
+                SIM_TUNNEL_S="unknown"):
+    spec.loader.exec_module(agent)
+assert agent.STARTUP["install_cmd_s"] == 0 and agent.STARTUP["launch_cmd_s"] == 13
+assert agent.STARTUP["window_prep_ms"] == 975 and "tunnel_s" not in agent.STARTUP
+assert agent.STARTUP["display_prep_ms"] == 127
+assert [agent.STARTUP[k] for k in ("product_s", "boot_check_s", "device_check_ms",
+                                  "window_wait_s", "app_script_s")] == [1, 2, 43, 0, 16]
+
+
+def check_window_origin():
+    window = agent.Window()
+    result = Mock(returncode=0, stdout="37 -120 81 456 972 1600 1200")
+    with patch.object(agent.subprocess, "run", return_value=result):
+        window.native = False
+        assert window.find() == (37, 0, 81, 336, 972)
+        window.native = True
+        assert window.look() == (37, -120, 81, 456, 972)
+    with patch.object(window, "send") as send:
+        window.mouse("move", .5, .5)
+        initial = send.call_args
+        window.read_frame(io.BytesIO(b"-120 81 456 972 0\n"))
+        window.mouse("move", .5, .5)
+        assert initial == send.call_args
+
+
+check_window_origin()
+
+
+def check_typing():
+    window = agent.Window()
+    strings = ["café", "België", "naïef", "👋🏽", "Ça va? Azerty! €@# ~", "e\u0301", "👩‍💻"]
+    with patch.object(agent, "SIM_UDID", "test-device"), patch.object(agent.time, "sleep"), \
+            patch.object(window, "send") as send, patch.object(agent.subprocess, "run") as run:
+        for text in strings:
+            data = text.encode("utf-8")
+            run.side_effect = [Mock(returncode=0, stdout=b""), Mock(returncode=0, stdout=data)]
+            window.live("t " + base64.b64encode(data).decode())
+            copied, read = run.call_args_list
+            assert copied.args[0] == ["xcrun", "simctl", "pbcopy", "test-device"]
+            assert copied.kwargs["input"] == data and copied.kwargs["capture_output"]
+            assert read.args[0] == ["xcrun", "simctl", "pbpaste", "test-device"]
+            send.assert_called_once_with("chord 9 cmd")
+            run.reset_mock()
+            send.reset_mock()
+        # A successful command can still leave the previous text on the
+        # device. Never paste until it matches, always return the Mac board.
+        data = strings[1].encode()
+        for synced in (True, False):
+            stale = Mock(returncode=0, stdout=b"old")
+            run.side_effect = [stale, stale, stale, Mock(returncode=0, stdout=data) if synced else stale, stale]
+            try:
+                window.type(strings[1])
+                assert synced
+            except RuntimeError as err:
+                assert not synced and strings[1] not in str(err)
+            calls = [call.args[0] for call in send.call_args_list]
+            assert calls[0] == "clip " + base64.b64encode(data).decode() and calls[-1] == "unclip"
+            assert ("chord 9 cmd" in calls) == synced
+            send.reset_mock()
+        window.type("aZ@!\r\n\t\b")
+        window.live("k 123 shift")
+        assert [c.args[0] for c in send.call_args_list] == [
+            "text YVpAIQ==", "key 36", "key 48", "key 51", "key 123 shift"]
+        send.reset_mock()
+        for invalid in ("", "a" * 201, "private\x00", "private\ud800", None):
+            try:
+                window.type(invalid)
+                raise AssertionError("invalid input accepted")
+            except ValueError as err:
+                assert "private" not in str(err)
+        send.assert_not_called()
+    driver = agent.WebDriver()
+    with patch.object(driver, "post") as post:
+        driver.type(strings[3])
+        post.assert_called_once_with("/wda/keys", {"value": list(strings[3])})
+
+    # Neither HTTP nor live failures may echo typed content in logs or replies.
+    handler = Mock(path="/type", wfile=io.BytesIO())
+    handler.act.side_effect = lambda path, body: agent.Handler.act(handler, path, body)
+    handler.upgrade.return_value = handler.allowed.return_value = True
+    payload = json.dumps({"text": "private"}).encode()
+    handler.rfile = io.BytesIO(payload)
+    handler.headers = {"Content-Length": str(len(payload))}
+    messages = ["t " + base64.b64encode(b"private").decode(), "t YQ=="]
+    with patch.object(agent, "DEVICE", window), patch.object(agent, "log") as log, \
+            patch.object(window, "send", side_effect=[RuntimeError("private"), RuntimeError("private"), None]), \
+            patch.object(agent, "read_websocket", return_value=messages):
+        agent.Handler.do_POST(handler)
+        assert handler.reply.call_args.args[0] == 502 and "private" not in str(handler.reply.call_args)
+        agent.Handler.take_input(handler)
+        assert handler.wfile.getvalue() == agent.websocket_frame(1, b"refused") + agent.websocket_frame(1, b"typed")
+        assert "private" not in str(log.call_args_list) and messages[0] not in str(log.call_args_list)
+
+
+check_typing()
+
+
+def check_interruption():
+    window = agent.Window()
+    old, new = object(), object()
+    with patch.object(window, "mouse") as mouse:
+        window.live("d 0.1 0.2", old)
+        window.live("m 0.3 0.4", old)
+        window.live("d 0.5 0.6", new)
+        window.lift(old)
+        window.live("u 0.1 0.2", old)
+        window.live("m 0.3 0.4", old)
+        window.live("u 0.7 0.8", new)
+        window.lift(new)
+        assert [c.args for c in mouse.call_args_list] == [
+            ("down", .1, .2), ("move", .3, .4), ("up", .3, .4), ("down", .5, .6), ("up", .7, .8)]
+        handler = Mock(wfile=io.BytesIO())
+        with patch.object(agent, "DEVICE", window), \
+                patch.object(agent, "read_websocket", return_value=["ping", "d 0.2 0.5"]):
+            agent.Handler.take_input(handler)
+        assert handler.wfile.getvalue() == agent.websocket_frame(1, b"pong")
+        mouse.assert_called_with("up", .2, .5)
+        assert window.touch is None
+
+    # A timed-out helper may already have applied the command. Do not retry.
+    helper = window.input = Mock()
+    helper.poll.return_value = None
+    helper.stdout.fileno.return_value = 7
+    with patch.object(agent.select, "select", return_value=([], [], [])):
+        try:
+            window.send("key 51")
+            assert False, "stuck helper didn't time out"
+        except RuntimeError as error:
+            assert "did not answer" in str(error)
+    helper.kill.assert_called_once()
+    helper.stdin.write.assert_called_once_with("key 51\n")
+    helper.stdout.readline.assert_not_called()
+    for data in (b"\x81", b"\x81\xfe\x01", b"\x81\xff\x00", b"\x81\x81", b"\x81\x84abcdhi"):
+        assert list(agent.read_websocket(io.BytesIO(data))) == []
+    frames = agent.Frames()
+    frames.put(b"stale")
+    frames.produced -= 60
+    assert frames.after(0, 0) is None
+    assert frames.wanted.is_set()
+    frames.put(b"new")
+    assert frames.after(0, 0)[2] == b"new"
+    assert not frames.wanted.is_set(), "a one-off picture must let screenshot capture sleep"
+    assert frames.after(2, 0) is None and frames.wanted.is_set()
+    frames.put(b"third")
+    assert frames.after(2, 0)[2] == b"third"
+    assert frames.wanted.is_set(), "a continuing JPEG viewer should prefetch one frame"
+    frames.put(b"fourth")
+    assert not frames.wanted.is_set(), "prefetch must be bounded"
+
+
+check_interruption()
+
+
+def check_requested_pictures():
+    # MCP has already seen frame one. It deliberately skips the capture
+    # that could have been in flight when it requested a fresh picture.
+    frames = agent.Frames()
+    frames.put(b"old")
+    received = []
+    reader = agent.threading.Thread(target=lambda: received.append(frames.after(2, 4)), daemon=True)
+    reader.start()
+    assert frames.wanted.wait(2)
+    frames.put(b"in flight")
+    assert frames.wanted.wait(2), "an outstanding request went to sleep until the HTTP timeout"
+    frames.put(b"current")
+    reader.join(2)
+    assert received == [(3, "image/jpeg", b"current")]
+    assert not frames.wanted.is_set(), "a one-off MCP request kept capture alive"
+
+    # Two viewers can share the next capture, including after a long pause.
+    frames.produced -= 60
+    received.clear()
+    readers = [agent.threading.Thread(target=lambda: received.append(frames.after(0, 4)), daemon=True)
+               for _ in range(2)]
+    for reader in readers:
+        reader.start()
+    assert frames.wanted.wait(2)
+    frames.put(b"shared")
+    for reader in readers:
+        reader.join(2)
+    assert received == [(4, "image/jpeg", b"shared")] * 2
+    assert not frames.wanted.is_set()
+
+    # Only skip a repeat if this viewer already has that exact picture.
+    # MCP, a returning tab and a viewer lagging behind a change all need it.
+    frames.put(b"shared")
+    assert frames.after(4, 0, changes_only=True) == (5, "image/jpeg", None)
+    assert not frames.wanted.is_set(), "a duplicate prefetched a stale picture before the next input"
+    assert frames.after(4, 0) == (5, "image/jpeg", b"shared")
+    assert frames.after(0, 0, changes_only=True)[2] == b"shared"
+    frames.put(b"different")
+    frames.put(b"different")
+    assert frames.after(5, 0, changes_only=True)[2] == b"different"
+    assert frames.wanted.is_set(), "a changing screen should still prefetch"
+    assert frames.after(6, 0, changes_only=True)[2] is None
+    frames.put(b"different", "image/png")
+    assert frames.after(7, 0, changes_only=True) == (8, "image/png", b"different")
+
+
+check_requested_pictures()
+
+# A slow socket must jump to a complete group, even during rotation. A
+# second socket that kept up must see every dependent frame in order.
+key = b"\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x65\x88"
+delta = b"\x00\x00\x01\x41\x01"
+video = agent.Video()
+video.publish(delta)
+assert video.after(0, 0) is None
+video.publish(key)
+first, settings, message = video.after(0, 0)
+assert settings[1] == "avc1.42001f" and message[0] == 1 and message[9:] == key
+video.publish(delta)
+second, same, message = video.after(first, 0)
+assert same == settings and message[0] == 0 and message[9:] == delta
+assert video.after(second, 0) is None
+for _ in range(300):
+    video.publish(delta)
+assert len(video.group) <= agent.MAX_GROUP
+video.publish(key)
+video.publish(delta)
+recent, same, message = video.after(first, 0)
+assert same == settings and recent > second + 1 and message[0] == 1
+assert video.after(0, 0)[0] == recent
+assert video.after(recent, 0)[2][9:] == delta
+
+# Block a socket while the encoder gets more than a full queue ahead,
+# then rotate. The same socket must resume at the newest keyframe and
+# announce the new decoder even if the H.264 profile hasn't changed.
+def check_slow_socket():
+    video = agent.Video()
+    video.publish(key)
+    packets = []
+
+    def write(packet):
+        packets.append(packet)
+        if len(packets) == 2:
+            for _ in range(10):
+                video.publish(key)
+                for _ in range(29):
+                    video.publish(delta)
+            video.publish(key + b"recent")
+        elif len(packets) == 4:
+            video.restart()
+            video.publish(key + b"rotated")
+        elif len(packets) == 6:
+            raise BrokenPipeError
+
+    with tempfile.TemporaryDirectory() as work, patch.object(agent, "VIDEO", video), \
+            patch.object(agent, "STOP_FILE", os.path.join(work, "stop")):
+        handler = Mock()
+        handler.upgrade.return_value = True
+        handler.wfile.write.side_effect = write
+        agent.Handler.stream_video(handler)
+    assert [packet[0] for packet in packets] == [0x81, 0x82, 0x81, 0x82, 0x81, 0x82]
+    assert json.loads(packets[2][2:])["first"] == 302
+    assert packets[3].endswith(key + b"recent") and packets[5].endswith(key + b"rotated")
+
+
+check_slow_socket()
+
+
+def check_resize_gap():
+    video = agent.Video()
+    video.publish(key)
+    video.publish(delta)
+    newest = video.latest_us
+    packets = []
+
+    def write(packet):
+        packets.append(packet)
+        if len(packets) == 3:
+            video.restart(resizing=True)
+        if packet[0] == 0x89:
+            video.publish(key + b"turned")
+        if len(packets) == 6:
+            raise BrokenPipeError
+
+    original = video.after
+    with patch.object(agent, "VIDEO", video), \
+            patch.object(video, "after", side_effect=lambda n, _: original(n, 0)), \
+            patch.object(agent.os.path, "exists", return_value=False):
+        handler = Mock()
+        handler.wfile.write.side_effect = write
+        agent.Handler.stream_video(handler)
+    assert [packet[0] for packet in packets] == [0x81, 0x82, 0x82, 0x89, 0x81, 0x82]
+    assert json.loads(packets[0][2:])["through_us"] == newest
+    assert packets[-1].endswith(key + b"turned")
+
+
+check_resize_gap()
+
+
+def check_first_picture():
+    window = agent.Window()
+    window.native, window.id = True, 44
+    with patch.object(agent, "STARTUP", {}), patch.object(agent, "VIDEO", agent.Video()), \
+            patch.object(agent, "FRAMES") as pictures, patch.object(agent, "log") as log, \
+            patch.object(agent.os.path, "exists", return_value=False):
+        # A normal cold start should pay for at most one extra capture.
+        with patch.object(agent.VIDEO.changed, "wait_for", return_value=False) as wait:
+            pictures.after.return_value = (1, "image/jpeg", b"\xff\xd8\xfftest\xff\xd9")
+            window.first_picture()
+            assert wait.call_args.kwargs["timeout"] == 3
+            pictures.after.assert_called_once_with(0, 16)
+            log.assert_called_once_with("window picture is ready")
+            assert agent.STARTUP["first_jpeg_ms"] >= 0
+            log.reset_mock()
+            for frame in [None, (1, "image/jpeg", b"\xff\xd8\xffcut short"), (1, "image/png", b"stuff")]:
+                pictures.after.return_value = frame
+                window.first_picture()
+                log.assert_not_called()
+        # A real keyframe can still follow the initial JPEG. Starting
+        # with video available should skip the extra capture entirely.
+        agent.VIDEO.publish(key)
+        assert agent.STARTUP["first_video_ms"] >= agent.STARTUP["first_jpeg_ms"]
+        pictures.after.reset_mock()
+        window.first_picture()
+        pictures.after.assert_not_called()
+    for native, settle, expected in [(True, False, True), (True, True, False), (False, False, False)]:
+        window.native = native
+        with patch.object(agent, "SESSION_ENDS_FILE", "session.ends"), patch.object(agent, "SETTLE", settle), \
+                patch.object(window, "start_input"), patch.object(agent.threading, "Thread") as thread:
+            window.run()
+            targets = [call.kwargs["target"] for call in thread.call_args_list]
+            assert (window.first_picture in targets) == expected
+
+
+check_first_picture()
+
+
+def check_fast_start():
+    window = agent.Window()
+    window.native, window.id = True, 44
+    with patch.dict(os.environ, SIM_FAST="true"), patch.object(agent, "STARTUP", {}), \
+            patch.object(agent, "VIDEO", agent.Video()), patch.object(agent, "FRAMES") as pictures, \
+            patch.object(agent.os.path, "exists", return_value=False), patch.object(agent, "log") as log, \
+            patch.object(agent.VIDEO.changed, "wait_for", return_value=False):
+        pictures.after.side_effect = [None, (1, "image/jpeg", b"\xff\xd8\xffcut"),
+                                      (2, "image/jpeg", b"\xff\xd8\xfftest\xff\xd9")]
+        window.first_picture()
+        assert [c.args for c in pictures.after.call_args_list] == [(0, 13), (0, 13), (1, 13)]
+        log.assert_called_once_with("window picture is ready")
+        # A first JPEG must also pass the existing black-screen check.
+        agent.STARTUP.clear()
+        with patch.object(agent.subprocess, "run", return_value=Mock(returncode=1)) as run:
+            try:
+                window.picture("frame.jpg")
+                raise AssertionError("an unlit initial screenshot was accepted")
+            except RuntimeError as error:
+                assert "black" in str(error)
+            assert run.call_args.args[0] == [agent.HELPER, "lit", "frame.jpg"]
+
+    # Advance a simulated clock without opening a stream or starting any tools.
+    for fast, native_at, encoder_at, stopped, requested in [
+            (True, 4, None, None, False), (True, 20, None, None, True),
+            (True, None, 0, 12, False), (True, None, 19, 19, True),
+            (True, None, None, 45, True), (False, None, 0, 45, False)]:
+        elapsed = 0
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            return native_at is not None and elapsed >= native_at
+
+        def available(_):
+            if encoder_at is not None and elapsed >= encoder_at:
+                return "ffmpeg"
+
+        ready, helper = Mock(), Mock()
+        ready.wait.side_effect = wait
+        ready.is_set.return_value = False
+        helper.poll.return_value = None
+        with patch.dict(os.environ, SIM_FAST=str(fast).lower()), patch.object(agent, "STARTUP", {}), \
+                patch.object(agent, "VIDEO", agent.Video()), \
+                patch.object(agent, "request_ffmpeg") as request, patch.object(agent.shutil, "which", available), \
+                patch.object(agent.time, "monotonic", lambda: elapsed), patch.object(agent, "log"):
+            window.watch_first_video(helper, ready)
+            assert request.call_count == int(requested)
+            assert helper.kill.call_count == int(stopped is not None)
+            if stopped is not None:
+                assert elapsed == stopped, (stopped, elapsed)
+
+    # A delta and a zero-size window update cannot disarm the first-frame
+    # timeout. The first independently decodable packet can.
+    for packets in ([b"", delta], [b"", delta, key]):
+        data = b"".join(f"0 0 456 972 {len(packet)}\n".encode() + packet for packet in packets)
+        with patch.object(agent, "STARTUP", {}), patch.object(agent, "VIDEO", agent.Video()), \
+                patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
+                patch.object(agent, "log"):
+            start.return_value.__enter__.return_value.stdout = io.BytesIO(data)
+            try:
+                window.stream()
+            except RuntimeError as error:
+                assert "helper exited" in str(error)
+            assert (agent.STARTUP.get("video_source") == "native") == (key in packets)
+
+
+check_fast_start()
+
+for model in ["iPad Pro 13-inch (M5)", "iPad mini (A17 Pro)", "iPhone Duo"]:
+    assert agent.window_profile(model, 3) == (30, 896)
+    assert agent.window_profile(model, 5) == (45, 1152)
+assert agent.window_profile("iPhone 17 Pro", 3) == (60, None)
+
+with patch.object(agent, "LOW_BANDWIDTH", True):
+    for model, native, expected in [("iPhone 17 Pro", "false", False), ("iPhone", "true", True),
+                                    ("iPhone Duo", "false", True), ("iPad", "true", True)]:
+        with patch.dict(os.environ, SIM_NAME=model, SIM_NATIVE=native):
+            small = agent.Window()
+        assert small.native == expected
+        assert small.edge == 720 and small.capture["rate"] == 30
+        small.width, small.height = 1100, 800
+        with patch.object(small, "send") as send:
+            small.mouse("down", 1, 1)
+            send.assert_called_once_with("down 1099.0 799.0")
+    points = agent.WebDriver()
+    points.width, points.height = 420, 900
+    assert points.video_size() == (336, 720)
+    with patch.object(agent, "DEVICE", points), patch.object(points, "tune"), \
+            patch.object(agent, "wait_for_ffmpeg"), \
+            patch.object(agent.subprocess, "Popen", side_effect=KeyboardInterrupt) as start:
+        try:
+            agent.encode_pictures()
+        except KeyboardInterrupt:
+            pass
+        command = start.call_args.args[0]
+        assert command[command.index("-maxrate") + 1] == "850k"
+        assert command[command.index("-vf") + 1].startswith("scale=336:720:")
+    with patch.object(small, "look", return_value=(7, 250, 216, 1100, 800)), \
+            patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
+            patch.object(agent, "publish_stream"):
+        small.record()
+        args = start.call_args.args[0]
+        assert "avfoundation" in args and "-maxrate" not in args
+        assert "scale=720:522" in args[args.index("-vf") + 1]
+
+with tempfile.TemporaryDirectory() as work, \
+        patch.dict(os.environ, SIM_NAME="iPhone 18 Pro", SIM_NATIVE="true", RUNNER_TEMP=work):
+    phone = agent.Window()
+    assert phone.native and phone.edge is None and phone.capture["rate"] == 60
+    with patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Timer"), \
+            patch.object(phone, "read_frame", side_effect=[True, EOFError]), \
+            patch.object(agent, "VIDEO"), patch.object(agent.shutil, "which", side_effect=[None, "ffmpeg"]), \
+            patch.object(agent.time, "sleep"), patch.object(phone, "record", side_effect=KeyboardInterrupt):
+        try:
+            phone.record_forever()
+        except KeyboardInterrupt:
+            pass
+        assert start.call_args.args[0] == [agent.HELPER, "stream", "0", "60", "4096", "--timings"]
+        assert not phone.native and (Path(work) / "ffmpeg.request").exists()
+        phone.record.assert_called_once()
+
+# AVFoundation's timestamps make a bitrate cap produce grey pictures.
+# Check the actual command, including the fallback used on a busy iPad.
+for model, rate in [("iPhone 17 Pro", "60"), ("iPad", "30"), ("iPhone Duo", "30")]:
+    with patch.dict(os.environ, SIM_NAME=model), patch.object(agent.os, "cpu_count", return_value=3):
+        recorder = agent.Window()
+    with patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"):
+        recorder.run()
+        assert start.call_count == (0 if rate == "60" else 1)
+        helper = start.return_value
+        helper.poll.return_value = None
+        helper.stdout.readline.return_value = "ok\n"
+        recorder.send("down 120 90")
+        assert start.call_count == 1 and start.call_args.args[0] == [agent.HELPER, "serve"]
+        helper.stdin.write.assert_called_once_with("down 120 90\n")
+    recorder.id = 7
+    with patch.object(agent.subprocess, "run") as capture:
+        with tempfile.TemporaryDirectory() as work:
+            target = os.path.join(work, "frame.jpg")
+            with open(target, "wb") as file:
+                file.write(b"picture")
+            assert recorder.picture(target) == b"picture"
+        args = capture.call_args.args[0]
+        assert ("-R" in args) == (rate == "60")
+        if rate != "60":
+            assert "-o" in args and args[args.index("-l") + 1] == "7"
+    with patch.object(recorder, "look", return_value=(7, 250, 216, 1100, 800)), \
+            patch.object(agent.subprocess, "Popen") as start, patch.object(agent.threading, "Thread"), \
+            patch.object(agent, "publish_stream"):
+        recorder.record()
+        args = start.call_args.args[0]
+        assert "avfoundation" in args and "-maxrate" not in args and "-bufsize" not in args
+        assert args[args.index("-framerate") + 1] == args[args.index("-g") + 1] == rate
+        crop = args[args.index("-vf") + 1]
+        assert crop.startswith("crop=1100:800:250:216") and ("scale=896:650" in crop) == (rate == "30")
+
+# The 896-pixel video budget never scales touch coordinates. A new encoder
+# with the same codec must still be announced before the first rotated IDR.
+pad = agent.Window()
+pad.left, pad.top, pad.width, pad.height = 534, 225, 536, 778
+with patch.object(agent, "VIDEO", video):
+    assert pad.read_frame(io.BytesIO(f"250 216 1100 800 {len(key)}\n".encode() + key))
+    rotated, changed, message = video.after(recent, 0)
+    assert changed[0] > same[0] and changed[1] == same[1] and message[0] == 1
+    with patch.object(pad, "send") as send:
+        pad.mouse("down", 1, 0.5)
+        send.assert_called_once_with("down 1349.0 615.5")
+    assert not pad.read_frame(io.BytesIO(b"240 210 1100 800 0\n"))
+    assert (pad.left, pad.top) == (240, 210) and video.after(rotated, 0) is None
+    with patch.object(pad, "send") as send, patch.object(agent.time, "sleep") as pause:
+        pad.tap(.5, .5)
+        assert [c.args for c in send.call_args_list] == [("down 789.5 609.5",), ("up 789.5 609.5",)]
+        assert pause.call_count == 1 and 0 < pause.call_args.args[0] <= agent.SHORTEST_PRESS
+    assert pad.read_frame(io.BytesIO(f"240 210 1100 800 {len(delta)} 66 501 9200\n".encode() + delta))
+    clock = video.frame_time(video.latest_us)
+    assert clock["press_us"] <= clock["release_us"] <= clock["published_us"]
+    assert clock["capture"] == 66 and clock["queue_us"] == 501 and clock["encode_us"] == 9200
+    handler = Mock(path=f"/frame-time?us={video.latest_us}")
+    agent.Handler.do_GET(handler)
+    handler.reply.assert_called_once_with(200, clock)
+    for query, status in [("42", 404), ("0;echo", 400)]:
+        handler.path = "/frame-time?us=" + query
+        agent.Handler.do_GET(handler)
+        assert handler.reply.call_args.args[0] == status
+    for bad in [b"0 0 100 200 11\nshort", b"0 0 100 200 999999999\n", b"0 0 0 200 0\n",
+                b"0 0 100 200 0 99\n", b"0 0 100 200 0 99 10 -15\n"]:
+        try:
+            pad.read_frame(io.BytesIO(bad))
+            raise AssertionError("an invalid frame changed the window")
+        except ValueError:
+            assert (pad.width, pad.height) == (1100, 800)
 
 assert agent.kind_of("AXStaticText") == "text"
 assert agent.kind_of("XCUIElementTypeStaticText") == "text"
@@ -564,20 +1093,21 @@ def compiling(*answers):
     that were made and what was written to the log."""
     rebuild = agent.Rebuild()
     left, ran, stages, pauses, logged = list(answers), [], [], [], []
-    real = agent.subprocess.run, agent.time.sleep, agent.log
+    real = agent.subprocess.run, agent.log
 
     def run(command, **how):
         ran.append(command)
         stages.append(rebuild.stage)
         return left.pop(0)
 
-    agent.subprocess.run, agent.time.sleep, agent.log = run, pauses.append, logged.append
+    agent.subprocess.run, agent.log = run, logged.append
     try:
-        outcome = rebuild.compile("Skyline.xcodeproj")
+        with patch.object(rebuild.lock, "wait_for", side_effect=lambda check, timeout: pauses.append(timeout)):
+            outcome = rebuild.compile("Skyline.xcodeproj")
     except agent.BuildFailed as failure:
         outcome = failure
     finally:
-        agent.subprocess.run, agent.time.sleep, agent.log = real
+        agent.subprocess.run, agent.log = real
     assert not left, left
     return outcome, ran, stages, pauses, logged
 
@@ -644,6 +1174,286 @@ for build, state, mac in (
     assert (told["state"], told["mac"], told["finished"]) == (state, mac, rebuild.asked), told
     assert bool(told["errors"]) == (state == "failed"), told
 agent.log = real_log
+
+
+def check_superseded_work():
+    # A new edit can arrive while a small runner is still fetching or
+    # resolving the destination. Never retry a compile for the older edit.
+    for action in ("git", "missing-device", "diagnostics"):
+        rebuild = agent.Rebuild()
+        rebuild.state = "building"
+        rebuild.asked = rebuild.covering = 1
+        rebuild.commit = Mock(return_value="old")
+        rebuild.check_simulator = Mock()
+        commands = []
+
+        def run(command, **kwargs):
+            command = command[3:]
+            commands.append(command[:2])
+            if command[:2] == ["git", "fetch"] and action == "git":
+                assert rebuild.ask() == 2
+            if command[0] == "xcodebuild":
+                rebuild.ask()
+                return Ran(70, "", NO_DEVICE if action == "missing-device" else "build failed")
+            return Ran(0, "")
+
+        with patch.object(agent, "BRANCH", "main"), patch.object(agent, "SCHEME", "Demo"), \
+                patch.object(agent, "SIM_UDID", "test"), patch.object(agent, "log"), \
+                patch.object(agent.glob, "glob", return_value=["Demo.xcodeproj"]), \
+                patch.object(agent.time, "sleep") as pause, patch.object(agent.subprocess, "run", side_effect=run):
+            rebuild.build()
+        assert rebuild.asked == 2, (action, commands)
+        if action == "git":
+            assert commands == [["git", "fetch"]], commands
+        else:
+            assert sum(cmd[0] == "xcodebuild" for cmd in commands) == 1, commands
+        pause.assert_not_called()
+        rebuild.check_simulator.assert_not_called()
+
+
+check_superseded_work()
+
+
+def check_fetch_retries():
+    reset = Ran(128, err="fatal: unable to access origin: Recv failure: Connection reset by peer")
+    unavailable = Ran(128, err="fatal: unable to access origin: The requested URL returned error: 503")
+    for replies, waits, expected in [
+        ([reset, Ran(0)], [1], "ok"),
+        ([unavailable, reset, Ran(0)], [1, 2], "ok"),
+        ([reset] * 3, [1, 2], "mac"),
+        ([Ran(128, err="fatal: Authentication failed")], [], "permanent"),
+        ([Ran(128, err="fatal: The requested URL returned error: 403")], [], "permanent"),
+        ([Ran(128, err="fatal: couldn't find remote ref refs/heads/main")], [], "permanent"),
+    ]:
+        rebuild = agent.Rebuild()
+        delays = []
+        with patch.object(rebuild, "execute", side_effect=replies) as execute, \
+                patch.object(rebuild.lock, "wait_for", side_effect=lambda check, timeout: delays.append(timeout)), \
+                patch.object(agent, "BRANCH", "main"):
+            try:
+                rebuild.fetch()
+                assert expected == "ok"
+            except agent.BuildFailed as failure:
+                assert expected == ("mac" if failure.mac else "permanent")
+        assert delays == waits and execute.call_count == len(replies)
+        assert all(call.args[0][:2] == ["git", "fetch"] and call.args[0][-1] == "refs/heads/main"
+                   and 0 < call.args[1] <= 120 for call in execute.call_args_list)
+
+    # A slow failure cannot earn a fresh two-minute allowance.
+    rebuild = agent.Rebuild()
+    with patch.object(agent.time, "monotonic", side_effect=[0, 119.5]), \
+            patch.object(rebuild, "step", side_effect=agent.BuildFailed(["reset"], reset.stderr)) as step, \
+            patch.object(rebuild.lock, "wait_for") as pause:
+        try:
+            rebuild.fetch()
+            raise AssertionError("an exhausted fetch timeout was ignored")
+        except agent.BuildFailed as failure:
+            assert failure.mac
+        step.assert_called_once()
+        pause.assert_not_called()
+
+    rebuild = agent.Rebuild()
+    rebuild.state = "building"
+    rebuild.asked = rebuild.covering = 1
+
+    def newer(check, timeout):
+        assert rebuild.ask() == 2
+        return check()
+
+    with patch.object(rebuild, "execute", return_value=reset) as execute, \
+            patch.object(rebuild.lock, "wait_for", side_effect=newer), \
+            patch.object(agent, "BRANCH", "main"), patch.object(agent, "SCHEME", "Demo"), \
+            patch.object(agent, "SIM_UDID", "test"):
+        rebuild.build()
+        execute.assert_called_once()
+        assert rebuild.superseded()
+
+
+check_fetch_retries()
+
+
+def check_new_save_wakes_destination_retry():
+    rebuild = agent.Rebuild()
+    rebuild.state = "building"
+    rebuild.asked = rebuild.covering = 1
+    rebuild.recent["a" * 24] = 1
+    waiting = agent.threading.Event()
+    wait_for = rebuild.lock.wait_for
+    errors = []
+
+    def wait(check, timeout):
+        waiting.set()
+        return wait_for(check, timeout)
+
+    def compile_app():
+        try:
+            rebuild.compile("Demo.xcodeproj")
+        except Exception as error:
+            errors.append(error)
+
+    with patch.object(rebuild.lock, "wait_for", side_effect=wait), patch.object(agent, "log"), \
+            patch.object(agent, "DEVICE_PAUSE", 10), \
+            patch.object(agent.subprocess, "run", return_value=Ran(70, "", NO_DEVICE)) as command:
+        worker = agent.threading.Thread(target=compile_app, daemon=True)
+        worker.start()
+        assert waiting.wait(2)
+        assert rebuild.ask({"id": "a" * 24}) == 1 and not rebuild.superseded()
+        assert rebuild.ask({"id": "b" * 24}) == 2
+        worker.join(timeout=2)
+        assert not worker.is_alive() and not errors, errors
+        command.assert_called_once()
+
+
+check_new_save_wakes_destination_retry()
+
+
+def check_live_saves(folder):
+    root = Path(folder)
+    (root / "project.yml").touch()
+    (root / "Demo.xcodeproj").mkdir()
+    app = root / "build/Build/Products/Debug-iphonesimulator/Demo.app"
+    app.mkdir(parents=True)
+    (app / "Info.plist").write_bytes(agent.plistlib.dumps({"CFBundleIdentifier": "example.demo"}))
+    rebuild = agent.Rebuild()
+    rebuild.commit = Mock(side_effect=["first", "latest", "bad", "recovered", "installing",
+                                       "newer", "retry", "retry"])
+    commands = []
+    settings = None
+
+    def run(command, **options):
+        assert command[:3] == ["nice", "-n", "15"]
+        commands.append(command[3:])
+        if command[3] == "xcodebuild":
+            if "-showBuildSettings" in command:
+                assert "-json" in command and command[command.index("-scheme") + 1] == "Demo"
+                assert "Debug" in command and "id=test" in command
+                assert settings is not None, "the only app needs no extra Xcode query"
+                return settings
+            assert command[command.index("-jobs") + 1] == "2"
+            assert "COMPILER_INDEX_STORE_ENABLE=NO" in command
+            if rebuild.covering == 1:
+                # Typing continued during the first compile. A lost
+                # response to an old request must not supersede the latest.
+                assert rebuild.ask({"id": "b" * 24}) == 2
+                assert rebuild.ask({"id": "c" * 24, "sync_ms": 56, "saved_at_ms": 1000,
+                                    "detection_ms": 180, "sha": "ignored"}) == 3
+                assert rebuild.ask({"id": "a" * 24}) == 1
+                assert rebuild.report()["finished"] == 0
+            if rebuild.covering == 4:
+                return Ran(65, NO_CODE)
+        if command[3:6] == ["xcrun", "simctl", "install"] and rebuild.covering == 6:
+            assert rebuild.ask() == 7
+        if command[3:6] == ["xcrun", "simctl", "launch"] and rebuild.covering == 8:
+            return Ran(1, "", "launch failed")
+        return Ran(0, "example.demo: 123")
+
+    with patch.object(agent, "WORKSPACE", folder), patch.object(agent, "BRANCH", "main"), \
+            patch.object(agent, "SCHEME", "Demo"), patch.object(agent, "SIM_UDID", "test"), \
+            patch.object(agent.os, "cpu_count", return_value=3), patch.object(agent, "log"), \
+            patch.object(agent.threading, "Thread") as thread, patch.object(agent, "APP") as running, \
+            patch.object(agent.sim_runtime, "check_device") as probe, \
+            patch.object(agent.subprocess, "run", side_effect=run):
+        running.launching.return_value = ["xcrun", "simctl", "launch", "test", "example.demo"]
+        assert rebuild.ask({"id": "a" * 24}) == 1
+        rebuild.work()
+        thread.assert_called_once()
+        report = rebuild.report()
+        assert report["state"] == "ok" and report["finished"] == 3 and rebuild.built == "latest", report
+        assert len([c for c in commands if c[0] == "xcodebuild"]) == 2
+        assert len([c for c in commands if c[:3] == ["xcrun", "simctl", "install"]]) == 1
+        probe.assert_called_once_with("test", timeout=5)
+        running.launched.assert_called_once()
+        timings = report["timings"]
+        assert timings["sync_ms"] == 56 and timings["detection_ms"] == 180 and "sha" not in timings
+        assert all(timings[k] >= 0 for k in ("queue_ms", "fetch_ms", "project_ms", "compile_ms",
+                                              "install_ms", "launch_ms", "launched_us"))
+        assert "--use-cache" in next(c for c in commands if c[0] == "xcodegen")
+        assert rebuild.ask({"id": "c" * 24}) == 3 and rebuild.report() == report
+        (root / ".xcodegen-version").touch()
+        commands.clear()
+        assert rebuild.ask({}) == 4
+        rebuild.work()
+        report = rebuild.report()
+        assert report["state"] == "failed" and report["errors"] and not report["did"]
+        assert rebuild.built == "latest" and running.launched.call_count == 1
+        assert ["xcodegen", "generate", "--quiet"] in commands
+        assert rebuild.ask() == 5
+        assert not rebuild.report()["errors"]
+        rebuild.work()
+        assert rebuild.report()["state"] == "ok" and rebuild.built == "recovered"
+        assert running.launched.call_count == 2
+        commands.clear()
+        assert rebuild.ask() == 6
+        rebuild.work()
+        # A newer request during install must not leave the old app stopped.
+        assert [c[2] for c in commands if c[0] == "xcrun"] == ["install", "launch", "install", "launch"]
+        assert rebuild.report()["finished"] == 7 and rebuild.built == "newer"
+        assert running.launched.call_count == 4
+        with patch.object(rebuild, "check_simulator") as check:
+            assert rebuild.ask() == 8
+            rebuild.work()
+            check.assert_called_once()
+            assert rebuild.report()["state"] == "failed" and not rebuild.built
+        commands.clear()
+        assert rebuild.ask() == 9
+        rebuild.work()
+        assert [c[2] for c in commands if c[0] == "xcrun"] == ["install", "launch"]
+        assert rebuild.report()["state"] == "ok" and rebuild.built == "retry"
+        assert running.launched.call_count == 5
+
+        # A product rename can leave the old bundle first alphabetically.
+        # Both products can have the same identifier. Only the scheme says
+        # which one the user just built.
+        renamed = app.with_name("Zomer Demo.app")
+        renamed.mkdir()
+        (renamed / "Info.plist").write_bytes((app / "Info.plist").read_bytes())
+        def products(*targets):
+            return Ran(0, json.dumps([{"buildSettings": item} for item in targets]))
+
+        rebuild.commit = Mock(side_effect=["rename", "uncertain", "missing", "conflict", "multiple", "invalid"])
+        running.bundle = "example.demo"
+        target = {"PRODUCT_TYPE": "com.apple.product-type.application", "WRAPPER_NAME": renamed.name,
+                  "PRODUCT_BUNDLE_IDENTIFIER": "example.demo"}
+        settings = products(target, {"PRODUCT_TYPE": "com.apple.product-type.framework",
+                                     "WRAPPER_NAME": "Lib.framework"})
+        commands.clear()
+        rebuild.ask()
+        rebuild.work()
+        installs = [c[-1] for c in commands if c[:3] == ["xcrun", "simctl", "install"]]
+        assert installs == [str(renamed)], installs
+        assert rebuild.built == "rename"
+        for settings in (Ran(1, "private build setting"),
+                         products(dict(target, WRAPPER_NAME="Gone.app")),
+                         products(dict(target, PRODUCT_BUNDLE_IDENTIFIER="other")),
+                         products(target, dict(target, WRAPPER_NAME=app.name)),
+                         Ran(0, "private build setting")):
+            commands.clear()
+            rebuild.ask()
+            rebuild.work()
+            assert rebuild.report()["state"] == "failed" and rebuild.built == "rename"
+            assert "private build setting" not in str(rebuild.report())
+            assert not any(c[0] == "xcrun" for c in commands), commands
+        for value in (42, "", "refs/heads/main", ["a" * 24]):
+            try:
+                rebuild.ask({"id": value})
+                assert False, "bad request ID was accepted"
+            except ValueError:
+                pass
+
+        commands.clear()
+        settings = products(target)
+        rebuild.commit = Mock(return_value="gone")
+        probe.side_effect = agent.sim_runtime.DeviceLost("simulator stopped")
+        with patch.object(agent.time, "sleep"), patch.object(agent, "session_ends", return_value=0):
+            rebuild.ask()
+            rebuild.work()
+        report = rebuild.report()
+        assert report["state"] == "failed" and report["mac"] and "fresh runner" in str(report)
+        assert not any(c[0] == "xcrun" for c in commands) and rebuild.built == "rename"
+
+
+with tempfile.TemporaryDirectory() as work:
+    check_live_saves(work)
 
 
 # Before a session opens for someone who reads the screen's list, the device
@@ -778,4 +1588,67 @@ with tempfile.TemporaryDirectory() as folder:
     assert agent.session_ends() == 1796574413.0
     assert len(ended) == 1 and 9400.0 + agent.IDLE_SECONDS < ended[0] <= 9400.0 + agent.IDLE_SECONDS + 6, ended
     agent.SESSION_ENDS_FILE = ""
+# A device that vanished between compiling and installing is a failure of
+# the Mac. The UI must not tell the user to fix their Swift code.
+with patch.object(agent.subprocess, "run", return_value=Ran(1, "failed")), \
+        patch.object(agent.sim_runtime, "inventory", return_value=[]):
+    try:
+        agent.Rebuild().step("Installing", ["xcrun", "simctl", "install"], 150)
+        raise AssertionError("an install on a missing device succeeded")
+    except agent.BuildFailed as failure:
+        assert failure.mac and "disappeared" in str(failure)
+
+with patch.object(agent.subprocess, "run", side_effect=agent.subprocess.TimeoutExpired("simctl", 90)):
+    try:
+        agent.Rebuild().step("Launching", ["xcrun", "simctl", "launch"], 90)
+        raise AssertionError("a timed out launch succeeded")
+    except agent.BuildFailed as failure:
+        assert failure.mac and "90 seconds" in str(failure)
+
+
+def check_device_watch(folder):
+    stop = str(Path(folder) / "stop")
+    lost = agent.threading.Event()
+    gone = agent.sim_runtime.DeviceLost("device disappeared")
+    busy = agent.sim_runtime.SimulatorError("timed out")
+    handler = Mock(path="/health", headers={"Authorization": "Bearer test"})
+    handler.allowed.side_effect = lambda: agent.Handler.allowed(handler)
+    with patch.object(agent, "DEVICE_LOST", lost), patch.object(agent, "STOP_FILE", stop), \
+            patch.object(agent, "last_seen", 7), patch.object(agent, "TOKEN", "test"), \
+            patch.object(agent, "SIM_UDID", "test-phone"), patch.object(agent, "APP") as app, \
+            patch.object(agent, "log"), patch.object(agent.time, "time", return_value=10), \
+            patch.object(agent, "session_ends", side_effect=[0, 100, 100, 100, 100, 100]), \
+            patch.object(agent.time, "sleep") as pause, patch.object(lost, "wait", return_value=False) as wait, \
+            patch.object(agent.sim_runtime, "check_device", side_effect=[busy, gone, None, gone, gone]) as probe:
+        agent.Handler.do_GET(handler)
+        handler.reply.assert_called_once_with(200, {"ok": True})
+        assert agent.last_seen == 7 and not probe.called
+        agent.watch_device()
+        app.running.assert_not_called()
+        assert agent.last_seen == 7 and lost.is_set()
+        assert [c.args for c in wait.call_args_list] == [(30,)] * 3
+        assert [c.args for c in pause.call_args_list] == [(1,), (2,), (2,), (45,)]
+        assert Path(stop).is_file() and "fresh runner" in Path(stop + ".error").read_text()
+        for path in ("/info", "/frame", "/health", "/tap", "/reload"):
+            handler.path = path
+            handler.reply.reset_mock()
+            if path in ("/tap", "/reload"):
+                agent.Handler.do_POST(handler)
+            else:
+                agent.Handler.do_GET(handler)
+            handler.reply.assert_called_once_with(410, {"code": "simulator_unavailable", "error": agent.DEVICE_ERROR},
+                                                  extra={"Connection": "close"})
+        handler.path = "/stop"
+        assert agent.Handler.allowed(handler)
+        handler.path = "/info"
+        handler.headers = {}
+        assert not agent.Handler.allowed(handler)
+        handler.reply.assert_called_with(401, {"error": "unauthorized"})
+        with patch.object(agent, "session_ends", return_value=100):
+            agent.watch_device()
+        assert probe.call_count == 5
+
+
+with tempfile.TemporaryDirectory() as work:
+    check_device_watch(work)
 print("ok")

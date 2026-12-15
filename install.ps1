@@ -42,6 +42,15 @@ function Stop-Install([string]$Message) {
     throw $Message
 }
 
+function Get-SwiftBridgeProgramVersion([string]$File) {
+    $Lines = @(& $File --version)
+    if ($LASTEXITCODE -ne 0 -or $Lines.Count -ne 1 -or
+        $Lines[0] -cnotmatch '^swiftbridge ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$') {
+        throw "The version check failed for $File."
+    }
+    return $Matches[1]
+}
+
 if ($env:PROCESSOR_ARCHITECTURE -notin @("AMD64", "ARM64")) {
     Stop-Install "SwiftBridge is published for 64-bit Windows only."
 }
@@ -53,6 +62,7 @@ Write-Host "  SwiftBridge" -ForegroundColor Cyan
 # Everything is gathered in a folder of its own first. Nothing installed is
 # touched until every file is there and matches its checksum.
 $Staging = Join-Path ([IO.Path]::GetTempPath()) ("swiftbridge-install-" + [Guid]::NewGuid().ToString("N"))
+$InstallLock = $null
 New-Item -ItemType Directory -Path $Staging | Out-Null
 try {
     if ($From) {
@@ -104,37 +114,58 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $To | Out-Null
+    $To = (Resolve-Path -LiteralPath $To).ProviderPath
+    # Startup recovery must leave our backups alone while both programs run.
+    $LockPath = Join-Path $To 'swiftbridge.updating'
+    $InstallLock = [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::None)
     $Stamp = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $Replaced = @()
     try {
         foreach ($Name in $Programs.Keys) {
             $Target = Join-Path $To $Programs[$Name]
             $Aside = "$Target.old-$Stamp"
+            if (Test-Path -LiteralPath $Target -PathType Container) { throw "Expected a file at $Target." }
             # A program that is running cannot be overwritten, but it can be
             # renamed. SwiftBridge clears the renamed one away at its next start.
-            if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination $Aside }
-            $Replaced += , @($Target, $Aside)
+            $HadFile = Test-Path -LiteralPath $Target -PathType Leaf
+            if ($HadFile) { Move-Item -LiteralPath $Target -Destination $Aside }
+            $Replaced += , @($Target, $Aside, $HadFile)
             Move-Item -LiteralPath (Join-Path $Staging $Name) -Destination $Target
+        }
+        $Installed = Get-SwiftBridgeProgramVersion (Join-Path $To 'swiftbridge.exe')
+        $ShortVersion = Get-SwiftBridgeProgramVersion (Join-Path $To 'sb.exe')
+        if ($Installed -cne $ShortVersion -or (-not $From -and "v$Installed" -cne $Version)) {
+            throw "The installed versions do not match each other or the requested release."
         }
     }
     catch {
-        # Put back whatever was already replaced.
+        $Failure = $_.Exception.Message
+        $Unrestored = @()
         foreach ($Pair in $Replaced) {
-            if (Test-Path -LiteralPath $Pair[1]) {
-                Remove-Item -LiteralPath $Pair[0] -Force -ErrorAction SilentlyContinue
-                Move-Item -LiteralPath $Pair[1] -Destination $Pair[0] -ErrorAction SilentlyContinue
+            try {
+                if (Test-Path -LiteralPath $Pair[0] -PathType Leaf) { Remove-Item -LiteralPath $Pair[0] -Force }
+                if ($Pair[2]) { Move-Item -LiteralPath $Pair[1] -Destination $Pair[0] }
+            }
+            catch {
+                $Unrestored += $_.Exception.Message
             }
         }
-        Stop-Install "Could not install into ${To}: $($_.Exception.Message) The previous version was kept."
+        if ($Unrestored.Count) { Stop-Install "Installation failed. $Failure Recovery was incomplete. $($Unrestored -join ' ')" }
+        Stop-Install "Installation failed. $Failure The previous files were restored."
     }
-    foreach ($Pair in $Replaced) { Remove-Item -LiteralPath $Pair[1] -Force -ErrorAction SilentlyContinue }
+    foreach ($Pair in $Replaced) {
+        if ($Pair[2]) { Remove-Item -LiteralPath $Pair[1] -Force -ErrorAction SilentlyContinue }
+    }
 }
 finally {
+    if ($InstallLock) {
+        $InstallLock.Dispose()
+        Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+    }
     Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-$Installed = & (Join-Path $To "swiftbridge.exe") --version
-Write-Host "  Installed $Installed in $To" -ForegroundColor Green
+Write-Host "  Installed swiftbridge $Installed in $To" -ForegroundColor Green
 
 if (-not $NoPath) {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")

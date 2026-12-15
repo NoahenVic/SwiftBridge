@@ -1,6 +1,8 @@
 //! Check the profile against the app, phone and signing identity before
 //! signing. iOS makes the final trust and revocation checks on installation.
-use apple_codesign_quick::{sign_bundle, BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner};
+use apple_codesign_quick::{
+    sign_bundle, BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner,
+};
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use plist::{Dictionary, Value};
 use rsa::pkcs1::DecodeRsaPublicKey;
@@ -41,7 +43,9 @@ impl Profile {
                 .and_then(Value::as_boolean)
                 != Some(true)
         {
-            return Err("choose an iOS development profile from your Apple Developer Program team".into());
+            return Err(
+                "choose an iOS development profile from your Apple Developer Program team".into(),
+            );
         }
         let expires = info
             .get("ExpirationDate")
@@ -87,7 +91,12 @@ impl Profile {
         format!("{name} ({})", self.data.team_id())
     }
 
-    pub fn signer(&self, p12: &[u8], password: &str, now: SystemTime) -> Result<RustCryptoCmsSigner, String> {
+    pub fn signer(
+        &self,
+        p12: &[u8],
+        password: &str,
+        now: SystemTime,
+    ) -> Result<RustCryptoCmsSigner, String> {
         let store = KeyStore::from_pkcs12(p12, password, Pkcs12ImportPolicy::Strict)
             .map_err(|_| "cannot open the .p12. Check the file and its export password.")?;
         let allowed = values(self.data.plist(), "DeveloperCertificates");
@@ -121,12 +130,20 @@ impl Profile {
             .map_err(|_| "cannot load the signing identity. Use an RSA Apple Development certificate with its issuer chain.")?;
         let cert = &signer.signer_certificate().tbs_certificate;
         // Apple places the signing team ID in the organizational unit.
-        if !cert.subject.0.iter().flat_map(|rdn| rdn.0.iter()).any(|field| {
-            field.oid.to_string() == "2.5.4.11" && field.value.value() == self.data.team_id().as_bytes()
-        }) {
+        if !cert
+            .subject
+            .0
+            .iter()
+            .flat_map(|rdn| rdn.0.iter())
+            .any(|field| {
+                field.oid.to_string() == "2.5.4.11"
+                    && field.value.value() == self.data.team_id().as_bytes()
+            })
+        {
             return Err("the certificate belongs to a different team than the profile".into());
         }
-        if now < cert.validity.not_before.to_system_time() || now >= cert.validity.not_after.to_system_time()
+        if now < cert.validity.not_before.to_system_time()
+            || now >= cert.validity.not_after.to_system_time()
         {
             return Err(
                 "the signing certificate is not valid today. Check its dates and the date on this PC.".into(),
@@ -152,8 +169,11 @@ impl Profile {
     }
 
     pub fn sign(&self, app: &Path, signer: &RustCryptoCmsSigner) -> Result<(), String> {
-        let mut settings =
-            BundleSigningSettings::new(self.data.team_id(), self.entitlements.clone(), Some(signer));
+        let mut settings = BundleSigningSettings::new(
+            self.data.team_id(),
+            self.entitlements.clone(),
+            Some(signer),
+        );
         settings.embedded_mobileprovision = Some(&self.bytes);
         sign_bundle(app, &settings).map_err(|e| format!("could not sign this app on the PC: {e}"))
     }
@@ -176,7 +196,12 @@ fn allows(pattern: &str, id: &str) -> bool {
 // A provisioning profile lists what is allowed. A SwiftBridge app only
 // needs its own concrete identifiers and the development entitlement.
 // The App ID prefix on older teams can differ from the team ID.
-fn for_app(info: &Dictionary, allowed: &Dictionary, team: &str, id: &str) -> Result<Dictionary, String> {
+fn for_app(
+    info: &Dictionary,
+    allowed: &Dictionary,
+    team: &str,
+    id: &str,
+) -> Result<Dictionary, String> {
     let pattern = allowed
         .get("application-identifier")
         .and_then(Value::as_string)
@@ -209,7 +234,9 @@ fn for_app(info: &Dictionary, allowed: &Dictionary, team: &str, id: &str) -> Res
             .filter_map(Value::as_string)
             .any(|p| allows(p, &app_id))
         {
-            return Err(format!("the profile does not allow the keychain group for {id}"));
+            return Err(format!(
+                "the profile does not allow the keychain group for {id}"
+            ));
         }
         result.insert(groups.into(), Value::Array(vec![app_id.into()]));
     }

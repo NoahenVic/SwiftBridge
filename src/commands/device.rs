@@ -17,6 +17,7 @@ use std::path::Path;
 
 /// What the Mac picks when no simulator is named.
 pub const AUTOMATIC: &str = "the newest iPhone Pro";
+pub(super) const DUO: &str = "iPhone Duo";
 
 pub fn run(args: DeviceArgs) -> Result<()> {
     let dir = std::env::current_dir().context("cannot read the current folder")?;
@@ -43,7 +44,11 @@ pub fn run(args: DeviceArgs) -> Result<()> {
         return Ok(());
     };
     set(&dir, &device)?;
-    ui::ok(format!("{} now runs on {}", cfg.app.name, style(plainly(&device)).bold()));
+    ui::ok(format!(
+        "{} now runs on {}",
+        cfg.app.name,
+        style(plainly(&device)).bold()
+    ));
     println!();
     Ok(())
 }
@@ -79,17 +84,32 @@ fn print_known() {
     println!();
 }
 
+fn choices(mut names: Vec<String>, current: &str) -> (Vec<String>, usize) {
+    // Let a new project request Duo screenshots before its first build.
+    if !names.iter().any(|name| name.eq_ignore_ascii_case(DUO)) {
+        names.push(DUO.to_string());
+    }
+    // Entry zero is Automatic. Prefer the Mac's spelling if it listed the model.
+    let selected = if current.is_empty() {
+        0
+    } else if let Some(index) = names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(current))
+    {
+        index + 1
+    } else {
+        names.insert(0, current.to_string());
+        1
+    };
+    (names, selected)
+}
+
 /// Shows the picker. Returns the simulator's name, an empty name for
 /// automatic, or `None` when the user backs out.
 pub fn choose(current: &str) -> Result<Option<String>> {
     let memory = memory::load();
     let theme = ui::theme();
-
-    // The app's own choice is always offered, even when the Mac did not list it.
-    let mut names = memory.simulators.clone();
-    if !current.is_empty() && !names.iter().any(|name| name == current) {
-        names.insert(0, current.to_string());
-    }
+    let (names, selected) = choices(memory.simulators.clone(), current);
 
     if memory.simulators.is_empty() {
         ui::hint("The Mac reports which simulators it has after a build or a live session.");
@@ -98,12 +118,14 @@ pub fn choose(current: &str) -> Result<Option<String>> {
     }
 
     let mut labels = vec![format!("Automatic  {}", style(AUTOMATIC).dim())];
-    labels.extend(names.iter().cloned());
+    labels.extend(names.iter().map(|name| {
+        if name.eq_ignore_ascii_case(DUO) {
+            format!("{DUO}  {}", style("requires iOS 27.1 or later").dim())
+        } else {
+            name.clone()
+        }
+    }));
     labels.push("Type a name…".to_string());
-    let selected = names
-        .iter()
-        .position(|name| name == current)
-        .map_or(0, |index| index + 1);
     let prompt = if memory.runtime.is_empty() {
         "Simulator".to_string()
     } else {
@@ -155,7 +177,8 @@ pub fn set(dir: &Path, device: &str) -> Result<()> {
         }
     }
     let path = dir.join(config::FILE);
-    let before = fs::read_to_string(&path).with_context(|| format!("cannot read {}", config::FILE))?;
+    let before =
+        fs::read_to_string(&path).with_context(|| format!("cannot read {}", config::FILE))?;
     let after = with_device(&before, device);
     if after == before {
         return Ok(());
@@ -164,7 +187,9 @@ pub fn set(dir: &Path, device: &str) -> Result<()> {
 
     // The file is edited as text, to keep its comments. If that somehow left
     // it unreadable, put it back rather than leave a broken project.
-    let kept = Config::load(dir).map(|cfg| cfg.build.device == device).unwrap_or(false);
+    let kept = Config::load(dir)
+        .map(|cfg| cfg.build.device == device)
+        .unwrap_or(false);
     if !kept {
         let _ = fs::write(&path, &before);
         bail!("could not save the simulator in {}", config::FILE);
@@ -229,7 +254,7 @@ pub fn learn(report: &Value) {
 /// ran another, or `None` when it ran the one asked for.
 pub fn mismatch(wanted: &str, used: Option<&str>) -> Option<String> {
     let used = used?;
-    if wanted.is_empty() || wanted == used {
+    if wanted.is_empty() || wanted.eq_ignore_ascii_case(used) {
         return None;
     }
     Some(format!("This Mac has no \"{wanted}\", so it ran {used}"))
@@ -238,8 +263,16 @@ pub fn mismatch(wanted: &str, used: Option<&str>) -> Option<String> {
 /// A line to show when the name is not one the Mac listed, or `None` when
 /// there is nothing to say: the Mac has not listed any yet, or it has this one.
 pub fn unknown_to_mac(device: &str, known: &[String]) -> Option<String> {
-    if device.is_empty() || known.is_empty() || known.iter().any(|name| name == device) {
+    if device.is_empty()
+        || known.is_empty()
+        || known.iter().any(|name| name.eq_ignore_ascii_case(device))
+    {
         return None;
+    }
+    if device.eq_ignore_ascii_case(DUO) {
+        return Some(format!(
+            "\"{device}\" was missing on the last Mac. Use xcode-27 with iOS 27.1 or later. A Duo build stops if that device is missing."
+        ));
     }
     Some(format!(
         "\"{device}\" was not in the last reported simulator list. If it is unavailable, the build may pick a different simulator."
@@ -264,7 +297,7 @@ mod tests {
         assert_eq!(device_in(&chosen), "iPad Pro 13-inch (M5)");
         assert_eq!(chosen.lines().count(), text.lines().count());
         assert!(chosen.contains("# Simulator to launch on"));
-        assert!(chosen.contains("runner = \"macos-latest\""));
+        assert!(chosen.contains("runner = \"xcode-27\""));
 
         let cleared = with_device(&chosen, "");
         assert_eq!(cleared.replace("\r\n", "\n"), text.replace("\r\n", "\n"));
@@ -287,20 +320,42 @@ mod tests {
     fn windows_line_endings_are_kept() {
         let text = "[app]\r\nname = \"Demo\"\r\n\r\n[build]\r\ndevice = \"\"\r\n";
         let chosen = with_device(text, "iPhone 17");
-        assert_eq!(chosen, "[app]\r\nname = \"Demo\"\r\n\r\n[build]\r\ndevice = \"iPhone 17\"\r\n");
+        assert_eq!(
+            chosen,
+            "[app]\r\nname = \"Demo\"\r\n\r\n[build]\r\ndevice = \"iPhone 17\"\r\n"
+        );
+    }
+
+    #[test]
+    fn picker_selects_the_canonical_name_without_adding_a_duplicate() {
+        let known = vec![
+            "iPhone 17 Pro".to_string(),
+            "iPad Pro 13-inch (M5)".to_string(),
+        ];
+        let (names, selected) = choices(known.clone(), "ipad pro 13-inch (m5)");
+        assert_eq!(names, ["iPhone 17 Pro", "iPad Pro 13-inch (M5)", DUO]);
+        assert_eq!(selected, 2);
+        assert_eq!(choices(known, "IPHONE DUO"), (names, 3));
+        assert_eq!(choices(vec![], "").1, 0);
     }
 
     #[test]
     fn a_different_simulator_than_asked_for_is_pointed_out() {
         assert_eq!(mismatch("", Some("iPhone 17 Pro")), None);
         assert_eq!(mismatch("iPhone 17 Pro", Some("iPhone 17 Pro")), None);
+        assert_eq!(mismatch("iPhone duo", Some("iPhone Duo")), None);
         assert_eq!(mismatch("iPhone 17 Pro", None), None);
-        assert!(mismatch("iPhone 12", Some("iPhone 17 Pro")).unwrap().contains("iPhone 12"));
+        assert!(mismatch("iPhone 12", Some("iPhone 17 Pro"))
+            .unwrap()
+            .contains("iPhone 12"));
     }
 
     #[test]
     fn a_name_the_mac_never_listed_is_flagged_when_it_has_listed_any() {
-        let known = ["iPhone 17 Pro".to_string(), "iPad Pro 13-inch (M5)".to_string()];
+        let known = [
+            "iPhone 17 Pro".to_string(),
+            "iPad Pro 13-inch (M5)".to_string(),
+        ];
         assert_eq!(unknown_to_mac("", &known), None);
         assert_eq!(unknown_to_mac("iPhone 17 Pro", &known), None);
         assert_eq!(unknown_to_mac("iPad Pro 13-inch (M5)", &known), None);
@@ -309,5 +364,7 @@ mod tests {
             .contains("iPhone duo"));
         // Nothing listed yet: there is nothing to check against.
         assert_eq!(unknown_to_mac("iPhone duo", &[]), None);
+        assert_eq!(unknown_to_mac("iPhone duo", &[DUO.to_owned()]), None);
+        assert!(unknown_to_mac(DUO, &known).unwrap().contains("xcode-27"));
     }
 }

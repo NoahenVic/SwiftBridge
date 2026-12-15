@@ -1,0 +1,34 @@
+name: Xcode 27 demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      rotation:
+        description: Test rotation on iPad Pro and iPhone Duo instead of the full phone demo
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(inputs.rotation && '["iPad Pro 13-inch (M5)", "iPhone Duo"]' || '[""]') }}
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the video encoder
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -version
+      - name: Exercise Device Hub on the runner
+        env:
+          DEMO_DEVICE: ${{ matrix.device }}
+          SIM_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -Bu tests/xcode_check.py

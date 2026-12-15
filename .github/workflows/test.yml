@@ -40,6 +40,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Check viewer rotation and frame delivery
+        run: node tests/viewer_check.js
+
       # The same check the release makes of what it publishes: both programs
       # are built, start, and report the version in Cargo.toml.
       - name: Check that both programs start
@@ -56,8 +59,14 @@ jobs:
             fi
           done
 
+      - name: Check simultaneous simulator starts with local Git and a stand-in for GitHub
+        run: python -B tests/launch_check.py
+
       - name: Test the Windows installer and uninstaller
         run: .\installer\build.ps1 -Profile debug -Test
+
+      - name: Check the PowerShell installer and rollback offline
+        run: .\tests\installer_check.ps1
 
   # The sideload helper is a crate of its own, in its own folder, with its own
   # dependencies. Nothing in the job above builds it.
@@ -110,7 +119,7 @@ jobs:
   # minutes into somebody's session.
   mac:
     name: Session files on macOS
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -122,6 +131,15 @@ jobs:
       - name: Check the agent
         run: SESSION_TOKEN=x python3 tests/sim_agent_check.py templates/sim_agent.py
 
+      - name: Check runtime selection, boot deadlines and window selection
+        run: python3 tests/sim_runtime_check.py
+
+      - name: Check parallel installation, app logs and window fallback
+        run: python3 tests/sim_startup_check.py templates/sim.yml
+
       # The session's tries for a tunnel, against a stand-in that refuses.
       - name: Check the tunnel's tries
         run: python3 tests/tunnel_tries_check.py templates/sim.yml
+
+      - name: Check the publishing workflow with local stand-ins
+        run: python3 tests/publish_check.py templates/publish.yml

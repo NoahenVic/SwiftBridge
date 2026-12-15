@@ -23,7 +23,10 @@ fn today() -> SystemTime {
 
 fn info(cert: &[u8]) -> Dictionary {
     let mut entitlements = Dictionary::new();
-    entitlements.insert("application-identifier".into(), "PREFIX.org.example.*".into());
+    entitlements.insert(
+        "application-identifier".into(),
+        "PREFIX.org.example.*".into(),
+    );
     entitlements.insert("com.apple.developer.team-identifier".into(), TEAM.into());
     entitlements.insert("get-task-allow".into(), true.into());
     entitlements.insert(
@@ -97,7 +100,11 @@ fn rejects_the_wrong_app_phone_team_profile_and_dates() {
         );
     }
     let mut data = info(&[]);
-    let allowed = data.get_mut("Entitlements").unwrap().as_dictionary_mut().unwrap();
+    let allowed = data
+        .get_mut("Entitlements")
+        .unwrap()
+        .as_dictionary_mut()
+        .unwrap();
     allowed.insert("get-task-allow".into(), false.into());
     assert!(Profile::read(mobileprovision(data), BUNDLE, PHONE, today()).is_err());
 }
@@ -105,7 +112,8 @@ fn rejects_the_wrong_app_phone_team_profile_and_dates() {
 // A small unsigned arm64 Mach-O with room for a signature load command.
 fn executable() -> Vec<u8> {
     let mut data = vec![0u8; 4096];
-    let mut word = |offset: usize, n: u32| data[offset..offset + 4].copy_from_slice(&n.to_le_bytes());
+    let mut word =
+        |offset: usize, n: u32| data[offset..offset + 4].copy_from_slice(&n.to_le_bytes());
     word(0, 0xfeedfacf);
     word(4, 0x0100000c);
     word(12, 2);
@@ -131,7 +139,8 @@ fn executable() -> Vec<u8> {
 fn archive(path: &Path, exe: &str, extra: Option<&str>) {
     let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
     let options = SimpleFileOptions::default();
-    zip.start_file("Payload/Demo.app/Info.plist", options).unwrap();
+    zip.start_file("Payload/Demo.app/Info.plist", options)
+        .unwrap();
     let mut info = Dictionary::new();
     info.insert("CFBundleIdentifier".into(), BUNDLE.into());
     info.insert("CFBundleName".into(), "Demo".into());
@@ -154,7 +163,8 @@ fn isideload_can_prepare_a_copy_for_each_team_without_changing_the_build() {
     let original = fs::read(&path).unwrap();
     for selected in ["org.example.Demo.TEAM000001", "org.example.Demo.FREE000001"] {
         let app = App::unpack(&path).unwrap();
-        let mut automatic = isideload::sideload::application::Application::new(app.path.clone()).unwrap();
+        let mut automatic =
+            isideload::sideload::application::Application::new(app.path.clone()).unwrap();
         assert_eq!(automatic.main_app_name().unwrap(), "Demo");
         assert_eq!(automatic.main_bundle_id().unwrap(), BUNDLE);
         assert!(crate::ipa::check_installed_id(&app.path, selected).is_err());
@@ -167,6 +177,36 @@ fn isideload_can_prepare_a_copy_for_each_team_without_changing_the_build() {
 }
 
 #[test]
+fn an_ipa_with_the_team_suffix_is_signed_from_a_clean_temporary_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Demo.ipa");
+    archive(&path, "Demo", None);
+    let initial = App::unpack(&path).unwrap();
+    let selected = format!("{BUNDLE}.{TEAM}");
+    let mut exported =
+        isideload::sideload::application::Application::new(initial.path.clone()).unwrap();
+    exported.update_bundle_id(BUNDLE, &selected).unwrap();
+    exported.bundle.write_info().unwrap();
+    let bytes = initial.package().unwrap();
+    let published = dir.path().join("WithSuffix.ipa");
+    fs::write(&published, &bytes).unwrap();
+
+    let app = App::unpack(&published).unwrap();
+    assert_eq!(app.id, selected);
+    app.prepare_for_automatic(BUNDLE).unwrap();
+    let mut automatic =
+        isideload::sideload::application::Application::new(app.path.clone()).unwrap();
+    let base = automatic.main_bundle_id().unwrap();
+    assert_eq!(base, BUNDLE);
+    automatic
+        .update_bundle_id(&base, &format!("{base}.{TEAM}"))
+        .unwrap();
+    automatic.bundle.write_info().unwrap();
+    crate::ipa::check_installed_id(&app.path, &selected).unwrap();
+    assert_eq!(fs::read(published).unwrap(), bytes);
+}
+
+#[test]
 fn an_archive_cannot_pick_an_executable_outside_its_own_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Demo.ipa");
@@ -174,7 +214,11 @@ fn an_archive_cannot_pick_an_executable_outside_its_own_bundle() {
     assert!(App::unpack(&path).is_err());
     archive(&path, "Demo", Some("Payload/Second.app/Info.plist"));
     assert!(App::unpack(&path).is_err());
-    archive(&path, "Demo", Some("Payload/Demo.app/PlugIns/Widget.appex/file"));
+    archive(
+        &path,
+        "Demo",
+        Some("Payload/Demo.app/PlugIns/Widget.appex/file"),
+    );
     assert!(App::unpack(&path).unwrap().needs_more_profiles());
 }
 
@@ -207,9 +251,11 @@ fn signing_files_stay_out_of_the_project_and_settings_are_per_app() {
 async fn signs_a_copy_with_a_local_identity_and_preserves_the_bundle_identifier() {
     let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
     let pkcs8 = key.to_pkcs8_der().unwrap();
-    let pair =
-        rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8.as_bytes().into(), &rcgen::PKCS_RSA_SHA256)
-            .unwrap();
+    let pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+        &pkcs8.as_bytes().into(),
+        &rcgen::PKCS_RSA_SHA256,
+    )
+    .unwrap();
     let mut params = rcgen::CertificateParams::default();
     params
         .distinguished_name
@@ -254,20 +300,37 @@ async fn signs_a_copy_with_a_local_identity_and_preserves_the_bundle_identifier(
     assert!(!contains(b"associated-domains"));
     let bundle = apple_codesign_quick::Bundle::open(&app.path).unwrap();
     assert_eq!(bundle.bundle_identifier().unwrap(), BUNDLE);
-    let changed = send_signed(&app, PHONE, async || Ok("another-device".into()), async |_| {
-        panic!("must never upload to a different device")
-    }).await.unwrap_err();
+    let changed = send_signed(
+        &app,
+        PHONE,
+        async || Ok("another-device".into()),
+        async |_| panic!("must never upload to a different device"),
+    )
+    .await
+    .unwrap_err();
     assert!(changed.contains("iPhone changed"));
-    let failed = send_signed(&app, PHONE, async || Ok(PHONE.into()), async |_| {
-        Err("cable disconnected".into())
-    }).await.unwrap_err();
+    let failed = send_signed(
+        &app,
+        PHONE,
+        async || Ok(PHONE.into()),
+        async |_| Err("cable disconnected".into()),
+    )
+    .await
+    .unwrap_err();
     assert!(failed.contains("cable disconnected"));
 
     let mut package = Vec::new();
-    send_signed(&app, PHONE, async || Ok("test-device".into()), async |bytes| {
-        package = bytes;
-        Ok(())
-    }).await.unwrap();
+    send_signed(
+        &app,
+        PHONE,
+        async || Ok("test-device".into()),
+        async |bytes| {
+            package = bytes;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&package)).unwrap();
     let executable = archive.by_name("Payload/Demo.app/Demo").unwrap();
     assert_eq!(executable.unix_mode().unwrap() & 0o777, 0o755);

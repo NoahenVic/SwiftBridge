@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// How often the Mac is asked how it is. It ends a session that nobody has
 /// asked anything for three minutes, and an agent can think for longer.
@@ -70,6 +71,7 @@ pub enum Phase {
 pub struct Session {
     dir: PathBuf,
     job: Job,
+    source: OnceLock<Option<build::LiveSource>>,
     screen: OnceLock<Screen>,
     /// Whether the open session has been made ready for use.
     ready: AtomicBool,
@@ -79,7 +81,10 @@ pub struct Session {
 /// Where a rebuild inside the session stands.
 enum Rebuild {
     Never,
-    Running { since: Instant, doing: String },
+    Running {
+        since: Instant,
+        doing: String,
+    },
     /// Done, with what the app left behind when it stopped right after it
     /// was started.
     Done(Rebuilt, Option<Box<AppLog>>),
@@ -93,7 +98,9 @@ pub struct Report {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Rebuild {
@@ -177,6 +184,7 @@ impl Session {
         let session = Arc::new(Session {
             dir: dir.to_path_buf(),
             job: Job::start(program, dir, args)?,
+            source: OnceLock::new(),
             screen: OnceLock::new(),
             ready: AtomicBool::new(false),
             rebuild: Mutex::new(Rebuild::Never),
@@ -190,7 +198,17 @@ impl Session {
     /// lack of interest.
     fn attend(&self) {
         while self.job.running() && self.screen.get().is_none() {
-            if let Some(address) = self.job.lines().iter().find_map(|line| sim::viewer_in(line)) {
+            let lines = self.job.lines();
+            // The CLI may have just created the repository. Record the
+            // destination as soon as the first sync names its branch.
+            if self.source.get().is_none() {
+                if let Some(branch) = lines.iter().find_map(|line| branch_in(line)) {
+                    let _ = self
+                        .source
+                        .set(build::LiveSource::new(&self.dir, branch).ok());
+                }
+            }
+            if let Some(address) = lines.iter().find_map(|line| sim::viewer_in(line)) {
                 let _ = self.screen.set(Screen::new(address));
             }
             thread::sleep(Duration::from_millis(200));
@@ -254,9 +272,16 @@ impl Session {
 
     /// What `swiftbridge sim` has printed that is worth passing on.
     pub fn progress(&self) -> Vec<String> {
-        let mut lines = current(self.job.lines().into_iter().filter(|line| worth_telling(line)).collect());
+        let mut lines = current(
+            self.job
+                .lines()
+                .into_iter()
+                .filter(|line| worth_telling(line))
+                .collect(),
+        );
         // The run's own steps are done, and the session is not handed out yet.
-        if self.job.running() && self.screen.get().is_some() && !self.ready.load(Ordering::Relaxed) {
+        if self.job.running() && self.screen.get().is_some() && !self.ready.load(Ordering::Relaxed)
+        {
             lines.retain(|line| !names_a_step_in_progress(line));
             lines.push(ui::doing(WAKING));
         }
@@ -313,9 +338,12 @@ impl Session {
             Phase::Ended if self.failed() => {
                 let lines = self.progress();
                 let from = lines.len().saturating_sub(40);
-                format!("The session ended with an error.\n{}", indented(&lines[from..]))
+                format!(
+                    "The session ended with an error.\n{}",
+                    indented(&lines[from..])
+                )
             }
-            Phase::Ended => "The session has ended and the Mac has been released.".to_string(),
+            Phase::Ended => "The local session has ended.".to_string(),
         }
     }
 
@@ -323,6 +351,9 @@ impl Session {
     /// there, on a thread of its own. Does nothing while a rebuild is going.
     pub fn rebuild(self: &Arc<Self>) -> Result<()> {
         let screen = self.screen()?.clone();
+        let source = self.source.get().cloned().flatten().ok_or_else(|| {
+            anyhow!("could not confirm the original branch and Git destination for this session")
+        })?;
         {
             let mut state = lock(&self.rebuild);
             if matches!(*state, Rebuild::Running { .. }) {
@@ -341,7 +372,7 @@ impl Session {
                     *doing = what.to_string();
                 }
             };
-            let result = sim::send_changes(&session.dir, &screen, &going, &doing);
+            let result = sim::send_changes(&session.dir, &source, &screen, &going, &doing);
             // The new app has been started, which is not yet an app that
             // shows its screen: a picture taken now is of a white one. Nor
             // is it an app that stays: one that crashes as it starts is
@@ -355,7 +386,9 @@ impl Session {
             }
             *lock(&session.rebuild) = match result {
                 Ok(Some(rebuilt)) => Rebuild::Done(rebuilt, stopped.map(Box::new)),
-                Ok(None) => Rebuild::Failed("the session ended before the rebuild was done".to_string()),
+                Ok(None) => {
+                    Rebuild::Failed("the session ended before the rebuild was done".to_string())
+                }
                 Err(err) => Rebuild::Failed(ui::plain(&err)),
             };
         });
@@ -385,28 +418,48 @@ impl Session {
         // The command ends the session cleanly when its viewer asks it to.
         if let Some(screen) = self.screen.get() {
             let _ = screen.post("stop", b"{}");
-            if self.job.wait(STOP_LIMIT).is_some() {
-                return "The session has ended and the Mac has been released.".to_string();
+            if let Some(ok) = self.job.wait(STOP_LIMIT) {
+                return if ok {
+                    "The local session ended and the stop request was accepted.".to_string()
+                } else {
+                    self.describe()
+                };
             }
         }
         // Still starting, or not answering: it is stopped from here.
         self.job.kill();
         let _ = self.job.wait(Duration::from_secs(5));
-        self.clean_up();
-        "The session was stopped and its run on GitHub cancelled.".to_string()
+        match self.clean_up() {
+            Ok(()) => "The local session stopped. Any identified GitHub run was already finished or cancellation was requested.".to_string(),
+            Err(error) => format!("The local session stopped. {error}"),
+        }
     }
 
     /// Does what `swiftbridge sim` does when it ends: cancels the run and
     /// removes the session's secret from the repository.
-    fn clean_up(&self) {
-        if let Some((slug, id)) = self.job.lines().iter().find_map(|line| build::run_in(line)) {
-            return sim::release(&slug, &id, true);
+    fn clean_up(&self) -> Result<()> {
+        // A retry can have a different run ID. Cancel the last one shown.
+        if let Some((slug, id)) = self
+            .job
+            .lines()
+            .iter()
+            .rev()
+            .filter(|line| line.contains("Session") && line.contains(" started  "))
+            .find_map(|line| build::run_in(line))
+        {
+            return sim::release(&self.dir, &slug, Some(&id), self.job.pid);
         }
         // Stopped before a run was known. The secret may be there already.
         let origin = proc::exec("git", &["remote", "get-url", "origin"], Some(&self.dir));
-        if let Some(slug) = origin.ok().filter(|out| out.ok).and_then(|out| build::parse_slug(&out.stdout)) {
-            sim::forget_token(&slug);
+        if let Some(slug) = origin
+            .ok()
+            .filter(|out| out.ok)
+            .and_then(|out| build::parse_slug(&out.stdout))
+        {
+            sim::release(&self.dir, &slug, None, self.job.pid)?;
+            bail!("No run ID was printed. Check https://github.com/{slug}/actions if startup was interrupted.");
         }
+        bail!("Could not verify the GitHub run status.")
     }
 }
 
@@ -512,7 +565,10 @@ impl Element {
     /// One line that says what it is, what it holds and where.
     pub fn describe(&self) -> String {
         let mut line = self.name();
-        line.push_str(&format!(" at ({}, {}), {} by {}", self.x, self.y, self.width, self.height));
+        line.push_str(&format!(
+            " at ({}, {}), {} by {}",
+            self.x, self.y, self.width, self.height
+        ));
         for (set, word) in [
             (self.selected, "selected"),
             (self.focused, "has the keyboard"),
@@ -530,7 +586,8 @@ impl Element {
 /// What to say of something that was not found in a list that is not the
 /// whole screen. A slow Mac cuts its list off after ten seconds, and what
 /// comes last on a screen, such as its tabs, is then missing.
-pub const CUT_SHORT: &str = "the list of the screen was cut short, so it may be there all the same. \
+pub const CUT_SHORT: &str =
+    "the list of the screen was cut short, so it may be there all the same. \
                              Look with sim_screenshot, or ask again in a moment.";
 
 /// What is on the screen at one moment.
@@ -576,7 +633,11 @@ impl Elements {
     pub fn named(&self, label: &str) -> Result<&Element> {
         let mut found = self.matching(label);
         if self.elements.is_empty() {
-            bail!("\"{}\" could not be looked for. {}", label.trim(), self.nothing());
+            bail!(
+                "\"{}\" could not be looked for. {}",
+                label.trim(),
+                self.nothing()
+            );
         }
         if found.is_empty() && self.more {
             bail!(
@@ -596,22 +657,33 @@ impl Elements {
         let narrowings: [fn(&Element) -> bool; 3] = [
             |element| !element.covered,
             |element| !element.disabled,
-            |element| !matches!(element.kind.as_str(), "text" | "image" | "heading" | "element"),
+            |element| {
+                !matches!(
+                    element.kind.as_str(),
+                    "text" | "image" | "heading" | "element"
+                )
+            },
         ];
         for keep in narrowings {
-            let fewer: Vec<&Element> = found.iter().copied().filter(|element| keep(element)).collect();
+            let fewer: Vec<&Element> = found
+                .iter()
+                .copied()
+                .filter(|element| keep(element))
+                .collect();
             if !fewer.is_empty() {
                 found = fewer;
             }
         }
         match found.as_slice() {
             [only] => Ok(*only),
-            several => bail!(
+            several => {
+                bail!(
                 "\"{}\" fits {} things on the screen. Tap the one you mean by its position:\n{}",
                 label.trim(),
                 several.len(),
                 several.iter().map(|element| element.describe()).collect::<Vec<_>>().join("\n")
-            ),
+            )
+            }
         }
     }
 
@@ -620,9 +692,13 @@ impl Elements {
     pub fn matching(&self, label: &str) -> Vec<&Element> {
         let wanted = label.trim().to_lowercase();
         let all = || self.elements.iter();
-        let mut found: Vec<&Element> = all().filter(|element| element.called().to_lowercase() == wanted).collect();
+        let mut found: Vec<&Element> = all()
+            .filter(|element| element.called().to_lowercase() == wanted)
+            .collect();
         if found.is_empty() && !wanted.is_empty() {
-            found = all().filter(|element| element.called().to_lowercase().contains(&wanted)).collect();
+            found = all()
+                .filter(|element| element.called().to_lowercase().contains(&wanted))
+                .collect();
         }
         found
     }
@@ -672,7 +748,9 @@ impl AppLog {
     /// them, whatever its capitals.
     pub fn describe(&self, lines: usize, containing: Option<&str>) -> String {
         let containing = containing.map(str::trim).filter(|words| !words.is_empty());
-        let with = containing.map(|words| format!(" with \"{words}\" in it")).unwrap_or_default();
+        let with = containing
+            .map(|words| format!(" with \"{words}\" in it"))
+            .unwrap_or_default();
         let mut text = match self.running {
             Some(true) => "The app is running.",
             Some(false) => "The app is not running: it stopped or crashed.",
@@ -680,9 +758,21 @@ impl AppLog {
         }
         .to_string();
         if let Some(crash) = &self.crash {
-            let again = if self.running == Some(true) { ", and was started again since" } else { "" };
-            let kind = if crash.kind.is_empty() { "the report does not say how" } else { crash.kind.as_str() };
-            let at = if crash.at.is_empty() { String::new() } else { format!(" at {}", crash.at) };
+            let again = if self.running == Some(true) {
+                ", and was started again since"
+            } else {
+                ""
+            };
+            let kind = if crash.kind.is_empty() {
+                "the report does not say how"
+            } else {
+                crash.kind.as_str()
+            };
+            let at = if crash.at.is_empty() {
+                String::new()
+            } else {
+                format!(" at {}", crash.at)
+            };
             text.push_str(&format!("\nIt crashed{at}{again}: {kind}."));
             if !crash.said.is_empty() {
                 text.push_str(&format!("\n{}", indented(&crash.said)));
@@ -742,7 +832,11 @@ fn last_lines(text: &str, most: usize, containing: Option<&str>) -> (Vec<String>
         .lines()
         .map(str::trim_end)
         .filter(|line| !line.is_empty())
-        .filter(|line| wanted.as_ref().is_none_or(|wanted| line.to_lowercase().contains(wanted)))
+        .filter(|line| {
+            wanted
+                .as_ref()
+                .is_none_or(|wanted| line.to_lowercase().contains(wanted))
+        })
         .collect();
     let from = all.len().saturating_sub(most);
     let lines = all[from..]
@@ -762,7 +856,9 @@ fn last_lines(text: &str, most: usize, containing: Option<&str>) -> (Vec<String>
 fn message(line: &str) -> String {
     // "2026-12-06 14:55:14.558756+0000 Skyline[4601:34467] the message"
     let said = match line.split_once("] ") {
-        Some((start, said)) if start.starts_with(|first: char| first.is_ascii_digit()) && start.contains('[') => {
+        Some((start, said))
+            if start.starts_with(|first: char| first.is_ascii_digit()) && start.contains('[') =>
+        {
             said
         }
         _ => line,
@@ -794,8 +890,13 @@ const COUNT_ROOM: usize = 40;
 /// system writes the same two lines among an app's errors at every key that
 /// is pressed, and they bury what the app wrote itself.
 fn once(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
-    let mut written: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut written: std::collections::HashMap<String, (usize, usize)> =
+        std::collections::HashMap::new();
     for (at, line) in lines.iter().enumerate() {
         let known = written.entry(message(line)).or_insert((0, at));
         *known = (known.0 + 1, at);
@@ -888,6 +989,36 @@ impl Ask for Screen {
     }
 }
 
+/// Validate before clearing the field or sending any prefix. The agent
+/// counts Unicode scalars, but a paste boundary must also preserve a
+/// combining accent, emoji modifier or Windows line ending.
+fn text_parts(text: &str) -> Result<Vec<(&str, usize)>> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\u{8}'))
+    {
+        bail!("The text contains an unsupported control character. No input was sent.");
+    }
+    let mut parts = Vec::new();
+    let (mut start, mut count) = (0, 0);
+    for (offset, cluster) in text.grapheme_indices(true) {
+        let size = cluster.chars().count();
+        if size > TEXT_AT_ONCE {
+            bail!("One character exceeds the simulator's input limit. No input was sent.");
+        }
+        if count + size > TEXT_AT_ONCE {
+            parts.push((&text[start..offset], count));
+            start = offset;
+            count = 0;
+        }
+        count += size;
+    }
+    if count > 0 {
+        parts.push((&text[start..], count));
+    }
+    Ok(parts)
+}
+
 impl Screen {
     pub fn new(address: &str) -> Screen {
         Screen {
@@ -944,6 +1075,7 @@ impl Screen {
         let reply = reply?;
         match reply.status {
             200 | 204 => Ok(reply),
+            410 if reply.device_lost() => Err(sim::DeviceLost.into()),
             sim::AWAY => {
                 // Unless it is said that nothing was sent, something may have been.
                 let sent = serde_json::from_slice::<Value>(&reply.body)
@@ -990,12 +1122,16 @@ impl Screen {
             .as_u64()
             .filter(|cores| *cores > 0)
             .map(|cores| format!("{cores}-core Mac"));
-        let device = [info["device"].as_str(), info["runtime"].as_str(), mac.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let device = [
+            info["device"].as_str(),
+            info["runtime"].as_str(),
+            mac.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
         if let Some(running) = info["app_running"].as_bool() {
             self.stopped.store(!running, Ordering::Relaxed);
         }
@@ -1022,7 +1158,14 @@ impl Screen {
         let until = Instant::now() + PICTURE_LIMIT;
         let first = Self::accepted(self.ask_again("frame?after=0"))?;
         let after = match first.status {
-            200 => first.frame.as_deref().and_then(|number| number.parse::<u64>().ok()).unwrap_or(0) + 1,
+            200 => {
+                first
+                    .frame
+                    .as_deref()
+                    .and_then(|number| number.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1
+            }
             _ => 0,
         };
         loop {
@@ -1037,8 +1180,10 @@ impl Screen {
                 };
                 *lock(&self.shown) = Some(size);
                 // The Mac says along with a picture when the app in it has stopped.
-                self.stopped
-                    .store(reply.app.as_deref() == Some(sim::APP_STOPPED), Ordering::Relaxed);
+                self.stopped.store(
+                    reply.app.as_deref() == Some(sim::APP_STOPPED),
+                    Ordering::Relaxed,
+                );
                 return Ok(picture);
             }
             if Instant::now() >= until {
@@ -1067,7 +1212,11 @@ impl Screen {
             self.learn()?;
         }
         let facts = lock(&self.facts);
-        let (across, down) = if facts.fractions { (1.0, 1.0) } else { facts.points };
+        let (across, down) = if facts.fractions {
+            (1.0, 1.0)
+        } else {
+            facts.points
+        };
         let round = |value: f64| (value * 10_000.0).round() / 10_000.0;
         Ok((round(x / width * across), round(y / height * down)))
     }
@@ -1101,7 +1250,8 @@ impl Screen {
             }
         }
         Self::accepted(Ok(reply))?;
-        let body = body.ok_or_else(|| anyhow!("the list of what is on the screen could not be read"))?;
+        let body =
+            body.ok_or_else(|| anyhow!("the list of what is on the screen could not be read"))?;
 
         if !lock(&self.facts).known {
             self.learn()?;
@@ -1109,18 +1259,29 @@ impl Screen {
         let facts = lock(&self.facts);
         // The reverse of `place`: from fractions of the picture, or the
         // device's points, to the picture's pixels.
-        let (across, down) = if facts.fractions { (1.0, 1.0) } else { facts.points };
+        let (across, down) = if facts.fractions {
+            (1.0, 1.0)
+        } else {
+            facts.points
+        };
         let (across, down) = (
             f64::from(width) / across.max(f64::MIN_POSITIVE),
             f64::from(height) / down.max(f64::MIN_POSITIVE),
         );
-        let listed = body["elements"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let listed = body["elements"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let elements = listed
             .iter()
             .filter_map(|element| {
-                let number = |name: &str| element[name].as_f64().filter(|number| number.is_finite());
+                let number =
+                    |name: &str| element[name].as_f64().filter(|number| number.is_finite());
                 let (width, height) = (number("width")? * across, number("height")? * down);
-                let middle = (number("x")? * across + width / 2.0, number("y")? * down + height / 2.0);
+                let middle = (
+                    number("x")? * across + width / 2.0,
+                    number("y")? * down + height / 2.0,
+                );
                 // An element may name the place where a touch should land.
                 let touch = match (number("touch_x"), number("touch_y")) {
                     (Some(x), Some(y)) => (x * across, y * down),
@@ -1154,19 +1315,33 @@ impl Screen {
     /// still arriving, or that names nothing while it changes, has the
     /// element a moment later. The list that comes back is the last one
     /// read, with or without the element.
-    pub fn looked_for(&self, label: &str, patience: Duration, going: &dyn Fn() -> bool) -> Result<Elements> {
+    pub fn looked_for(
+        &self,
+        label: &str,
+        patience: Duration,
+        going: &dyn Fn() -> bool,
+    ) -> Result<Elements> {
         let seen = self.elements()?;
         if !seen.matching(label).is_empty() {
             return Ok(seen);
         }
-        Ok(self.wait_for(label, false, patience, going).seen.unwrap_or(seen))
+        Ok(self
+            .wait_for(label, false, patience, going)
+            .seen
+            .unwrap_or(seen))
     }
 
     /// Waits until an element that `label` fits is on the screen, or with
     /// `gone` until none is, for as long as `limit` and `going` allow. A
     /// screen that cannot be read at the moment is asked about again: the
     /// Mac may have dropped out, or not be describing its screen yet.
-    pub fn wait_for(&self, label: &str, gone: bool, limit: Duration, going: &dyn Fn() -> bool) -> Waited {
+    pub fn wait_for(
+        &self,
+        label: &str,
+        gone: bool,
+        limit: Duration,
+        going: &dyn Fn() -> bool,
+    ) -> Waited {
         let began = Instant::now();
         let mut seen = None;
         let mut trouble: Option<String>;
@@ -1177,13 +1352,23 @@ impl Screen {
                     seen = Some(now);
                     trouble = None;
                     if met {
-                        return Waited { met, after: began.elapsed(), seen, trouble };
+                        return Waited {
+                            met,
+                            after: began.elapsed(),
+                            seen,
+                            trouble,
+                        };
                     }
                 }
                 Err(err) => trouble = Some(err.to_string()),
             }
             if began.elapsed() >= limit || !going() {
-                return Waited { met: false, after: began.elapsed(), seen, trouble };
+                return Waited {
+                    met: false,
+                    after: began.elapsed(),
+                    seen,
+                    trouble,
+                };
             }
             thread::sleep(Duration::from_millis(600));
         }
@@ -1223,7 +1408,10 @@ impl Screen {
         }
         let body = serde_json::from_slice::<Value>(&reply.body).ok();
         if reply.status == 502 {
-            let why = body.as_ref().and_then(|body| body["error"].as_str()).unwrap_or("the Mac could not read it");
+            let why = body
+                .as_ref()
+                .and_then(|body| body["error"].as_str())
+                .unwrap_or("the Mac could not read it");
             bail!("What the app printed could not be read: {why}. Try again in a moment.");
         }
         Self::accepted(Ok(reply))?;
@@ -1232,7 +1420,13 @@ impl Screen {
         let lines = |value: &Value| -> Vec<String> {
             value
                 .as_array()
-                .map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let crash = &body["crash"];
@@ -1290,19 +1484,29 @@ impl Screen {
 
     /// Types text into whatever has the keyboard. A line break presses
     /// Return, a tab presses Tab and a backspace character deletes.
-    pub fn type_text(&self, text: &str) -> Result<()> {
-        let characters: Vec<char> = text.chars().collect();
+    pub fn type_text(&self, text: &str, replace: bool) -> Result<()> {
+        let parts = text_parts(text)?;
+        if replace {
+            self.clear().map_err(|err| match text.is_empty() {
+                true => err,
+                false => anyhow!("{err} The text was not typed."),
+            })?;
+        }
         let mut typed = 0;
-        for part in characters.chunks(TEXT_AT_ONCE) {
-            let text: String = part.iter().collect();
-            if let Err(err) = self.send("type", &json!({ "text": text }), "text") {
+        for (part, size) in parts {
+            if let Err(err) = self.send("type", &json!({ "text": part }), "text") {
                 // Text goes in parts, and the parts before this one arrived.
-                match typed {
-                    0 => return Err(err),
-                    typed => bail!("The first {typed} characters were typed. Then: {err}"),
-                }
+                let error = match typed {
+                    0 => err,
+                    typed => anyhow!("The first {typed} characters were typed. Then: {err}"),
+                };
+                return Err(if replace {
+                    anyhow!("The field was emptied. {error}")
+                } else {
+                    error
+                });
             }
-            typed += part.len();
+            typed += size;
         }
         Ok(())
     }
@@ -1323,7 +1527,12 @@ impl Screen {
     /// Sends something that changes the simulator: once, never again by
     /// itself, since a tap that arrives twice is two taps.
     fn send(&self, path: &str, body: &Value, what: &str) -> Result<()> {
-        Self::done(self.post(path, body.to_string().as_bytes()), what)
+        let reply = self.post(path, body.to_string().as_bytes());
+        // Even a customized agent's error may echo a rejected value.
+        if path == "type" && reply.as_ref().is_ok_and(|r| r.status == 400) {
+            bail!("The simulator refused the text. Check the field before trying again.");
+        }
+        Self::done(reply, what)
     }
 
     /// Whether what was sent was done. When the Mac did not answer, that
@@ -1355,9 +1564,27 @@ mod tests {
     use super::*;
     use tiny_http::{Header, Response, Server};
 
+    #[test]
+    fn a_lost_simulator_is_not_a_retryable_tunnel_failure() {
+        let reply = Reply {
+            status: 410,
+            kind: "application/json".into(),
+            body: br#"{"code":"simulator_unavailable"}"#.to_vec(),
+            frame: None,
+            app: None,
+        };
+        let error = Screen::accepted(Ok(reply)).err().unwrap();
+        assert!(error.is::<sim::DeviceLost>());
+        assert!(error.to_string().contains("fresh runner"));
+    }
+
     /// Stands in for the viewer that `swiftbridge sim` serves. Returns its
     /// address and everything it is asked, as "METHOD path body".
-    fn viewer(mode: &'static str, size: (u16, u16), points: (u32, u32)) -> (String, Arc<Mutex<Vec<String>>>) {
+    fn viewer(
+        mode: &'static str,
+        size: (u16, u16),
+        points: (u32, u32),
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let server = Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1368,19 +1595,39 @@ mod tests {
                 let _ = request.as_reader().read_to_string(&mut body);
                 let url = request.url().to_string();
                 let path = url.strip_prefix("/abc123/").unwrap_or("?").to_string();
-                seen.lock().unwrap().push(format!("{} {path} {body}", request.method()).trim().to_string());
+                seen.lock().unwrap().push(
+                    format!("{} {path} {body}", request.method())
+                        .trim()
+                        .to_string(),
+                );
 
                 let json = |text: String| {
-                    Response::from_string(text)
-                        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+                    Response::from_string(text).with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    )
                 };
                 // In the mode "crashed" the app has stopped, and every answer says so.
                 let crashed = mode == "crashed";
                 // How often this has been asked, this time included.
-                let times = |start: &str| seen.lock().unwrap().iter().filter(|line| line.starts_with(start)).count();
+                let times = |start: &str| {
+                    seen.lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|line| line.starts_with(start))
+                        .count()
+                };
                 let sending = request.method().as_str() == "POST";
-                let lost = || json(r#"{"error":"the simulator is not reachable"}"#.to_string()).with_status_code(sim::AWAY);
-                let _ = if (mode == "lost" && sending) || (mode == "halfway" && sending && times("POST") >= 2) {
+                let lost = || {
+                    json(r#"{"error":"the simulator is not reachable"}"#.to_string())
+                        .with_status_code(sim::AWAY)
+                };
+                let _ = if mode == "echo" && path == "type" {
+                    request.respond(
+                        json(r#"{"error":"private text"}"#.to_owned()).with_status_code(400),
+                    )
+                } else if (mode == "lost" && sending)
+                    || (mode == "halfway" && sending && times("POST") >= 2)
+                {
                     // The Mac did not answer, and may have done what was asked.
                     request.respond(lost())
                 } else if mode == "unreached" && sending {
@@ -1405,7 +1652,8 @@ mod tests {
                         .with_header(Header::from_bytes("Content-Type", "image/jpeg").unwrap())
                         .with_header(Header::from_bytes("X-Frame", number.to_string()).unwrap());
                     if crashed {
-                        picture = picture.with_header(Header::from_bytes("X-App", "stopped").unwrap());
+                        picture =
+                            picture.with_header(Header::from_bytes("X-App", "stopped").unwrap());
                     }
                     request.respond(picture)
                 } else if path == "logs" && crashed {
@@ -1421,26 +1669,35 @@ mod tests {
                     ))
                 } else if path == "logs" && mode == "blind" {
                     request.respond(
-                        json(r#"{"error":"what the app printed could not be read"}"#.to_string()).with_status_code(502),
+                        json(r#"{"error":"what the app printed could not be read"}"#.to_string())
+                            .with_status_code(502),
                     )
                 } else if path == "logs" && mode == "points" {
                     // A session whose files are from before there was such a thing.
                     request.respond(Response::from_string("not found").with_status_code(404))
                 } else if path == "logs" {
                     request.respond(json(
-                        r#"{"running":true,"watched":true,"output":"","errors":"","crash":null}"#.to_string(),
+                        r#"{"running":true,"watched":true,"output":"","errors":"","crash":null}"#
+                            .to_string(),
                     ))
                 } else if path == "elements" && mode == "waking" {
                     request.respond(
-                        json(r#"{"error":"the device is not describing its screen yet"}"#.to_string()).with_status_code(503),
+                        json(
+                            r#"{"error":"the device is not describing its screen yet"}"#
+                                .to_string(),
+                        )
+                        .with_status_code(503),
                     )
                 } else if path == "elements" && mode == "arriving" && times("GET elements") < 3 {
                     request.respond(json(r#"{"elements":[],"more":false}"#.to_string()))
                 } else if path == "elements" && mode == "silent" {
-                    request.respond(json(r#"{"elements":[],"more":false,"silent":95}"#.to_string()))
+                    request.respond(json(
+                        r#"{"elements":[],"more":false,"silent":95}"#.to_string(),
+                    ))
                 } else if path == "elements" && mode == "blind" {
                     request.respond(
-                        json(r#"{"error":"what is on the screen could not be read"}"#.to_string()).with_status_code(502),
+                        json(r#"{"error":"what is on the screen could not be read"}"#.to_string())
+                            .with_status_code(502),
                     )
                 } else if path == "elements" && mode == "window" {
                     request.respond(json(
@@ -1459,9 +1716,15 @@ mod tests {
                             .to_string(),
                     ))
                 } else if path == "away" {
-                    request.respond(json(r#"{"error":"the simulator is not reachable"}"#.to_string()).with_status_code(sim::AWAY))
+                    request.respond(
+                        json(r#"{"error":"the simulator is not reachable"}"#.to_string())
+                            .with_status_code(sim::AWAY),
+                    )
                 } else if body.contains("\"x\":0.0") {
-                    request.respond(json(r#"{"error":"position out of range"}"#.to_string()).with_status_code(400))
+                    request.respond(
+                        json(r#"{"error":"position out of range"}"#.to_string())
+                            .with_status_code(400),
+                    )
                 } else {
                     request.respond(json(r#"{"ok":true}"#.to_string()))
                 };
@@ -1478,7 +1741,10 @@ mod tests {
         assert_eq!(picture.kind, "image/jpeg");
         assert_eq!(picture.size(), Some((400, 800)));
         // The newest picture was number 1, so the one after number 2 is taken.
-        assert_eq!(*asked.lock().unwrap(), ["GET frame?after=0", "GET frame?after=2"]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["GET frame?after=0", "GET frame?after=2"]
+        );
     }
 
     #[test]
@@ -1489,9 +1755,15 @@ mod tests {
         screen.tap(100.0, 600.0).unwrap();
         screen.swipe((200.0, 700.0), (200.0, 100.0), 0.3).unwrap();
         let asked = asked.lock().unwrap();
-        assert!(asked.contains(&r#"POST tap {"x":0.25,"y":0.75}"#.to_string()), "{asked:?}");
         assert!(
-            asked.contains(&r#"POST swipe {"seconds":0.3,"x1":0.5,"x2":0.5,"y1":0.875,"y2":0.125}"#.to_string()),
+            asked.contains(&r#"POST tap {"x":0.25,"y":0.75}"#.to_string()),
+            "{asked:?}"
+        );
+        assert!(
+            asked.contains(
+                &r#"POST swipe {"seconds":0.3,"x1":0.5,"x2":0.5,"y1":0.875,"y2":0.125}"#
+                    .to_string()
+            ),
             "{asked:?}"
         );
     }
@@ -1504,7 +1776,10 @@ mod tests {
         screen.look().unwrap();
         screen.tap(100.5, 218.5).unwrap();
         let asked = asked.lock().unwrap();
-        assert!(asked.contains(&r#"POST tap {"x":201.0,"y":437.0}"#.to_string()), "{asked:?}");
+        assert!(
+            asked.contains(&r#"POST tap {"x":201.0,"y":437.0}"#.to_string()),
+            "{asked:?}"
+        );
     }
 
     #[test]
@@ -1524,21 +1799,77 @@ mod tests {
         screen.look().unwrap();
         let refused = screen.tap(401.0, 10.0).unwrap_err().to_string();
         assert!(refused.contains("outside the screenshot"), "{refused}");
-        assert!(!asked.lock().unwrap().iter().any(|line| line.starts_with("POST")));
+        assert!(!asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("POST")));
     }
 
     #[test]
     fn long_text_is_typed_in_parts_the_simulator_takes() {
         let (address, asked) = viewer("window", (400, 800), (400, 800));
         let screen = Screen::new(&address);
-        screen.type_text(&"é".repeat(450)).unwrap();
+        screen.type_text(&"é".repeat(450), false).unwrap();
         let asked = asked.lock().unwrap();
         let lengths: Vec<usize> = asked
             .iter()
             .filter_map(|line| line.strip_prefix("POST type "))
-            .map(|body| serde_json::from_str::<Value>(body).unwrap()["text"].as_str().unwrap().chars().count())
+            .map(|body| {
+                serde_json::from_str::<Value>(body).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .count()
+            })
             .collect();
         assert_eq!(lengths, [200, 200, 50]);
+    }
+
+    #[test]
+    fn text_chunks_preserve_accents_emojis_and_windows_line_endings() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        let prefix = "a".repeat(TEXT_AT_ONCE - 1);
+        for cluster in ["e\u{301}", "👋🏽", "👩‍💻", "🇧🇪", "\r\n"] {
+            let suffix = format!("{cluster} België");
+            screen
+                .type_text(&format!("{prefix}{suffix}"), false)
+                .unwrap();
+            let mut messages = asked.lock().unwrap();
+            let parts: Vec<_> = messages
+                .iter()
+                .filter_map(|line| line.strip_prefix("POST type "))
+                .map(|body| {
+                    serde_json::from_str::<Value>(body).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(parts, [prefix.clone(), suffix]);
+            messages.clear();
+        }
+    }
+
+    #[test]
+    fn invalid_input_never_empties_a_field_or_echoes_its_contents() {
+        let (address, asked) = viewer("window", (400, 800), (400, 800));
+        let screen = Screen::new(&address);
+        for invalid in [
+            format!("private {}\0", "a".repeat(220)),
+            format!("private e{}", "\u{301}".repeat(200)),
+        ] {
+            let problem = screen.type_text(&invalid, true).unwrap_err().to_string();
+            assert!(!problem.contains("private") && problem.contains("No input was sent"));
+        }
+        assert!(asked.lock().unwrap().is_empty());
+        let (address, _) = viewer("echo", (400, 800), (400, 800));
+        let issue = Screen::new(&address)
+            .type_text("private text", false)
+            .unwrap_err()
+            .to_string();
+        assert!(issue.contains("refused") && !issue.contains("private"));
     }
 
     #[test]
@@ -1548,7 +1879,10 @@ mod tests {
         screen.look().unwrap();
         let refused = screen.tap(0.0, 0.0).unwrap_err().to_string();
         assert!(refused.contains("position out of range"), "{refused}");
-        let away = Screen::accepted(screen.get("away")).err().unwrap().to_string();
+        let away = Screen::accepted(screen.get("away"))
+            .err()
+            .unwrap()
+            .to_string();
         assert!(away.contains("did not answer"), "{away}");
     }
 
@@ -1569,20 +1903,32 @@ mod tests {
         );
 
         let button = &seen.elements[2];
-        assert_eq!((button.x, button.y, button.width, button.height), (200.0, 440.0, 200.0, 80.0));
+        assert_eq!(
+            (button.x, button.y, button.width, button.height),
+            (200.0, 440.0, 200.0, 80.0)
+        );
         assert!(button.disabled && !button.focused);
-        assert_eq!(button.describe(), "button \"Sign in\" at (200, 440), 200 by 80, disabled");
+        assert_eq!(
+            button.describe(),
+            "button \"Sign in\" at (200, 440), 200 by 80, disabled"
+        );
         assert_eq!(
             seen.elements[1].describe(),
             "text field = \"Email\" at (200, 420), 320 by 40, has the keyboard"
         );
         assert!(seen.describe().ends_with("(and more, which is not listed)"));
         // A switch says where to touch it, which is not its middle.
-        assert_eq!(seen.elements[0].describe(), "switch \"Clouds\" = \"1\" at (320, 100), 320 by 40");
+        assert_eq!(
+            seen.elements[0].describe(),
+            "switch \"Clouds\" = \"1\" at (320, 100), 320 by 40"
+        );
 
         // A tap on an element's middle lands where the simulator has it.
         screen.tap(button.x, button.y).unwrap();
-        assert_eq!(asked.lock().unwrap().last().unwrap(), r#"POST tap {"x":0.5,"y":0.55}"#);
+        assert_eq!(
+            asked.lock().unwrap().last().unwrap(),
+            r#"POST tap {"x":0.5,"y":0.55}"#
+        );
     }
 
     #[test]
@@ -1593,7 +1939,10 @@ mod tests {
         screen.look().unwrap();
         let seen = screen.elements().unwrap();
         let button = &seen.elements[0];
-        assert_eq!((button.x, button.y, button.width, button.height), (100.0, 163.0, 180.0, 25.0));
+        assert_eq!(
+            (button.x, button.y, button.width, button.height),
+            (100.0, 163.0, 180.0, 25.0)
+        );
         assert!(!seen.more);
     }
 
@@ -1627,10 +1976,21 @@ mod tests {
         let missing = screen.wait_for("Sign out", false, Duration::from_millis(1500), &|| true);
         assert!(!missing.met && missing.after >= Duration::from_millis(1500));
         assert!(missing.seen.is_some() && missing.trouble.is_none());
-        assert!(asked.lock().unwrap().len() - before >= 2, "it was asked about more than once");
+        assert!(
+            asked.lock().unwrap().len() - before >= 2,
+            "it was asked about more than once"
+        );
         // Waiting for it to be gone is the other way round.
-        assert!(screen.wait_for("Sign out", true, Duration::from_secs(5), &|| true).met);
-        assert!(!screen.wait_for("Sign in", true, Duration::from_millis(700), &|| true).met);
+        assert!(
+            screen
+                .wait_for("Sign out", true, Duration::from_secs(5), &|| true)
+                .met
+        );
+        assert!(
+            !screen
+                .wait_for("Sign in", true, Duration::from_millis(700), &|| true)
+                .met
+        );
         // A session that has ended is not waited on.
         let ended = screen.wait_for("Sign out", false, Duration::from_secs(30), &|| false);
         assert!(!ended.met && ended.after < Duration::from_secs(2));
@@ -1638,7 +1998,8 @@ mod tests {
         // A screen that cannot be read is asked about again, and the reason
         // is kept for the answer.
         let (address, _) = viewer("waking", (400, 800), (400, 800));
-        let waking = Screen::new(&address).wait_for("Sign in", false, Duration::from_millis(900), &|| true);
+        let waking =
+            Screen::new(&address).wait_for("Sign in", false, Duration::from_millis(900), &|| true);
         assert!(!waking.met && waking.seen.is_none());
         assert!(waking.trouble.unwrap().contains("still getting ready"));
     }
@@ -1649,35 +2010,59 @@ mod tests {
         // does that is changing. A tap by label used to fail on the first.
         let (address, asked) = viewer("arriving", (400, 800), (400, 800));
         let screen = Screen::new(&address);
-        let seen = screen.looked_for("Sign in", Duration::from_secs(10), &|| true).unwrap();
-        assert_eq!(seen.named("sign in").unwrap().describe(), "button \"Sign in\" at (200, 326), 360 by 50");
+        let seen = screen
+            .looked_for("Sign in", Duration::from_secs(10), &|| true)
+            .unwrap();
+        assert_eq!(
+            seen.named("sign in").unwrap().describe(),
+            "button \"Sign in\" at (200, 326), 360 by 50"
+        );
         let reads = |asked: &Arc<Mutex<Vec<String>>>| {
-            asked.lock().unwrap().iter().filter(|line| line.as_str() == "GET elements").count()
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.as_str() == "GET elements")
+                .count()
         };
         assert_eq!(reads(&asked), 3);
 
         // One that is there is read once, and nothing is waited for.
         let (address, asked) = viewer("points", (201, 437), (402, 874));
         let began = Instant::now();
-        let seen = Screen::new(&address).looked_for("Sign in", Duration::from_secs(10), &|| true).unwrap();
+        let seen = Screen::new(&address)
+            .looked_for("Sign in", Duration::from_secs(10), &|| true)
+            .unwrap();
         assert!(seen.named("Sign in").is_ok() && began.elapsed() < Duration::from_secs(2));
         assert_eq!(reads(&asked), 1);
 
         // One that never comes: the patience runs out, and the list read
         // last is what the answer is made from.
         let began = Instant::now();
-        let seen = Screen::new(&address).looked_for("Sign out", Duration::from_millis(1200), &|| true).unwrap();
-        assert!(began.elapsed() >= Duration::from_millis(1200) && began.elapsed() < Duration::from_secs(5));
+        let seen = Screen::new(&address)
+            .looked_for("Sign out", Duration::from_millis(1200), &|| true)
+            .unwrap();
+        assert!(
+            began.elapsed() >= Duration::from_millis(1200)
+                && began.elapsed() < Duration::from_secs(5)
+        );
         let none = seen.named("Sign out").unwrap_err().to_string();
-        assert!(none.starts_with("Nothing on the screen is called \"Sign out\""), "{none}");
+        assert!(
+            none.starts_with("Nothing on the screen is called \"Sign out\""),
+            "{none}"
+        );
 
         // A session that has ended is not waited on, and a screen that
         // cannot be read at all is an error, as before.
         let began = Instant::now();
-        assert!(Screen::new(&address).looked_for("Sign out", Duration::from_secs(30), &|| false).is_ok());
+        assert!(Screen::new(&address)
+            .looked_for("Sign out", Duration::from_secs(30), &|| false)
+            .is_ok());
         assert!(began.elapsed() < Duration::from_secs(3));
         let (address, _) = viewer("blind", (400, 800), (400, 800));
-        assert!(Screen::new(&address).looked_for("Sign in", Duration::from_secs(1), &|| true).is_err());
+        assert!(Screen::new(&address)
+            .looked_for("Sign in", Duration::from_secs(1), &|| true)
+            .is_err());
     }
 
     #[test]
@@ -1687,7 +2072,10 @@ mod tests {
         let seen = Screen::new(&address).elements().unwrap();
         assert!(seen.more);
         let none = seen.named("Notes").unwrap_err().to_string();
-        assert!(none.starts_with("Nothing that could be listed is called \"Notes\", but the list"), "{none}");
+        assert!(
+            none.starts_with("Nothing that could be listed is called \"Notes\", but the list"),
+            "{none}"
+        );
         assert!(none.contains("it may be there all the same"), "{none}");
         // What is in the list is found as ever.
         assert!(seen.named("Clouds").is_ok());
@@ -1710,7 +2098,10 @@ mod tests {
             branch_in("  ✓ Source synced  no local changes · feature/sign-in@1a2b3c4").as_deref(),
             Some("feature/sign-in")
         );
-        assert_eq!(branch_in("  ✓ Session #39 started  https://github.com/o/n/actions/runs/1"), None);
+        assert_eq!(
+            branch_in("  ✓ Session #39 started  https://github.com/o/n/actions/runs/1"),
+            None
+        );
         assert_eq!(branch_in("  ✓ Source synced"), None);
     }
 
@@ -1725,7 +2116,11 @@ mod tests {
         ]);
         assert_eq!(
             current(printed.clone()),
-            lines(&["  ✓ Source synced", "  ✓ Compile                        58s", "  … Boot simulator"])
+            lines(&[
+                "  ✓ Source synced",
+                "  ✓ Compile                        58s",
+                "  … Boot simulator"
+            ])
         );
         // Once anything follows it, the step is over.
         let mut done = printed;
@@ -1765,19 +2160,30 @@ mod tests {
         assert!(seen.elements.is_empty());
         assert_eq!(seen.silent, Some(95));
         let nothing = seen.nothing();
-        assert!(nothing.contains("described nothing on its screen in the 95 seconds"), "{nothing}");
+        assert!(
+            nothing.contains("described nothing on its screen in the 95 seconds"),
+            "{nothing}"
+        );
         assert!(nothing.contains("has not started"), "{nothing}");
         assert!(!nothing.contains("has a name"), "{nothing}");
         // A tap by name says the same, and not that the name is missing.
         let unfound = seen.named("Sign in").unwrap_err().to_string();
-        assert!(unfound.starts_with("\"Sign in\" could not be looked for."), "{unfound}");
+        assert!(
+            unfound.starts_with("\"Sign in\" could not be looked for."),
+            "{unfound}"
+        );
         assert!(unfound.contains("ask again"), "{unfound}");
 
         // One that has described a screen before does have an empty screen.
         let empty = screenful(Vec::new());
-        assert!(empty.nothing().starts_with("Nothing on the screen has a name."));
+        assert!(empty
+            .nothing()
+            .starts_with("Nothing on the screen has a name."));
         let unfound = empty.named("Sign in").unwrap_err().to_string();
-        assert!(unfound.contains("Nothing on the screen has a name."), "{unfound}");
+        assert!(
+            unfound.contains("Nothing on the screen has a name."),
+            "{unfound}"
+        );
     }
 
     #[test]
@@ -1804,19 +2210,34 @@ mod tests {
         );
         // Only the end of it, when less is asked for than there is.
         let short = log.describe(1, None);
-        assert!(short.contains("What it printed (the last line):\n  Adding a note called crash\n"), "{short}");
+        assert!(
+            short.contains("What it printed (the last line):\n  Adding a note called crash\n"),
+            "{short}"
+        );
         assert!(!short.contains("2 so far"), "{short}");
         // Only the lines with some words in them, whatever their capitals.
         let some = log.describe(40, Some(" SO FAR "));
-        assert!(some.contains("What it printed with \"SO FAR\" in it (1 line):\n  Notes: 2 so far\n"), "{some}");
-        assert!(some.ends_with("It has written nothing as an error with \"SO FAR\" in it."), "{some}");
+        assert!(
+            some.contains("What it printed with \"SO FAR\" in it (1 line):\n  Notes: 2 so far\n"),
+            "{some}"
+        );
+        assert!(
+            some.ends_with("It has written nothing as an error with \"SO FAR\" in it."),
+            "{some}"
+        );
         let none = log.describe(40, Some("zebra"));
-        assert!(none.contains("It has printed nothing with \"zebra\" in it."), "{none}");
+        assert!(
+            none.contains("It has printed nothing with \"zebra\" in it."),
+            "{none}"
+        );
 
         // An app that runs and has said nothing.
         let (address, _) = viewer("window", (400, 800), (400, 800));
         let screen = Screen::new(&address);
-        assert_eq!(screen.logs().unwrap().describe(40, None), "The app is running.\nIt has printed nothing.");
+        assert_eq!(
+            screen.logs().unwrap().describe(40, None),
+            "The app is running.\nIt has printed nothing."
+        );
         assert!(!screen.app_stopped());
         // One that was started from the home screen after a crash.
         let again = AppLog {
@@ -1832,7 +2253,10 @@ mod tests {
             }),
         }
         .describe(40, None);
-        assert!(again.contains("It crashed, and was started again since: the report does not say how."), "{again}");
+        assert!(
+            again.contains("It crashed, and was started again since: the report does not say how."),
+            "{again}"
+        );
         // One that has stopped, and of which macOS has written nothing yet.
         let fresh = AppLog {
             running: Some(false),
@@ -1842,14 +2266,26 @@ mod tests {
             crash: None,
         }
         .describe(40, None);
-        assert!(fresh.contains("has not written its report of that yet"), "{fresh}");
-        assert!(fresh.ends_with("(1 line):\n  Skyline/NotesView.swift:41: Fatal error: no"), "{fresh}");
-        assert!(again.ends_with("is not kept: the lines above are from before."), "{again}");
+        assert!(
+            fresh.contains("has not written its report of that yet"),
+            "{fresh}"
+        );
+        assert!(
+            fresh.ends_with("(1 line):\n  Skyline/NotesView.swift:41: Fatal error: no"),
+            "{fresh}"
+        );
+        assert!(
+            again.ends_with("is not kept: the lines above are from before."),
+            "{again}"
+        );
 
         // A Mac that cannot read it, and a session from before it could.
         let (address, _) = viewer("blind", (400, 800), (400, 800));
         let unread = Screen::new(&address).logs().err().unwrap().to_string();
-        assert!(unread.contains("could not be read") && unread.contains("Try again"), "{unread}");
+        assert!(
+            unread.contains("could not be read") && unread.contains("Try again"),
+            "{unread}"
+        );
         let (address, _) = viewer("points", (201, 437), (402, 874));
         let old = Screen::new(&address).logs().err().unwrap().to_string();
         assert_eq!(old, "This session cannot say what the app printed.");
@@ -1862,7 +2298,12 @@ mod tests {
         screen.look().unwrap();
         let seen = screen.elements().unwrap();
         assert_eq!(seen.elements.len(), 1);
-        let times = asked.lock().unwrap().iter().filter(|line| line.as_str() == "GET elements").count();
+        let times = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.as_str() == "GET elements")
+            .count();
         assert_eq!(times, 3);
     }
 
@@ -1873,23 +2314,51 @@ mod tests {
         let screen = Screen::new(&address);
         screen.look().unwrap();
         let unsure = screen.tap(100.0, 600.0).unwrap_err().to_string();
-        assert!(unsure.contains("after the tap was sent, so it may or may not have happened"), "{unsure}");
-        assert!(unsure.contains("Look with sim_screenshot or sim_elements before sending it again"), "{unsure}");
+        assert!(
+            unsure.contains("after the tap was sent, so it may or may not have happened"),
+            "{unsure}"
+        );
+        assert!(
+            unsure.contains("Look with sim_screenshot or sim_elements before sending it again"),
+            "{unsure}"
+        );
         // It was sent once, and not again.
-        let taps = asked.lock().unwrap().iter().filter(|line| line.starts_with("POST tap")).count();
+        let taps = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("POST tap"))
+            .count();
         assert_eq!(taps, 1);
         let unsure = screen.clear().unwrap_err().to_string();
-        assert!(unsure.contains("after the emptying of the field was sent"), "{unsure}");
+        assert!(
+            unsure.contains("after the emptying of the field was sent"),
+            "{unsure}"
+        );
 
         // The Mac was never reached: nothing happened, and that is said.
         let (address, asked) = viewer("unreached", (400, 800), (400, 800));
         let screen = Screen::new(&address);
         screen.look().unwrap();
-        let unsent = screen.swipe((200.0, 700.0), (200.0, 100.0), 0.3).unwrap_err().to_string();
-        assert!(unsent.contains("so the swipe was not sent and nothing has changed"), "{unsent}");
+        let unsent = screen
+            .swipe((200.0, 700.0), (200.0, 100.0), 0.3)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unsent.contains("so the swipe was not sent and nothing has changed"),
+            "{unsent}"
+        );
         let unsent = screen.home().unwrap_err().to_string();
-        assert!(unsent.contains("the press of home was not sent"), "{unsent}");
-        let posts = asked.lock().unwrap().iter().filter(|line| line.starts_with("POST")).count();
+        assert!(
+            unsent.contains("the press of home was not sent"),
+            "{unsent}"
+        );
+        let posts = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("POST"))
+            .count();
         assert_eq!(posts, 2);
     }
 
@@ -1898,14 +2367,25 @@ mod tests {
         // The first part arrives, the second one finds the Mac gone.
         let (address, asked) = viewer("halfway", (400, 800), (400, 800));
         let screen = Screen::new(&address);
-        let stopped = screen.type_text(&"a".repeat(TEXT_AT_ONCE + 5)).unwrap_err().to_string();
+        let stopped = screen
+            .type_text(&"a".repeat(TEXT_AT_ONCE + 5), false)
+            .unwrap_err()
+            .to_string();
         assert!(
             stopped.starts_with(&format!(
                 "The first {TEXT_AT_ONCE} characters were typed. Then: The Mac did not answer after the text was sent"
             )),
             "{stopped}"
         );
-        assert_eq!(asked.lock().unwrap().iter().filter(|line| line.starts_with("POST type")).count(), 2);
+        assert_eq!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("POST type"))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1938,7 +2418,10 @@ mod tests {
         let (lines, more) = last_lines("one\ntwo\n", 5, None);
         assert_eq!((lines.len(), more), (2, false));
         let (lines, more) = last_lines("One\ntwo\nthree\n", 5, Some("O"));
-        assert_eq!((lines, more), (vec!["One".to_string(), "two".to_string()], false));
+        assert_eq!(
+            (lines, more),
+            (vec!["One".to_string(), "two".to_string()], false)
+        );
         // What the Mac handed out was itself only the end.
         let (_, more) = last_lines(&"x".repeat(MOST_KEPT), 5, None);
         assert!(more);
@@ -1965,7 +2448,9 @@ mod tests {
         // Session #53: the build tool did not find the simulator the app
         // was running on, and the answer sent the agent to look at its code.
         let device = "xcodebuild: error: Unable to find a device matching the provided destination specifier:";
-        let report = Rebuild::Done(rebuilt(&[device], true), None).report().unwrap();
+        let report = Rebuild::Done(rebuilt(&[device], true), None)
+            .report()
+            .unwrap();
         assert!(report.failed);
         assert!(
             report.text.starts_with(
@@ -1975,14 +2460,31 @@ mod tests {
             "{}",
             report.text
         );
-        assert!(report.text.contains("Call sim_reload again"), "{}", report.text);
-        assert!(report.text.ends_with(&format!("\n  {device}")), "{}", report.text);
+        assert!(
+            report.text.contains("Call sim_reload again"),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.text.ends_with(&format!("\n  {device}")),
+            "{}",
+            report.text
+        );
         assert!(!report.text.contains("did not build"), "{}", report.text);
 
         // The compiler's complaint is still the change's.
         let code = "Sources/Skyline/NotesView.swift:41:9: error: cannot find 'x' in scope";
-        let report = Rebuild::Done(rebuilt(&[code], false), None).report().unwrap();
-        assert!(report.failed && report.text.starts_with("The change did not build (1 file changed"), "{}", report.text);
+        let report = Rebuild::Done(rebuilt(&[code], false), None)
+            .report()
+            .unwrap();
+        assert!(
+            report.failed
+                && report
+                    .text
+                    .starts_with("The change did not build (1 file changed"),
+            "{}",
+            report.text
+        );
         assert!(!report.text.contains("sim_reload again"));
         assert!(Rebuild::Never.report().is_none());
     }
@@ -2000,38 +2502,67 @@ mod tests {
         };
         let mut errors: String = (558756..558772).map(haptic).collect();
         errors.push_str("2026-12-06 14:55:14.762178+0000 Skyline[4601:19438] [notes] there were 0 notes before this one\n");
-        errors.push_str("Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash\n");
+        errors
+            .push_str("Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash\n");
         errors.push_str(
             "2026-12-06 14:55:15.000001+0000 Skyline[4601:19438] Skyline/NotesView.swift:110: Fatal error: A note cannot be called crash\n",
         );
         let kept = once(&errors);
         let lines: Vec<&str> = kept.lines().collect();
         assert_eq!(lines.len(), 4, "{kept}");
-        assert!(lines[0].contains("558771") && lines[0].ends_with("(16 times, this the last)"), "{kept}");
-        assert!(lines[1].contains("CHHapticPattern.mm:487") && lines[1].ends_with("(16 times, this the last)"));
+        assert!(
+            lines[0].contains("558771") && lines[0].ends_with("(16 times, this the last)"),
+            "{kept}"
+        );
+        assert!(
+            lines[1].contains("CHHapticPattern.mm:487")
+                && lines[1].ends_with("(16 times, this the last)")
+        );
         assert!(lines[2].ends_with("[notes] there were 0 notes before this one"));
-        assert!(lines[3].starts_with("2026-12-06 14:55:15.000001") && lines[3].ends_with("(2 times, this the last)"));
+        assert!(
+            lines[3].starts_with("2026-12-06 14:55:15.000001")
+                && lines[3].ends_with("(2 times, this the last)")
+        );
 
         // A long line keeps its count: seen in session #50, where the
         // keyboard's lines, 411 characters each, had theirs cut off.
         let long = format!("[k] {}\n", "y".repeat(500));
         let (lines, _) = last_lines(&once(&long.repeat(3)), 5, None);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].ends_with("…  (3 times, this the last)"), "{}", lines[0]);
+        assert!(
+            lines[0].ends_with("…  (3 times, this the last)"),
+            "{}",
+            lines[0]
+        );
         assert!(lines[0].chars().count() <= LONGEST_LINE);
 
         // Two messages that differ in what they say stay two, and so does
         // an address that is part of another word.
         assert_eq!(once("[a] 1 note\n[a] 2 notes\n").lines().count(), 2);
-        assert_eq!(message("at 0x1149dc600 and 0xFF, box 10x20"), "at 0x and 0x, box 10x20");
-        assert_eq!(message("2026-12-06 14:55:14.5+0000 App[1:2] hello"), "hello");
+        assert_eq!(
+            message("at 0x1149dc600 and 0xFF, box 10x20"),
+            "at 0x and 0x, box 10x20"
+        );
+        assert_eq!(
+            message("2026-12-06 14:55:14.5+0000 App[1:2] hello"),
+            "hello"
+        );
         assert_eq!(message("[notes] hello"), "[notes] hello");
 
         // The app's log, as the tool gives it.
-        let log = AppLog { running: Some(true), watched: true, output: String::new(), errors, crash: None };
+        let log = AppLog {
+            running: Some(true),
+            watched: true,
+            output: String::new(),
+            errors,
+            crash: None,
+        };
         let said = log.describe(40, None);
         assert!(said.contains("(4 lines)"), "{said}");
-        assert!(said.contains("there were 0 notes before this one"), "{said}");
+        assert!(
+            said.contains("there were 0 notes before this one"),
+            "{said}"
+        );
     }
 
     fn element(kind: &str, label: &str, value: &str) -> Element {
@@ -2102,14 +2633,24 @@ mod tests {
         assert_eq!(seen.named("update").unwrap(), &seen.elements[12]);
         let behind = seen.named("doctor").unwrap();
         assert!(behind.covered);
-        assert!(behind.describe().ends_with(", behind the tab bar"), "{}", behind.describe());
+        assert!(
+            behind.describe().ends_with(", behind the tab bar"),
+            "{}",
+            behind.describe()
+        );
 
         let several = seen.named("Cancel").unwrap_err().to_string();
         assert!(several.contains("fits 2 things"), "{several}");
-        assert!(several.contains("button \"Cancel\" at (10, 20), 30 by 40"), "{several}");
+        assert!(
+            several.contains("button \"Cancel\" at (10, 20), 30 by 40"),
+            "{several}"
+        );
 
         let none = seen.named("Sign out").unwrap_err().to_string();
-        assert!(none.contains("Nothing on the screen is called \"Sign out\""), "{none}");
+        assert!(
+            none.contains("Nothing on the screen is called \"Sign out\""),
+            "{none}"
+        );
         assert!(none.contains("text field = \"Email\""), "{none}");
     }
 
@@ -2138,8 +2679,14 @@ mod tests {
     #[test]
     fn lines_for_a_person_at_a_terminal_are_not_passed_on() {
         assert!(worth_telling("  ✓ Start macOS runner             12s"));
-        assert!(!worth_telling("  › Viewer  http://127.0.0.1:62647/279a8a12eea1e488f08e19b4/"));
-        assert!(!worth_telling("    End it from the viewer, or press Ctrl+C here."));
-        assert!(!worth_telling("    Save a file and the app is rebuilt in this session."));
+        assert!(!worth_telling(
+            "  › Viewer  http://127.0.0.1:62647/279a8a12eea1e488f08e19b4/"
+        ));
+        assert!(!worth_telling(
+            "    End it from the viewer, or press Ctrl+C here."
+        ));
+        assert!(!worth_telling(
+            "    Save a file and the app is rebuilt in this session."
+        ));
     }
 }

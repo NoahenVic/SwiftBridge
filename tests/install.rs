@@ -7,7 +7,10 @@ fn both_install_methods_require_a_terminal_before_doing_anything() {
         let output = Command::new(env!("CARGO_BIN_EXE_swiftbridge"))
             .args(["install", "--method", method, "missing.ipa"])
             .env("SWIFTBRIDGE_SIDELOAD", "missing-helper")
-            .env("SWIFTBRIDGE_HOME", std::env::temp_dir().join("sb-no-terminal"))
+            .env(
+                "SWIFTBRIDGE_HOME",
+                std::env::temp_dir().join("sb-no-terminal"),
+            )
             .output()
             .unwrap();
         assert!(!output.status.success());

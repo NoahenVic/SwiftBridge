@@ -25,7 +25,8 @@ and brings a screenshot back to your terminal. No Mac required.
 </sub></p>
 
 It runs on your own GitHub account and repository. There is no SwiftBridge
-server, and your code and your GitHub sign-in go to GitHub and nowhere else.
+server. Your source stays on your PC and GitHub. If you choose to publish,
+Xcode sends the signed build to Apple.
 
 Putting an app [on your own iPhone](#on-your-own-iphone) is optional. Sign
 in with your Apple ID and choose a personal or paid team, or use a signing
@@ -37,7 +38,9 @@ and asks first. Automatic signing uses a third-party server during sign-in.
 > An AI agent can use both through the [MCP server](#for-ai-agents-mcp).
 > A build can also bring back an unsigned `.ipa`, and `swiftbridge install`
 > signs it and puts it [on your own iPhone](#on-your-own-iphone) over USB.
-> TestFlight and the App Store are not built yet.
+> [Publishing](#testflight-and-the-app-store) requires version 0.9.0 or a
+> checkout with the publishing commands. TestFlight uploads have been tested
+> with Xcode 27. App Review submission and manual release are in preview.
 
 ## Install
 
@@ -72,6 +75,9 @@ The script downloads the newest published version and checks it against
 the release's SHA-256 list. Like Setup, it puts `swiftbridge.exe` and
 `sb.exe` in `%LOCALAPPDATA%\Programs\SwiftBridge` and adds that folder to
 your PATH. Open a new terminal afterwards and run `sb doctor`.
+The PowerShell installer checks that both executables start and report
+the same version. It keeps both backups until those checks pass. If a
+check fails, the installer restores the previous files.
 
 To see what it does first, or to install somewhere else, save
 [install.ps1](install.ps1) and run it with `-To`, `-NoPath` or `-Beta`. The
@@ -152,6 +158,8 @@ The menu is short, and each line opens what belongs to it:
 - **Install on iPhone** lets you choose **Automatic signing** or **Manual
   signing**. It uses the newest `.ipa` a build brought back. If
   there is none, choosing a method starts a build for the iPhone first.
+- **Publish** checks your project, uploads to TestFlight and lets you choose
+  an existing build for App Store review. Public release is a separate choice.
 - **Manage apps** lists the apps you have worked on and any in the folders
   below the current one, so you can carry on with one from any folder. It is
   also where a new app is made: it asks where the app should go, with the
@@ -197,12 +205,24 @@ swiftbridge build
 | `swiftbridge build --ipa` | Also builds for a real iPhone and brings back an unsigned `.ipa`; see [On your own iPhone](#on-your-own-iphone) |
 | `swiftbridge device` | Chooses the simulator this app runs on, from a list, and remembers it |
 | `swiftbridge device "iPhone 17"` | Sets it by name; `--auto` goes back to the Mac's newest iPhone Pro |
-| `swiftbridge sim` | Opens a live simulator you can see and touch in your browser (prototype) |
+| `swiftbridge sim` | Opens a live simulator, reusing a matching session in an interactive terminal |
+| `swiftbridge sim --fast` | Tries a faster start on iPhone 17 Pro with iOS 26.5 for apps that build with Xcode 26 |
+| `swiftbridge sim --resume` | Reopens a running viewer without requesting a new Mac |
+| `swiftbridge sim --fresh` | Starts a new session even if one is already running |
+| `swiftbridge sim --low-bandwidth` | Starts a new session with smaller video for a slow connection |
 | `swiftbridge sim --minutes 30` | Keeps the session open longer, for working with live rebuilds |
+| `swiftbridge sim --benchmark` | Measures the [color demo](docs/live-benchmarks.md) and offers a local timing report |
 | `swiftbridge sim --settle` | Opens the session only once the simulator lists and pictures its screen quickly; for a program that reads the screen |
 | `swiftbridge install` | Asks how to sign the newest `.ipa` and puts it [on your own iPhone](#on-your-own-iphone) over USB |
 | `swiftbridge install App.ipa` | The same, for an `.ipa` you name |
 | `swiftbridge install --remove` | Takes the sideload helper away again |
+| `swiftbridge publish` | Opens the [TestFlight and App Store menu](#testflight-and-the-app-store) |
+| `swiftbridge publish check` | Checks the local project and icon offline |
+| `swiftbridge publish setup` | Reuses an iSideload or project ID, or registers a new ID and connects the app |
+| `swiftbridge publish testflight` | Archives, signs and uploads a new iOS build |
+| `swiftbridge publish status` | Shows recent builds and the review state for the current version |
+| `swiftbridge publish appstore` | Selects a build, prepares the version and asks before submitting it for review |
+| `swiftbridge publish release` | Asks Apple to release a version approved for manual release |
 | `swiftbridge doctor` | Checks your tools, GitHub sign-in and project, whether a newer version is out, and Apple's device service if you have the sideload helper |
 | `swiftbridge update` | Installs the newest version; see [Updating](#updating) |
 | `swiftbridge mcp` | Lets an AI agent build and drive the simulator; see [For AI agents](#for-ai-agents-mcp) |
@@ -210,15 +230,42 @@ swiftbridge build
 Build results land in `.swiftbridge/builds/<run number>/`: the screenshot, a
 smaller copy of it, the zipped `.app`, and a small `build.json` describing the
 simulator and toolchain. With `--ipa` the `.ipa` is there as well.
+SwiftBridge keeps partial downloads out of the numbered folders. If a
+successful download reuses a run number, the CLI prints the folder where
+it kept the previous results.
 
-Which simulators exist depends on the Xcode on the Mac, so the list comes from
-there: every build and session reports it, and the CLI keeps the latest. The
-choice is saved as `device` in the app's `swiftbridge.toml`. If the Mac does
-not have the one you asked for, it runs its newest iPhone Pro and the CLI says
-so. What the CLI remembers between runs (your apps, where new ones go, the
-simulator list, and whether you agreed to the sideload helper's warnings) is
-one file, `%APPDATA%\SwiftBridge\memory.json`; deleting it only empties
-those lists, and has the warnings shown again.
+Each build or live session reports the simulators available in that Mac's
+Xcode. The CLI keeps the latest list from your regular runner. A one-off
+`--fast` session leaves it alone. Both `sb build` and `sb sim` match
+model names regardless of case and show Apple's spelling. Set a default
+with `sb device` to save `device` in the app's `swiftbridge.toml`.
+If the requested model is missing, the Mac usually picks an available
+iPhone Pro and tells you. A request for an unavailable iPhone Duo stops.
+That way a screenshot for the store always comes from the requested model.
+The default Duo build captures the outer display in `screenshot.png`. For
+both panels in one build, use an Xcode 27.1 or later runner with Device Hub
+and the Duo runtime installed.
+
+```powershell
+sb build --device "iPhone Duo" --both-displays
+```
+
+In the same build folder, `screenshot-outer.png` is the 1398 × 2034 outer
+screen and `screenshot-inner.png` is the 2007 × 2853 inner screen. The
+dimensions reverse in landscape. The original `screenshot.png` and JPEG
+preview still show the outer screen. SwiftBridge switches panels, brings
+the app forward and checks the size and brightness of each capture. If
+the simulator reports a process ID, the Mac also checks that the app
+is still running. With `--both-displays`, the CLI verifies the dimensions
+and [PNG chunk checksums](https://www.w3.org/TR/png-3/#5Chunk-layout)
+of all three downloads before replacing previous results. Check the app
+content in both captures before uploading them. The optional capture
+needs macOS Accessibility access for Device Hub's pose buttons.
+
+What the CLI remembers between runs (your apps, where new ones go, the
+simulator list, publishing settings and whether you agreed to the sideload
+helper's warnings) is in `%APPDATA%\SwiftBridge\memory.json`. Deleting it
+clears these settings. It leaves keys in GitHub and on disk in place.
 
 ## The demo app
 
@@ -318,7 +365,8 @@ never retries on a different team.
 
 Automatic signing adds the team ID to the bundle ID. For example, a build
 of `com.example.Demo` on team `TEAM000001` installs as
-`com.example.Demo.TEAM000001`. Use the same team next time to update that
+`com.example.Demo.TEAM000001`. An IPA that already ends in that team's
+suffix keeps it once. Use the same team next time to update that
 copy. Switching teams or using the original ID with manual signing gives
 you a separate app with its own data.
 
@@ -415,12 +463,12 @@ The 7 days and the limits of a free Apple ID are Apple's and apply there too.
 
 ### The build's side
 
-`--ipa` goes with either configuration. Release is the one to keep on a phone;
-Debug is larger and slower. A project made with a version before this one has
-build workflow that cannot package an `.ipa`. `swiftbridge build --ipa`
-says so and offers to replace `.github/workflows/swiftbridge.yml` with the
-current one; if you changed that file, copy the `ipa` input and the "Package
-for iPhone" step from [the template](templates/workflow.yml) instead.
+`--ipa` works with both configurations. Use Release on a phone for a
+smaller, faster app. The CLI upgrades recognized, unmodified workflows
+automatically. If a custom workflow cannot package an `.ipa`, the
+interactive CLI offers to replace `.github/workflows/swiftbridge.yml`.
+To keep your changes, copy the `ipa` input and the "Package for iPhone"
+step from [the template](templates/workflow.yml).
 
 ## How it works
 
@@ -431,6 +479,30 @@ for iPhone" step from [the template](templates/workflow.yml) instead.
    signing needed), boots a simulator, launches the app and takes a screenshot.
 4. The CLI shows each step as it completes and downloads the results.
 
+### Xcode 27 and upgrading from 0.8.0
+
+New projects use GitHub's [`xcode-27` runner](https://github.blog/changelog/2026-10-15-xcode-27-runner-image-generally-available/).
+Existing projects keep their runner choice. To switch, set `runner = "xcode-27"`
+under `[build]` in `swiftbridge.toml`. Change only the runner line if you
+already have that section. `sb doctor` warns about
+[retiring macOS 15 images](https://github.com/actions/runner-images/issues/15456).
+
+On the next `sb build`, SwiftBridge updates an unmodified workflow from
+v0.2.0 through v0.8.0 and adds `.github/swiftbridge/sim_runtime.py`.
+If you edited the workflow, compare it with
+[the build template](templates/workflow.yml) and copy
+[the runtime helper](templates/sim_runtime.py) with it. `sb sim` refreshes
+the generated session files. It checks all four files before writing or
+syncing. If it finds local edits, save the customized files outside the
+project and move them aside before starting a new session. Compare your
+edits with the new files before applying them again.
+
+The workflows log the selected Xcode and XcodeGen versions. They verify the
+SHA-256 of [XcodeGen 2.49.1](https://github.com/yonaskolb/XcodeGen/releases/tag/2.49.1)
+before running it. To pin another release, put the version number and the
+64-character lowercase SHA-256 of its official `xcodegen.zip` on a single
+line in `.xcodegen-version` at the project root, separated by a space.
+
 Keep signing files outside the project. Builds and live simulator sessions
 check files on disk, the Git index and the commits that would reach GitHub.
 They stop for `.key`, `.p12`, `.pfx`, `.p8`, `.mobileprovision` and PEM files
@@ -438,15 +510,209 @@ containing private keys. Public PEM certificates are allowed. If SwiftBridge
 names a commit, review that commit before syncing. Deleting the file in a
 later commit leaves the earlier copy in Git history.
 
+## TestFlight and the App Store
+
+Publishing supports one iOS app in a SwiftBridge `project.yml`. Extensions,
+Watch apps, App Clips and custom entitlements still need Xcode. Use your own
+terminal. Only `publish check` runs in scripts.
+
+A developer installed and tested an app through TestFlight after uploading
+it from Windows. A follow-up upload succeeded with Xcode 27.1 and iOS SDK
+27.1, keeping iOS 17 as the app's minimum. App Review submission and public
+release still need live testing. The automated tests use local stand-ins
+for Apple and Xcode.
+
+### Connect an app once
+
+1. In `project.yml`, check `PRODUCT_BUNDLE_IDENTIFIER`, `MARKETING_VERSION`
+   and `CURRENT_PROJECT_VERSION`. Leave the team suffix off the project ID.
+   The publishing workflow can use a separate ID for the archive.
+2. In `Sources/<name>/Assets.xcassets/AppIcon.appiconset`, put a 1024 × 1024
+   RGB PNG without transparency. Set `"filename": "AppIcon.png"` on the
+   matching default image in `Contents.json`. Run `sb publish check`.
+   Older projects may be missing upside-down portrait on iPad. If the check
+   flags this, copy the iPad setting it prints into `settings.base` in
+   `project.yml`. This keeps the iPhone orientations unchanged.
+3. Check that your paid team has accepted its agreements. Ask its
+   administrator for a dedicated
+   [App Store Connect team key](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api/)
+   with the permissions needed for your work. Xcode must be allowed to
+   [cloud sign for distribution](https://developer.apple.com/help/account/certificates/cloud-managed-certificates/).
+   Review submission requires App Manager, Admin or Account Holder access.
+   Keep the `AuthKey_….p8` file in a private folder outside the project.
+4. In your app folder, run `sb publish setup`. Enter the Team ID, Issuer ID
+   and path to that file. SwiftBridge reads the Key ID from the filename
+   when it can. Check that the key belongs to the team you entered.
+5. Choose the publishing ID. For example, if the project ID is `com.example.Sky`
+   and the team is `TEAM012345`, you can choose from these options.
+   - **Reuse iSideload ID** appears when Apple confirms that
+     `com.example.Sky.TEAM012345` exists. This keeps the same app identity
+     as the USB install. Choose a separate ID to keep both copies on the phone.
+   - **Use registered project ID** or **Register new project ID** uses
+     `com.example.Sky`. Setup checks whether your team already registered it.
+   - **Enter another bundle ID** checks the exact ID you type.
+6. To [register a new ID](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-bundleids),
+   type `register` followed by the full ID when prompted. Registration
+   requires permission to manage identifiers. The ID stays on the team
+   even if you stop setup. If your key can only read existing app records,
+   ask the team administrator to register the ID first.
+7. If the ID has no app record, [create it in App Store Connect](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/)
+   under **Apps → + → New App**. Choose **iOS** and the exact ID shown in
+   the terminal. Press Enter in setup to check again. Existing records skip
+   this step.
+8. Check the app, team and publishing ID before typing `setup`. SwiftBridge
+   saves the IDs and key file location locally and writes the selected ID
+   into `.github/workflows/swiftbridge-publish.yml`. Review that file before
+   committing it. Setup leaves customized workflows alone.
+
+Setup leaves `project.yml` and regular USB builds alone. Run `sb publish check`
+to see the saved publishing ID offline. Run setup again to switch IDs.
+After the [first upload](https://developer.apple.com/documentation/xcode/preparing-your-app-for-distribution),
+Apple locks that app record to its bundle ID. Switching to another ID means
+using a different app record.
+
+### Upload and test
+
+Run `sb publish testflight` on the default branch of your app's GitHub
+repository. Review the changes before typing `sync`, or commit and push them
+yourself. The CLI suggests a fresh build number and shows the commit and
+destination before you confirm the upload. It checks the repository ID,
+default branch and commit again before sending a key to GitHub.
+
+**Protect your team key.** Its role applies across the team's apps. Anyone
+able to change workflows on the permitted branch could use it. Use a trusted
+repository, protect the default branch and consider requiring a reviewer
+in [GitHub Environments](https://docs.github.com/en/actions/concepts/workflows-and-actions/deployment-environments).
+
+On the first upload, a separate prompt asks to store the key as an encrypted
+Actions secret, `SWIFTBRIDGE_ASC_<KEY_ID>`, in `swiftbridge-publish`. Creating
+the environment requires repository admin access and a GitHub plan that
+supports environments for this repository. SwiftBridge restricts a new
+environment to the default branch and stops if existing rules allow other
+refs. It passes the key to `gh secret set` over standard input. The secret
+stays in **Settings → Environments** until you remove it. Remove old keys
+there and revoke them in App Store Connect when you rotate them.
+
+The [workflow](templates/publish.yml) uses two GitHub-hosted `xcode-27` Macs
+regardless of your simulator runner. The first checks the iOS SDK and
+archives the app without the key. GitHub keeps the archive as a
+workflow artifact for one day. The second checks the bundle ID, platform,
+version, build number, SDK and deployment target before signing and uploading.
+The workflow checks for iOS SDK 27 or later and a deployment target of
+iOS 15 or later, ahead of [Apple's April 2027 requirements](https://developer.apple.com/app-store/submitting/).
+If the run needs approval, open the run link. Uploads use GitHub Actions minutes.
+
+An existing connection with the previous generated Xcode 26 workflow can
+keep its publishing ID. Run `sb publish check`, then `sb publish testflight`
+when ready to upload. It asks before upgrading a matching workflow.
+Resolve any custom edits yourself before uploading.
+
+`sb publish testflight --build 12 --group "Team"` requests build 12 and adds
+it to an existing internal group after processing. Both options are optional.
+Groups with automatic distribution may receive builds automatically.
+If processing takes over 15 minutes, check `sb publish status` before
+retrying. Handle export compliance, external invitations and any
+[TestFlight review](https://developer.apple.com/testflight/) in App Store Connect.
+
+### Prepare a draft, submit for review and release manually (preview)
+
+1. Run `sb publish appstore --build 12 --prepare-only` to create or update the
+   iOS version, select build 12 and set **Manual** release. Omit `--build`
+   to choose a processed, eligible build from the list. Internal-only builds
+   cannot go to App Review. With [Missing Compliance](https://developer.apple.com/help/app-store-connect/manage-builds/choose-a-build-to-submit/),
+   you can still save the draft. Open **Manage** beside that build in App
+   Store Connect and answer the export questions before submitting. Use
+   `sb publish status` to see which build needs attention.
+
+   If the project uses `1.0.0` and Apple already
+   has an editable `1.0` draft, SwiftBridge asks before changing that draft
+   to `1.0.0`. It stops on ambiguous matches or a different draft. After
+   saving, it reads back the version, selected build and release setting.
+   **Prepare only** changes the draft in App Store Connect. It does not
+   submit the app for review or release it to customers.
+2. Complete screenshots, store text, privacy, pricing, availability, export
+   compliance and review details in [App Store Connect](https://appstoreconnect.apple.com/apps).
+   SwiftBridge reads the draft to check Apple's [two age rating questions](https://developer.apple.com/news/?id=yxkh08us)
+   and looks for [iPhone Duo screenshots](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/)
+   in the primary language. It reports what it could verify and leaves the
+   answers and images to you. Review the other languages as well.
+3. Run `sb publish appstore`. Verify the team, app, version, build and manual
+   release setting before confirming. SwiftBridge rechecks build eligibility
+   and looks for unrelated items in the review draft. If a reply is lost,
+   check App Store Connect and `sb publish status` before retrying. A retry
+   can reuse a matching draft and stops if an app version is already under
+   review. This step uses the local key and costs no Mac build minutes.
+4. Check `sb publish status`. Once Apple says **Pending Developer Release**,
+   use `sb publish release` to request public availability. It asks for the
+   bundle ID, version and build number together and checks them again.
+   Submission and approval alone leave this version unreleased.
+
 ## Live simulator (prototype)
 
-`swiftbridge sim` builds your app, runs it in an iOS Simulator on the runner and
-opens a viewer in your browser. What you see is the Simulator's own window, so
-you use it the way you would on a Mac: click to tap, drag to swipe, scroll with
-the wheel, type on your keyboard, and use the Home, screenshot and rotate
-buttons in its title bar.
+Run `sb sim` in your app's folder. The first run builds your app, starts an
+iOS simulator on a Mac and opens a viewer in your browser. Click to tap,
+drag to swipe, scroll with the wheel or type on your keyboard.
 
-What to expect, measured from Europe against GitHub's runners in the US:
+**Fast start (experimental).** Run `sb sim --fast` if your app builds with
+Xcode 26 and runs on iOS 26.5. This session uses an iPhone 17 Pro on the
+standard [macos-26 runner](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md).
+It overrides the runner and device for this session only. Your project
+settings, builds and publishing stay unchanged. For a different device
+or an app that needs Xcode 27, omit `--fast` and use your usual runner.
+
+Fast start requests one Mac job, with no warm-up job or automatic retry.
+If the exact simulator is missing, the session stops. Normal Actions usage
+applies for the time the job runs. Startup speed varies with runner load.
+You can combine `--fast` with `--low-bandwidth`, `--minutes` or `--benchmark`.
+The `--minutes` timer starts when the session opens. Setup and cleanup also
+use runner time. If your terminal does not recognize `--fast`, check
+`Get-Command sb -All` and `sb sim --help` for an older installation.
+
+The CLI records a local request ID while locating the GitHub run. It uses
+the run URL when available and can recover a lost dispatch reply using the
+exact request ID. If cancellation cannot be verified, check the Actions
+link in the warning. A network outage can prevent cleanup.
+
+**Closed the tab?** Leave the original terminal running and run
+`sb sim --resume` from a second terminal in the same folder and branch.
+It asks the original process to open its viewer again. It never pushes
+files or starts a GitHub run. If startup is still in progress, it points
+you to the original terminal. If the Mac is briefly unreachable, leave that
+terminal open and retry `sb sim --resume` once the connection recovers.
+The original watcher and time limit stay in effect. After **End session**,
+Ctrl+C, expiry or three idle minutes, you need a new session.
+
+In an interactive terminal, `sb sim` and `sb sim --fast` each look for a
+running session in the same mode. The checkout, repository, branch, scheme,
+runner and configured device must match. Automatic reopening applies to
+sessions with a watcher, the default device selection and automatic browser
+opening. If such a session is running in the other mode, use `sb sim --resume`
+to keep it. Use `sb sim --fresh` or `sb sim --fast --fresh` to replace it.
+A new run can use GitHub Actions minutes and cancels the previous session
+for that repository.
+
+Two local terminals sharing SwiftBridge's settings cannot request a Mac
+for the same repository at the same instant. Wait for the first request
+to finish before replacing it. This check is local to your computer.
+
+Scripts and commands with startup options such as `--minutes`, `--device`
+or `--low-bandwidth` keep requesting a new session. Use `--resume` by itself.
+Benchmark and `--settle` sessions, including sessions managed by MCP,
+stay separate.
+
+SwiftBridge gives the simulator three minutes to boot. It checks the selected
+device before installation, screenshots and opening a session. A busy runner
+can still take several minutes to compile, install and launch the app.
+
+During a session the Mac checks the device every 30 seconds. If two checks
+confirm that the simulator stopped or its runtime disappeared, the viewer
+and terminal explain what happened. Run `sb sim --fresh` to get a new Mac.
+A slow response or an app crash alone leaves the session open. Apple describes
+one possible cause of an unexpected shutdown in the
+[Xcode 27.3 release notes](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes).
+
+These earlier measurements used a regular iPhone simulator on GitHub's US
+runners, viewed from Europe, before the move to native iPhone capture.
 
 | | |
 | --- | --- |
@@ -455,17 +721,61 @@ What to expect, measured from Europe against GitHub's runners in the US:
 | A code change | rebuilt and running again in about 15 seconds on a quick runner, over a minute on a slow one |
 | Start-up | two minutes on a quick runner, up to ten on a slow one, most of it booting the simulator |
 
-GitHub hands out Macs of two sizes, with three cores or with five, and
-sometimes has none free for several minutes. If none turns up, the session is
-asked for again, up to three times. The CLI says which size you got. On the
-larger one the simulator is smooth throughout. On the smaller one a simulator
-that has just started keeps every core busy with its own background work for a
-long while: your app stays fluid, but iOS's big animations, such as going to
-the home screen or opening Control Center, drop to a few pictures a second.
+On iPad and iPhone Duo, SwiftBridge captures just the device window. To
+leave room for the simulator, SwiftBridge targets up to 30 frames a second
+on a three-core Mac and 45 on larger Macs. The viewer counts the frames
+it draws each second. A busy runner or a still picture can lower that count.
+Rotation can take several seconds, even when video stays connected.
 
-A session is built to hold up on the smaller Mac. It opens only once the video
-can start, so the first thing you see moves. A rebuild runs at low priority,
-taking what drawing and recording the screen leave over.
+GitHub hands out Macs of two sizes, with three cores or with five, and
+sometimes has none free for several minutes. If none turns up, the regular
+mode makes up to three attempts. The CLI says which size you got. On the
+smaller one a simulator that has just started can keep every core busy with
+background work. Big animations, such as going to the home screen or
+opening Control Center, can drop to a few pictures a second.
+
+In an ordinary window session, if native video takes more than three
+seconds to start, the Mac tries one picture of the simulator window.
+You can interact once the viewer has a picture and the session details.
+The viewer switches to video when it decodes a frame.
+A rebuild runs at low priority so the Mac can keep drawing the screen.
+
+On runners with five or more cores the first build shares the Mac with
+simulator boot. Smaller runners finish compilation first. The same
+three-minute boot deadline applies in both cases. If either task fails,
+SwiftBridge stops waiting for the other. The runner reuses the window
+helper when its source, Xcode, runner image and architecture match and
+the helper passes its permission check. Boot and installation share a
+workflow step. A small GitHub-hosted Mac with a ready helper can prepare
+the display before boot. In regular mode it opens the window after launch.
+Macs with five or more cores can request Device Hub during installation.
+With `--fast`, device selection starts as soon as the runner identifies
+Xcode. It overlaps cache restore, helper compilation and project generation.
+On a small Fast runner a ready helper can set up the display while Xcode
+builds the app. A successful terminal boot report for the chosen device
+saves another inventory scan. An inconclusive report still triggers the
+device check. Fast keeps Simulator.app closed on these runners until the
+app launch returns its bundle identifier and process ID.
+
+The window helper asks for a keyframe immediately. If Fast is still waiting
+for one after 12 seconds it prepares the backup encoder in the same job.
+A usable JPEG can open the viewer during this wait. If neither a picture
+nor video arrives, the interactive Fast window route stops after about
+46 seconds of waiting for capture. It does not start another Mac.
+
+On macOS 14 and later the workflow prepares the tunnel and window helper
+in the background. The normal window route can start without Homebrew.
+On a small Mac, a cold helper build gets up to 20 seconds of its existing
+wait before simulator boot if it is still running after the app compiles.
+The viewer reports the time those background tasks took separately
+from the steps the workflow waited for. See the [cold start measurements](docs/live-benchmarks.md#cold-start-on-15-december-2026).
+
+Hover over the device name to see the Xcode version, core count, cache
+use, runner wait and startup timings. Overlapping stages count toward
+the total only once. The first picture is timed from starting the command,
+including any repository setup. Time since runner assignment is approximate
+because GitHub reports whole seconds on a separate clock. Check that the
+app responds to a tap before recording an interactive startup time.
 
 A program that reads the screen needs more than a video that moves: it asks
 the simulator what is on its screen, and a simulator that has just booted on
@@ -492,22 +802,97 @@ four minutes before it calls the session lost.
 A click shows a mark on the picture at once, before the simulator's own answer
 has made the trip.
 
+When you leave the viewer in a background tab for more than 1.5 seconds,
+it pauses the video and stops fetching screenshots. A small status request
+keeps the session open. Switching back asks for a current picture before
+accepting input. The Mac, session clock and file watcher keep running.
+Choose **End session** to release the Mac when you are done.
+
+On a slow connection, start with `sb sim --low-bandwidth`. Video is limited
+to 30 fps and 720 pixels on its longest side. Small text may look softer.
+The simulator model and the coordinates for taps stay the same. Native
+window capture targets at most 850 kbit/s on average. Actual traffic varies
+with motion and the capture method. The fallback window recorder reduces
+the video size without imposing a fixed bitrate.
+
+If the browser uses individual screenshots, an unchanged image can stay
+on screen while the Mac sends only its new frame number. In low-bandwidth
+mode, a still screen is checked about twice per second after one quiet
+second. Input and completed rebuilds interrupt that wait. Returning to
+the tab always requests a full image. Hover over the frame rate to see the
+H.264 or screenshot data received in the last interval. This excludes
+connection overhead and other traffic such as Git pushes.
+
+To check input and frame delivery locally, run `node tests/viewer_check.js`
+and optionally `python tests/browser_check.py` from the SwiftBridge checkout.
+The second check uses a temporary Chrome or Edge profile and real H.264
+decoding with synthetic frames. `python -B tests/relay_check.py` also runs
+the Rust relay and the Python agent locally. For measurements through
+the tunnel, see [Measuring a live session](docs/live-benchmarks.md).
+
 While a session is open, SwiftBridge watches your project. Save a file and the
 change is pushed, the app is rebuilt on the same Mac and launched again in the
 simulator, so you see it without starting a new session. Compiler errors show
 up in the terminal and in the viewer. Pass `--no-watch` to turn this off.
 
+On a local Windows drive the watcher uses file notifications and checks
+Git about every three seconds while idle. Git still determines which files
+belong in the change. On network drives, other systems or when notifications
+are unavailable, SwiftBridge continues to poll Git.
+
+The watcher follows the branch and Git push destination that opened the
+session. It keeps checking for edits during a build. If the connection
+drops during a push, it retries the checked commit for up to four minutes.
+Save again during the outage and the next sync includes the newer edit.
+If the Mac loses its connection to GitHub while fetching a successful
+push, it can retry twice within the original two-minute fetch limit.
+Authentication and branch errors go straight to the viewer.
+
+The Mac compiles one revision at a time. A newer save skips any pending
+retry for the previous version and prevents it from being installed.
+If installation has already started, the Mac finishes launching that
+version before building the latest change. After a compiler error the
+running app stays available while you fix it.
+
+If a product rename leaves multiple `.app` folders after a rebuild,
+SwiftBridge asks Xcode for the selected scheme's
+[bundle filename](https://developer.apple.com/library/archive/documentation/DeveloperTools/Reference/XcodeBuildSettingRef/1-Build_Setting_Reference/build_setting_ref.html)
+and checks its identifier before installation. If the choice is unclear,
+the running app stays in place. A single product needs no extra query.
+
+Hover over the build status in the viewer for timings, including detection,
+Git sync, compilation and relaunch. The time on the status itself covers
+the Mac's work. When an edit has a recent file timestamp and video was
+already playing, the tooltip also measures from that save to the first
+frame after launch. A launch screen can appear before the changed view.
+
 How it works on the runner:
 
-- The Simulator's window is recorded with ffmpeg and sent as H.264 over a
-  WebSocket; the browser decodes it with WebCodecs. Until the video starts, and
+- SwiftBridge opens the booted device in [Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)
+  on Xcode 27 or in Simulator.app on earlier versions. It looks inside the
+  selected Xcode installation and skips absent apps. On macOS 14 or later
+  it uses ScreenCaptureKit and VideoToolbox to record the device window
+  through rotation. The runner uses FFmpeg for WebDriverAgent, older
+  Macs and failed window streams. If FFmpeg needs installing during a
+  session, the viewer can show single pictures in the meantime.
+- Video travels as H.264 over a WebSocket. A new key frame lets a slow
+  viewer skip older pictures. The browser decodes the video with WebCodecs
+  and fits the viewer to each new frame size. Until video starts, and
   in a browser without WebCodecs, the viewer shows single pictures instead.
-- Your clicks and keys travel the other way over a second WebSocket, and a
-  small helper replays them as mouse and keyboard events on the Mac. Typing
-  uses the keys of a US keyboard; characters that have no key there are
-  skipped.
-- Both use only public macOS tools and APIs, so an Xcode update should not
-  break them. If macOS does not allow recording or input on a runner, the
+- Click a field to type, use an input method or paste text. SwiftBridge uses
+  the characters produced by your keyboard layout. Return, Tab, Backspace
+  and navigation keys remain key events. The viewer in modern browsers and
+  `sim_type` keep accents and emoji together when splitting long pastes into
+  200-code-point messages. A click on the next field waits behind any
+  unsent parts of the paste. If input fails, check the field before
+  retrying. The viewer never automatically resends unconfirmed text.
+- On the window route, text containing accents or emoji goes through the
+  simulator clipboard. SwiftBridge checks its contents before sending Paste.
+  Device Hub may mirror the runner's clipboard, in which case SwiftBridge
+  borrows an empty or plain-text clipboard and restores it if unchanged.
+  iOS can ask for paste permission and apps can restrict paste. Use test
+  data and verify the field, especially in forms that apply autocorrection.
+- If a device window is unavailable or macOS refuses recording or input, the
   session falls back to [WebDriverAgent](https://github.com/appium/WebDriverAgent),
   which is slower to start and to respond.
 
@@ -519,6 +904,9 @@ How it stays private:
   as a repository secret, never printed, and deleted when the session ends.
 - The viewer talks only to the CLI on your own machine; the token never reaches
   the browser.
+- A temporary file in SwiftBridge's settings folder lets a second terminal
+  request that the original process reopen its viewer. It contains neither
+  the address key that controls the viewer nor the Mac's session token.
 - A rebuild always takes the code from your repository. Nothing to build or
   run is accepted through the tunnel.
 
@@ -600,13 +988,11 @@ How it behaves:
   about 50 seconds with what has happened so far, and the agent asks again
   with `sim_status` or `build_status`. The answer names the step that is
   going on. On the 3-core Mac that GitHub hands out by default, a session
-  took 5 to 10 minutes to start in fifteen sessions. The programs a session
-  needs are now kept from one session of a repository to the next, which
-  takes their installation out of a start. Of the six sessions measured
-  since, one was live after 4 minutes and the others after 6½ to 8½: what is
-  left is the simulator's boot, the app's install and the Simulator's window,
-  and those took one Mac two and a half minutes and another one seven. The
-  wait in the next point comes on top: the three sessions with it opened 4,
+  took 5 to 10 minutes to start in fifteen earlier sessions. In six more
+  sessions with cached tools, one was live after 4 minutes and the others
+  after 6½ to 8½ minutes. Booting the simulator, installing the app and
+  opening the window took one Mac two and a half minutes and another one
+  seven. The extra wait in the next point brought three sessions to 4,
   7½ and 11½ minutes after their Mac had started.
 - A session is handed to the agent only once the simulator answers quickly.
   On a 3-core Mac a simulator that has just booted keeps every core busy,
@@ -680,11 +1066,11 @@ How it behaves:
   says which of two things is the case: it "was not sent and nothing has
   changed", or it "may or may not have happened", with the advice to look
   before sending it again.
-- After a build the agent gets a small copy of the screenshot, which the build
-  workflow makes. A project created with an earlier version has no such step:
-  there the agent gets the full screenshot when it is under 1.5 MB, and
-  otherwise the file's place on disk. Copying the "Capture screenshot" step
-  from [the template](templates/workflow.yml) adds it.
+- The build workflow makes a small copy of the screenshot for the agent.
+  If a custom workflow skips this step, the agent gets the full screenshot
+  when it is under 1.5 MB, or the path to the file for larger images.
+  Copy the "Capture screenshot" step from [the template](templates/workflow.yml)
+  to add the smaller copy.
 - Everything the agent builds is committed and pushed to the project's
   repository first, exactly as `build` and `sim` do for you. On a private
   repository the runs use your GitHub Actions minutes.
@@ -713,8 +1099,15 @@ than Linux minutes, so check GitHub's current pricing.
 cargo build --release
 ```
 
-The binary is `target\release\swiftbridge.exe`. A copy built this way is
-updated by building it again; `swiftbridge update` leaves it alone.
+The binary is `target\release\swiftbridge.exe`. Rebuild to update this copy.
+`swiftbridge update` leaves it alone.
+
+To check compatibility with generated projects from v0.2.0 through v0.8.0,
+run `python -B tests/launch_check.py --upgrades target\release\sb.exe`
+with those Git tags available locally. This test uses temporary project
+folders, a stand-in for the GitHub CLI and local Git only. It checks each
+release with both LF and CRLF line endings, including customized files
+and paths with spaces and accented characters.
 
 To package the two Windows programs after the release build, run this from
 PowerShell at the repository root:
@@ -728,6 +1121,10 @@ SHA-256 digest and unpacks it in portable mode under `target\installer`.
 The result is `target\release\SwiftBridge-Setup.exe`. The optional `-Test`
 switch exercises installation, command lookup, a second install and removal
 with a temporary folder and registry keys, leaving your own PATH alone.
+To test an upgrade, verify the earlier Windows zip against its published
+SHA-256 list and extract its two programs to `target\v0.8.0`. With a newer
+build, run `.\installer\build.ps1 -Test -UpgradeFrom 0.8.0` to install those
+programs in the test folder before upgrading both commands.
 
 Setup is unsigned by default. To sign Setup and its uninstaller, use the
 Windows SDK and a code signing certificate with a private key in the build
@@ -769,15 +1166,34 @@ anywhere or needs an iPhone. All of them also run on GitHub, on a Windows
 runner, for every push to `main` and every pull request
 ([test workflow](.github/workflows/test.yml)).
 
+The [Xcode 27 demo](.github/workflows/xcode-27.yml) is a separate manual
+check on a hosted Mac. It builds a temporary SwiftUI app, decodes video from
+the agent, checks taps, swipes and typing in Device Hub, rebuilds a source
+change in the same session and verifies an unsigned archive. The test uses
+macOS minutes. Its connection stays on the runner and needs no Apple key.
+Choose the rotation check to run a moving demo on an iPad Pro and an iPhone
+Duo. One decoder follows both keyframes and dependent frames through
+four rotations, checking the app's orientation marker and a tap after
+every turn. The test also checks the fallback JPEG. Mac-only timings
+exclude the tunnel and browser. Use the [live benchmark](docs/live-benchmarks.md)
+to include them.
+
 ## Releasing a version
 
-Set the version in `Cargo.toml` and the same one in `sideload/Cargo.toml`,
-commit, and push a tag with the same number:
+Set the same version in both Cargo manifests and their package entries in
+both lockfiles. Regenerate the helper notices, which include the lockfile
+checksum, then test both crates.
 
 ```powershell
-git tag v0.3.0
-git push origin v0.3.0
+cargo run -j 2 --locked --manifest-path sideload/Cargo.toml --example notices
+cargo test -j 2 --locked
+cargo test -j 2 --locked --manifest-path sideload/Cargo.toml
 ```
+
+Commit the version change on `main` after merging the feature branch.
+Wait for the tests on that commit to pass. Pushing a matching version tag
+publishes immediately. Include user-facing changes in `docs/releases/vX.Y.Z.md`
+to show them above GitHub's generated notes.
 
 The [release workflow](.github/workflows/release.yml) tests and builds that
 commit on a Windows runner and publishes `SwiftBridge-Setup.exe`, the zip
@@ -788,9 +1204,7 @@ tag and the version in `Cargo.toml` differ, nothing is published.
 The sideload helper is built in the same run and published as a file of its
 own, `swiftbridge-sideload-windows-x64.exe`, with its licence notices and the
 source of its LGPL library beside it. The SHA-256 list covers the helper.
-The installer and zip leave it out. When a dependency of the helper changes, run
-`cargo run --example notices` in the `sideload` folder to write
-`sideload/NOTICES.md` again; a test fails until that is done.
+The installer and zip leave it out.
 
 From then on `swiftbridge update` offers that version to everyone who has an
 older one, so wait for the tests on `main` to pass before pushing a tag.

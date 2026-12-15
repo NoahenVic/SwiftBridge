@@ -88,7 +88,10 @@ pub fn run() -> Result<()> {
     server.tools.shut_down();
     // Held until the program ends, so that no call is cut off in the middle
     // of a line.
-    let mut out = server.out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut out = server
+        .out
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _ = out.flush();
     std::mem::forget(out);
     Ok(())
@@ -115,7 +118,10 @@ fn introduction(params: &Value) -> Value {
     // The client's version when this server speaks it, or else the newest
     // one it does; the client then decides whether that will do.
     let asked = params["protocolVersion"].as_str().unwrap_or_default();
-    let version = VERSIONS.iter().find(|version| **version == asked).unwrap_or(&VERSIONS[0]);
+    let version = VERSIONS
+        .iter()
+        .find(|version| **version == asked)
+        .unwrap_or(&VERSIONS[0]);
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": {} },
@@ -154,7 +160,10 @@ impl Server {
     fn send(&self, message: &Value) {
         // Written in one piece: a client must never see part of a line.
         let line = format!("{message}\n");
-        let mut out = self.out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = self
+            .out
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = out.write_all(line.as_bytes());
         let _ = out.flush();
     }
@@ -183,7 +192,10 @@ impl Server {
 
         match (method, id) {
             ("notifications/cancelled", _) => {
-                let calls = self.calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let calls = self
+                    .calls
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(cancelled) = calls.get(&params["requestId"].to_string()) {
                     cancelled.store(true, Ordering::Relaxed);
                 }
@@ -202,10 +214,17 @@ impl Server {
     fn call(self: &Arc<Self>, id: &Value, params: &Value) -> Option<JoinHandle<()>> {
         let name = params["name"].as_str().unwrap_or_default().to_string();
         if !tools::has(&name) {
-            self.send(&failure(id, INVALID_PARAMS, &format!("Unknown tool: {name}")));
+            self.send(&failure(
+                id,
+                INVALID_PARAMS,
+                &format!("Unknown tool: {name}"),
+            ));
             return None;
         }
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let token = params["_meta"]["progressToken"].clone();
         let id = id.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -283,7 +302,10 @@ mod tests {
     fn server() -> (Arc<Server>, Written) {
         let written = Written::default();
         let tools = Tools::new(PathBuf::from("no-such-program-here"), std::env::temp_dir());
-        (Arc::new(Server::new(tools, Box::new(written.clone()))), written)
+        (
+            Arc::new(Server::new(tools, Box::new(written.clone()))),
+            written,
+        )
     }
 
     /// Sends one message and gives back everything written in answer.
@@ -307,7 +329,10 @@ mod tests {
             assert_eq!(answer[0]["result"]["protocolVersion"], version);
             assert!(answer[0]["result"]["capabilities"]["tools"].is_object());
             assert_eq!(answer[0]["result"]["serverInfo"]["name"], "swiftbridge");
-            assert_eq!(answer[0]["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(
+                answer[0]["result"]["serverInfo"]["version"],
+                env!("CARGO_PKG_VERSION")
+            );
         }
     }
 
@@ -340,7 +365,10 @@ mod tests {
         let result = &answer[0]["result"];
         assert_eq!(result["isError"], false);
         assert_eq!(result["content"][0]["type"], "text");
-        assert!(result["content"][0]["text"].as_str().unwrap().contains("No session"));
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No session"));
 
         // What a tool cannot do is an answer for the agent, not a protocol error.
         let answer = ask(json!({
@@ -381,7 +409,9 @@ mod tests {
     #[test]
     fn notifications_get_no_answer() {
         assert!(ask(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_empty());
-        assert!(ask(json!({ "jsonrpc": "2.0", "method": "notifications/something_new" })).is_empty());
+        assert!(
+            ask(json!({ "jsonrpc": "2.0", "method": "notifications/something_new" })).is_empty()
+        );
         assert!(ask(json!({
             "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 99 },
         }))
@@ -396,7 +426,10 @@ mod tests {
         assert_eq!(answer[0]["error"]["code"], METHOD_NOT_FOUND);
         assert_eq!(answer[0]["id"], 8);
 
-        assert_eq!(ask(json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }))[0]["result"], json!({}));
+        assert_eq!(
+            ask(json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }))[0]["result"],
+            json!({})
+        );
 
         let (server, written) = server();
         server.take("{ this is not JSON");

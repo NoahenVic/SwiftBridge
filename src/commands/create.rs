@@ -22,16 +22,46 @@ const APP_ICON: &str = include_str!("../../templates/swiftui/AppIcon.json");
 /// The demo app's Swift files. The file that starts the app is the same in
 /// both templates.
 const DEMO_SOURCES: [(&str, &str); 10] = [
-    ("ContentView.swift", include_str!("../../templates/demo/ContentView.swift")),
-    ("WelcomeView.swift", include_str!("../../templates/demo/WelcomeView.swift")),
-    ("TodayView.swift", include_str!("../../templates/demo/TodayView.swift")),
-    ("CommandsView.swift", include_str!("../../templates/demo/CommandsView.swift")),
-    ("MascotLabView.swift", include_str!("../../templates/demo/MascotLabView.swift")),
-    ("YouView.swift", include_str!("../../templates/demo/YouView.swift")),
-    ("Mascot.swift", include_str!("../../templates/demo/Mascot.swift")),
-    ("Theme.swift", include_str!("../../templates/demo/Theme.swift")),
-    ("Session.swift", include_str!("../../templates/demo/Session.swift")),
-    ("Command.swift", include_str!("../../templates/demo/Command.swift")),
+    (
+        "ContentView.swift",
+        include_str!("../../templates/demo/ContentView.swift"),
+    ),
+    (
+        "WelcomeView.swift",
+        include_str!("../../templates/demo/WelcomeView.swift"),
+    ),
+    (
+        "TodayView.swift",
+        include_str!("../../templates/demo/TodayView.swift"),
+    ),
+    (
+        "CommandsView.swift",
+        include_str!("../../templates/demo/CommandsView.swift"),
+    ),
+    (
+        "MascotLabView.swift",
+        include_str!("../../templates/demo/MascotLabView.swift"),
+    ),
+    (
+        "YouView.swift",
+        include_str!("../../templates/demo/YouView.swift"),
+    ),
+    (
+        "Mascot.swift",
+        include_str!("../../templates/demo/Mascot.swift"),
+    ),
+    (
+        "Theme.swift",
+        include_str!("../../templates/demo/Theme.swift"),
+    ),
+    (
+        "Session.swift",
+        include_str!("../../templates/demo/Session.swift"),
+    ),
+    (
+        "Command.swift",
+        include_str!("../../templates/demo/Command.swift"),
+    ),
 ];
 const DEMO_ACCENT_COLOR: &str = include_str!("../../templates/demo/AccentColor.json");
 const DEMO_APP_ICON: &str = include_str!("../../templates/demo/AppIcon.json");
@@ -71,15 +101,34 @@ fn files(template: Template, name: &str) -> Vec<(String, Contents)> {
         ("project.yml".to_string(), Contents::Text(PROJECT)),
         (".gitignore".to_string(), Contents::Text(GITIGNORE)),
         (".gitattributes".to_string(), Contents::Text(GITATTRIBUTES)),
-        (".github/workflows/swiftbridge.yml".to_string(), Contents::Text(WORKFLOW)),
-        (format!("{sources}/{name}App.swift"), Contents::Text(APP_SWIFT)),
+        (
+            ".github/workflows/swiftbridge.yml".to_string(),
+            Contents::Text(WORKFLOW),
+        ),
+        (
+            super::build::RUNTIME_FILE.to_string(),
+            Contents::Text(super::build::RUNTIME),
+        ),
+        (
+            format!("{sources}/{name}App.swift"),
+            Contents::Text(APP_SWIFT),
+        ),
     ];
     match template {
         Template::Swiftui => files.extend([
-            (format!("{sources}/ContentView.swift"), Contents::Text(CONTENT_VIEW)),
+            (
+                format!("{sources}/ContentView.swift"),
+                Contents::Text(CONTENT_VIEW),
+            ),
             (format!("{assets}/Contents.json"), Contents::Text(ASSETS)),
-            (format!("{assets}/AccentColor.colorset/Contents.json"), Contents::Text(ACCENT_COLOR)),
-            (format!("{assets}/AppIcon.appiconset/Contents.json"), Contents::Text(APP_ICON)),
+            (
+                format!("{assets}/AccentColor.colorset/Contents.json"),
+                Contents::Text(ACCENT_COLOR),
+            ),
+            (
+                format!("{assets}/AppIcon.appiconset/Contents.json"),
+                Contents::Text(APP_ICON),
+            ),
         ]),
         Template::Demo => {
             files.extend(
@@ -93,13 +142,22 @@ fn files(template: Template, name: &str) -> Vec<(String, Contents)> {
                     format!("{assets}/AccentColor.colorset/Contents.json"),
                     Contents::Text(DEMO_ACCENT_COLOR),
                 ),
-                (format!("{assets}/AppIcon.appiconset/Contents.json"), Contents::Text(DEMO_APP_ICON)),
+                (
+                    format!("{assets}/AppIcon.appiconset/Contents.json"),
+                    Contents::Text(DEMO_APP_ICON),
+                ),
                 (
                     format!("{assets}/AppIcon.appiconset/AppIcon.png"),
                     Contents::Picture(DEMO_APP_ICON_PICTURE),
                 ),
-                (format!("{assets}/Icon.imageset/Contents.json"), Contents::Text(DEMO_ICON)),
-                (format!("{assets}/Icon.imageset/icon.jpg"), Contents::Picture(DEMO_ICON_PICTURE)),
+                (
+                    format!("{assets}/Icon.imageset/Contents.json"),
+                    Contents::Text(DEMO_ICON),
+                ),
+                (
+                    format!("{assets}/Icon.imageset/icon.jpg"),
+                    Contents::Picture(DEMO_ICON_PICTURE),
+                ),
             ]);
         }
     }
@@ -124,7 +182,10 @@ pub fn run(args: CreateArgs) -> Result<()> {
 pub fn create(args: CreateArgs, show_next: bool) -> Result<Option<PathBuf>> {
     let here = std::env::current_dir().context("cannot read the current folder")?;
     let remembered = memory::load();
-    let given = args.dir.as_deref().map(|dir| browse::resolve(&dir.to_string_lossy(), &here));
+    let given = args
+        .dir
+        .as_deref()
+        .map(|dir| browse::resolve(&dir.to_string_lossy(), &here));
 
     let (name, bundle_id, parent, template) = match args.name {
         Some(name) => {
@@ -136,7 +197,12 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<Option<PathBuf>> {
             let template = args.template.unwrap_or(Template::Swiftui);
             ui::title("create", &format!("{name} · {}", label(template)));
             println!();
-            (name, bundle_id, given.unwrap_or_else(|| here.clone()), template)
+            (
+                name,
+                bundle_id,
+                given.unwrap_or_else(|| here.clone()),
+                template,
+            )
         }
         None => {
             if !ui::is_interactive() {
@@ -208,7 +274,9 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<Option<PathBuf>> {
 
     // Remembered for next time: the app itself, where apps go, and the
     // start of the bundle identifier.
-    let prefix = bundle_id.rsplit_once('.').map(|(prefix, _)| prefix.to_string());
+    let prefix = bundle_id
+        .rsplit_once('.')
+        .map(|(prefix, _)| prefix.to_string());
     memory::update(|memory| {
         memory.touch_app(&root);
         memory.projects = Some(parent.clone());
@@ -225,7 +293,11 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<Option<PathBuf>> {
     println!();
     println!("    {}", style(format!("{name}/")).bold());
     for (i, (path, _)) in files.iter().enumerate() {
-        let branch = if i + 1 == files.len() { "└─" } else { "├─" };
+        let branch = if i + 1 == files.len() {
+            "└─"
+        } else {
+            "├─"
+        };
         println!("    {} {path}", style(branch).dim());
     }
 
@@ -237,8 +309,16 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<Option<PathBuf>> {
 
     if show_next {
         ui::section("Next");
-        let shown = root.strip_prefix(&here).unwrap_or(&root).display().to_string();
-        let shown = if shown.contains(' ') { format!("\"{shown}\"") } else { shown };
+        let shown = root
+            .strip_prefix(&here)
+            .unwrap_or(&root)
+            .display()
+            .to_string();
+        let shown = if shown.contains(' ') {
+            format!("\"{shown}\"")
+        } else {
+            shown
+        };
         println!("    {}", ui::code(&format!("cd {shown}")));
         println!("    {}", ui::code("swiftbridge build"));
         println!();
@@ -250,7 +330,10 @@ pub fn create(args: CreateArgs, show_next: bool) -> Result<Option<PathBuf>> {
 const DEFAULT_PREFIX: &str = "com.example";
 
 fn bundle_prefix(remembered: &memory::Memory) -> &str {
-    remembered.bundle_prefix.as_deref().unwrap_or(DEFAULT_PREFIX)
+    remembered
+        .bundle_prefix
+        .as_deref()
+        .unwrap_or(DEFAULT_PREFIX)
 }
 
 /// Asks which folder the new app's folder is made in. Returns `None` when
@@ -264,19 +347,34 @@ fn ask_where(here: &Path, remembered: &memory::Memory) -> Result<Option<PathBuf>
     // An app does not go inside another app: from an app's folder, the
     // folder that app is in is offered instead.
     let inside_an_app = here.join(config::FILE).exists();
-    let beside = if inside_an_app { here.parent() } else { Some(here) };
+    let beside = if inside_an_app {
+        here.parent()
+    } else {
+        Some(here)
+    };
     let beside = beside.filter(|dir| Some(*dir) != last);
 
     let mut places: Vec<(String, Option<&Path>)> = Vec::new();
     if let Some(dir) = last {
         places.push((
-            format!("{}  {}", dir.display(), style("where your last app went").dim()),
+            format!(
+                "{}  {}",
+                dir.display(),
+                style("where your last app went").dim()
+            ),
             Some(dir),
         ));
     }
     if let Some(dir) = beside {
-        let note = if inside_an_app { "next to this app" } else { "this folder" };
-        places.push((format!("{}  {}", dir.display(), style(note).dim()), Some(dir)));
+        let note = if inside_an_app {
+            "next to this app"
+        } else {
+            "this folder"
+        };
+        places.push((
+            format!("{}  {}", dir.display(), style(note).dim()),
+            Some(dir),
+        ));
     }
     places.push(("Another folder…".to_string(), None));
 
@@ -304,8 +402,16 @@ fn ask_where(here: &Path, remembered: &memory::Memory) -> Result<Option<PathBuf>
 /// Asks what the new app starts as. Returns `None` when the user backs out.
 fn ask_template() -> Result<Option<Template>> {
     let choices = [
-        (Template::Swiftui, "An empty app", "one screen, ready for your own code"),
-        (Template::Demo, "The demo app", "four tabs about SwiftBridge, to see what an app can look like"),
+        (
+            Template::Swiftui,
+            "An empty app",
+            "one screen, ready for your own code",
+        ),
+        (
+            Template::Demo,
+            "The demo app",
+            "four tabs about SwiftBridge, to see what an app can look like",
+        ),
     ];
     let labels: Vec<String> = choices
         .iter()
@@ -398,13 +504,17 @@ mod tests {
                 "swiftbridge.toml",
                 "project.yml",
                 ".github/workflows/swiftbridge.yml",
+                ".github/swiftbridge/sim_runtime.py",
                 "Sources/Demo/DemoApp.swift",
                 "Sources/Demo/ContentView.swift",
                 "Sources/Demo/Assets.xcassets/Contents.json",
                 "Sources/Demo/Assets.xcassets/AccentColor.colorset/Contents.json",
                 "Sources/Demo/Assets.xcassets/AppIcon.appiconset/Contents.json",
             ] {
-                assert!(files.iter().any(|(path, _)| path == needed), "{template:?}: {needed}");
+                assert!(
+                    files.iter().any(|(path, _)| path == needed),
+                    "{template:?}: {needed}"
+                );
             }
             let mut paths: Vec<&String> = files.iter().map(|(path, _)| path).collect();
             paths.sort();
@@ -418,11 +528,16 @@ mod tests {
         for template in Template::value_variants() {
             let files = files(*template, "Demo");
             for (path, contents) in &files {
-                let Contents::Text(_) = contents else { continue };
+                let Contents::Text(_) = contents else {
+                    continue;
+                };
                 let text = String::from_utf8(contents.bytes("Demo", "com.example.Demo")).unwrap();
                 assert!(!text.contains('\r'), "{path} has a carriage return");
                 assert!(!text.contains("__APP_NAME__"), "{path} keeps a placeholder");
-                assert!(!text.contains("__BUNDLE_ID__"), "{path} keeps a placeholder");
+                assert!(
+                    !text.contains("__BUNDLE_ID__"),
+                    "{path} keeps a placeholder"
+                );
             }
             assert!(text_of(&files, "Sources/Demo/DemoApp.swift").contains("struct DemoApp: App"));
             assert!(text_of(&files, "project.yml").contains("com.example.Demo"));
@@ -434,7 +549,10 @@ mod tests {
         let files = files(Template::Demo, "Demo");
         let picture = |path: &str| -> Vec<u8> {
             let (_, contents) = files.iter().find(|(at, _)| at == path).expect(path);
-            assert!(matches!(contents, Contents::Picture(_)), "{path} is not a picture");
+            assert!(
+                matches!(contents, Contents::Picture(_)),
+                "{path} is not a picture"
+            );
             contents.bytes("Demo", "com.example.Demo")
         };
 
@@ -444,14 +562,20 @@ mod tests {
         assert_eq!(&icon[..8], [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
         assert_eq!(&icon[16..24], [0, 0, 4, 0, 0, 0, 4, 0], "1024 by 1024");
         assert_eq!(icon[25], 2, "colour without an alpha channel");
-        assert!(text_of(&files, "Sources/Demo/Assets.xcassets/AppIcon.appiconset/Contents.json")
-            .contains("\"AppIcon.png\""));
+        assert!(text_of(
+            &files,
+            "Sources/Demo/Assets.xcassets/AppIcon.appiconset/Contents.json"
+        )
+        .contains("\"AppIcon.png\""));
 
         // The same icon, small, for the app's own screens.
         let small = picture("Sources/Demo/Assets.xcassets/Icon.imageset/icon.jpg");
         assert_eq!(&small[..3], [0xff, 0xd8, 0xff]);
-        assert!(text_of(&files, "Sources/Demo/Assets.xcassets/Icon.imageset/Contents.json")
-            .contains("\"icon.jpg\""));
+        assert!(text_of(
+            &files,
+            "Sources/Demo/Assets.xcassets/Icon.imageset/Contents.json"
+        )
+        .contains("\"icon.jpg\""));
         assert!(text_of(&files, "Sources/Demo/Theme.swift").contains("Image(\"Icon\")"));
     }
 
@@ -465,11 +589,25 @@ mod tests {
             .filter(|(path, _)| path.ends_with(".swift"))
             .map(|(path, _)| text_of(&files, path))
             .collect();
-        for view in ["WelcomeView", "MainView", "TodayView", "CommandsView", "MascotLabView", "YouView", "MascotView", "Sky"] {
-            assert!(sources.contains(&format!("struct {view}")), "{view} is not defined");
+        for view in [
+            "WelcomeView",
+            "MainView",
+            "TodayView",
+            "CommandsView",
+            "MascotLabView",
+            "YouView",
+            "MascotView",
+            "Sky",
+        ] {
+            assert!(
+                sources.contains(&format!("struct {view}")),
+                "{view} is not defined"
+            );
         }
         for (file, _) in DEMO_SOURCES {
-            assert!(files.iter().any(|(path, _)| path == &format!("Sources/Demo/{file}")));
+            assert!(files
+                .iter()
+                .any(|(path, _)| path == &format!("Sources/Demo/{file}")));
         }
     }
 
@@ -482,7 +620,9 @@ mod tests {
             .find(|(file, _)| *file == "Command.swift")
             .map(|(_, text)| *text)
             .unwrap();
-        for name in ["create", "build", "sim", "device", "doctor", "update", "mcp"] {
+        for name in [
+            "create", "build", "sim", "device", "doctor", "update", "mcp",
+        ] {
             assert!(commands.contains(&format!("swiftbridge {name}")), "{name}");
         }
     }

@@ -22,13 +22,22 @@ on:
       runner:
         description: Runner label
         required: false
-        default: macos-latest
+        default: xcode-27
+      fast:
+        description: Use macos-26 and iPhone 17 Pro on iOS 26.5 for this session
+        type: boolean
+        required: false
+        default: false
       minutes:
         description: Longest the session may stay open
         required: false
         default: "10"
       settle:
         description: Open the session only once the simulator answers quickly
+        required: false
+        default: "false"
+      low_bandwidth:
+        description: Stream smaller video over a limited connection
         required: false
         default: "false"
 
@@ -43,12 +52,13 @@ concurrency:
 jobs:
   session:
     name: Simulator session
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.fast && 'macos-26' || inputs.runner }}
     timeout-minutes: 55
     # Inputs reach the scripts as environment variables, never as inline text.
     env:
       SCHEME: ${{ inputs.scheme }}
       DEVICE: ${{ inputs.device }}
+      SIM_FAST: ${{ inputs.fast }}
       MINUTES: ${{ inputs.minutes }}
       SETTLE: ${{ inputs.settle }}
       # The WebDriverAgent release used when the Simulator's window cannot be.
@@ -57,20 +67,55 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      # The tunnel and the video encoder come from Homebrew, which installs
-      # them in half a minute when nothing else is going on. Beside the
-      # compile and the simulator's boot, as it used to run, it took six
-      # minutes over the encoder and held the other two up: with three cores
-      # to share, sessions opened in about 8 minutes, and in under 6 without
-      # it. So it goes first and alone. What it installed is also kept from
-      # one session to the next, for as long as the runner's image stays the
-      # same, and is then back in a few seconds.
+      # On macOS 14+ the window helper can capture and encode the video
+      # itself. Leave Homebrew off the normal path on these runners.
       - name: Look up the runner
         id: runner
-        run: echo "image=${ImageOS:-own}-${ImageVersion:-0}" >> "$GITHUB_OUTPUT"
+        env:
+          SESSION_CONFIGURED: ${{ secrets.SWIFTBRIDGE_SESSION_TOKEN != '' }}
+          REQUEST: ${{ inputs.request_id }}
+        run: |
+          if [[ "${REQUEST:-}" =~ ^sb-[0-9a-f]+-([0-9a-f]{40}|[0-9a-f]{64})$ && "$GITHUB_SHA" != "${BASH_REMATCH[1]}" ]]; then
+            echo "error: The branch changed after sync. Start the session again from the intended commit."
+            exit 1
+          fi
+          if [ "$SESSION_CONFIGURED" != true ]; then
+            echo "error: No simulator session was configured. Start the session with sb sim."
+            exit 1
+          fi
+          echo "image=${ImageOS:-own}-${ImageVersion:-0}" >> "$GITHUB_OUTPUT"
+          VERSION=$(xcodebuild -version)
+          echo "$VERSION"
+          XCODE=$(echo "$VERSION" | tr -s ' \n' '-' | sed 's/-$//')
+          echo "xcode=$XCODE" >> "$GITHUB_OUTPUT"
+          echo "SIM_XCODE=$XCODE" >> "$GITHUB_ENV"
+          # Start CoreSimulator once, before cache restore, helper compilation
+          # and project generation. Step-local env files expire with the step.
+          if [ "$SIM_FAST" = true ]; then
+            (
+              STATUS=0
+              BEGIN=$SECONDS
+              SIM_XCODE="$XCODE" GITHUB_ENV="$RUNNER_TEMP/pick.env" \
+                python3 .github/swiftbridge/sim_runtime.py pick || STATUS=$?
+              echo "SIM_PICK_S=$(( SECONDS - BEGIN ))" >> "$RUNNER_TEMP/pick.env"
+              echo "$STATUS" > "$RUNNER_TEMP/pick.status.tmp"
+              mv "$RUNNER_TEMP/pick.status.tmp" "$RUNNER_TEMP/pick.status"
+            ) < /dev/null > "$RUNNER_TEMP/pick.log" 2>&1 &
+          fi
+          if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then
+            echo "SIM_NATIVE=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore the window helper
+        id: helper
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sim_screen
+          key: swiftbridge-screen-1-${{ runner.arch }}-${{ steps.runner.outputs.image }}-${{ steps.runner.outputs.xcode }}-${{ hashFiles('.github/swiftbridge/sim_screen.swift') }}
 
       - name: Restore the session's tools
         id: tools
+        if: env.SIM_NATIVE != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/swiftbridge-tools
@@ -78,9 +123,20 @@ jobs:
 
       - name: Install the session's tools
         run: |
+          if [ "$SIM_NATIVE" = true ]; then
+            # Fetch the tunnel in the background below. A failed download
+            # or a different architecture still has the Homebrew route.
+            if cloudflared --version > /dev/null 2>&1; then
+              echo "SIM_TOOLS=installed" >> "$GITHUB_ENV"
+            else
+              echo "SIM_TOOLS=cold" >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           PREFIX=$(brew --prefix)
           KEPT="$RUNNER_TEMP/swiftbridge-tools"
+          TOOL_SOURCE=installed
           usable() {
             cloudflared --version > /dev/null 2>&1 && ffmpeg -version > /dev/null 2>&1
           }
@@ -95,14 +151,17 @@ jobs:
               fi
             done
             if usable; then
+              TOOL_SOURCE=cached
               echo "Using the tools kept from an earlier session"
             else
               echo "The tools kept from an earlier session do not run on this Mac"
+              TOOL_SOURCE=cold
               rm -f "$PREFIX/bin/cloudflared" "$PREFIX/bin/ffmpeg"
               brew reinstall cloudflared ffmpeg || true
             fi
           fi
           if ! usable; then
+            TOOL_SOURCE=cold
             ls "$PREFIX/Cellar" 2> /dev/null | sort > "$RUNNER_TEMP/kegs.before"
             # A session without them still opens: the steps further on try
             # again, and say what is missing.
@@ -122,78 +181,59 @@ jobs:
               fi
             fi
           fi
-
-      - name: Generate Xcode project
-        run: |
-          if [ -f project.yml ]; then
-            command -v xcodegen >/dev/null || brew install xcodegen
-            xcodegen generate
-          fi
+          echo "SIM_TOOLS=$TOOL_SOURCE" >> "$GITHUB_ENV"
 
       - name: Pick a simulator
-        id: pick
+        timeout-minutes: 3
+        env:
+          HELPER_HIT: ${{ steps.helper.outputs.cache-hit }}
         run: |
-          FILTER='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .key as $runtime | .value[]
-              | select(.isAvailable)
-              | { udid, name, runtime: $runtime } ] as $all
-            | ( ($all | map(select(.name == $want)) | first)
-                // ($all | map(select(.name | test("^iPhone [0-9]+ Pro$"))) | first)
-                // ($all | map(select(.name | startswith("iPhone"))) | first) )
-            | select(. != null)
-            | "\(.udid)\t\(.name)\t\(.runtime)"
-          '
-          PICK=$(xcrun simctl list devices available -j | jq -r --arg want "$DEVICE" "$FILTER")
-          if [ -z "$PICK" ]; then
-            echo "error: no iPhone simulator is available on this runner"
-            exit 1
-          fi
-          IFS=$'\t' read -r UDID NAME RUNTIME <<< "$PICK"
-          RUNTIME=$(echo "$RUNTIME" | sed -E 's/.*SimRuntime\.//; s/-/ /; s/-/./g')
-          echo "Using $NAME ($RUNTIME)"
-
-          # Which simulators this Mac has, newest iOS first, for the CLI to
-          # offer as a choice next time.
-          NAMES='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .value[] | select(.isAvailable) | .name ]
-            | reduce .[] as $name ([]; if index($name) then . else . + [$name] end)
-          '
-          xcrun simctl list devices available -j | jq -c "$NAMES" > "$RUNNER_TEMP/simulators.json" \
-            || echo "[]" > "$RUNNER_TEMP/simulators.json"
-          {
-            echo "SIM_UDID=$UDID"
-            echo "SIM_NAME=$NAME"
-            echo "SIM_RUNTIME=$RUNTIME"
-          } >> "$GITHUB_ENV"
-
-          # WebDriverAgent is compiled once per Xcode version and then reused.
-          XCODE=$(xcodebuild -version | tr -s ' \n' '-' | sed 's/-$//')
-          echo "toolchain=$XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
-
-          # Everything the session needs besides the app is made ready in the
-          # background while the app compiles, so none of it is waited for.
-          # (Booting the simulator at the same time was tried and made the
-          # compile several times slower, so the boot waits its turn.)
-
-          # The helper that drives the Simulator's window.
-          (
-            swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift || true
+          # Give the helper a head start while CoreSimulator lists its
+          # devices. Only reuse a matching helper that works on this Mac.
+          if [ "$HELPER_HIT" = true ] && [ -x "$RUNNER_TEMP/sim_screen" ] && \
+              "$RUNNER_TEMP/sim_screen" check > "$RUNNER_TEMP/helper.log" 2>&1; then
+            echo "SIM_HELPER=cached" >> "$GITHUB_ENV"
             touch "$RUNNER_TEMP/helper.done"
-          ) > "$RUNNER_TEMP/helper.log" 2>&1 &
+          else
+            echo "SIM_HELPER=cold" >> "$GITHUB_ENV"
+            (
+              started=$SECONDS
+              swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift || true
+              echo "$(( SECONDS - started ))" > "$RUNNER_TEMP/helper.seconds"
+              touch "$RUNNER_TEMP/helper.done"
+            ) > "$RUNNER_TEMP/helper.log" 2>&1 &
+          fi
 
-          # The tunnel. Its program and the video encoder are there by now;
-          # where they are not, they are installed here, one after the other,
-          # because Homebrew refuses to run twice at once. The tunnel leads
-          # to a port that nothing listens on until the session opens.
+          # In fast sessions selection is already running.
+          if [ "$SIM_FAST" != true ]; then
+            python3 .github/swiftbridge/sim_runtime.py pick
+          fi
+
+          # Keep downloads outside the agent step that holds the session
+          # secret. At most one Homebrew install can run at a time.
           (
             export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-            command -v cloudflared > /dev/null || brew install cloudflared || true
+            tunnel_binary() {
+              local arch digest folder archive binary
+              case "$(uname -m)" in
+                arm64) arch=arm64; digest=898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60 ;;
+                x86_64) arch=amd64; digest=09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7 ;;
+                *) return 1 ;;
+              esac
+              folder=$(mktemp -d "$RUNNER_TEMP/tunnel.XXXXXX") || return 1
+              archive="$folder/cloudflared.tgz"
+              curl -fsSL --retry 1 --max-time 30 \
+                "https://github.com/cloudflare/cloudflared/releases/download/2026.12.0/cloudflared-darwin-$arch.tgz" \
+                -o "$archive" || return 1
+              echo "$digest  $archive" | shasum -a 256 -c - || return 1
+              tar -xzf "$archive" -C "$folder" || return 1
+              binary=$(find "$folder" -type f -name cloudflared | head -n 1)
+              [ -x "$binary" ] && "$binary" --version || return 1
+              export PATH="$(dirname "$binary"):$PATH"
+            }
+            started=$SECONDS
+            cloudflared --version > /dev/null 2>&1 || tunnel_binary || brew install cloudflared || true
+            echo "$(( SECONDS - started ))" > "$RUNNER_TEMP/tunnel.seconds"
             # Cloudflare sometimes refuses a new tunnel because too many were
             # asked for from this network (it answers 429). That passes
             # within minutes. By the time the tunnel is needed the app has
@@ -232,54 +272,137 @@ jobs:
               done
               [ -f "$RUNNER_TEMP/tunnel.url" ] || touch "$RUNNER_TEMP/tunnel.failed"
             ) &
-            # Not held up by the tunnel: the video waits for this.
+            # WebDriver and a failed native capture both request ffmpeg.
+            # Also handle a failure during an already open session.
+            if [ "$SIM_NATIVE" = true ] && ! command -v ffmpeg > /dev/null; then
+              until [ -f "$RUNNER_TEMP/ffmpeg.request" ]; do sleep 2; done
+            fi
             command -v ffmpeg > /dev/null || brew install ffmpeg || true
             touch "$RUNNER_TEMP/tools.done"
           ) > "$RUNNER_TEMP/tools.log" 2>&1 &
 
+      - name: Generate Xcode project
+        run: |
+          BEGIN=$SECONDS
+          if [ -f project.yml ]; then
+            # Pin the generator and verify it before running any code from the archive.
+            version=2.49.1
+            digest=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+            if [[ -f .xcodegen-version ]]; then
+              read -r version digest < .xcodegen-version || [[ -n "$digest" ]]
+              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || {
+                echo "error: Put the XcodeGen version and xcodegen.zip SHA-256 in .xcodegen-version."
+                exit 1
+              }
+            fi
+            zip="$RUNNER_TEMP/xcodegen.zip"
+            curl -fsSL --retry 2 --max-time 60 "https://github.com/yonaskolb/XcodeGen/releases/download/$version/xcodegen.zip" -o "$zip"
+            echo "$digest  $zip" | shasum -a 256 -c -
+            ditto -x -k "$zip" "$RUNNER_TEMP"
+            export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+            xcodegen --version
+            # Keep the generated project stable between edits. A project
+            # pinning its own generator keeps that version's original flags.
+            if [ -f .xcodegen-version ]; then
+              xcodegen generate
+            else
+              xcodegen generate --use-cache --cache-path "$RUNNER_TEMP/sim-xcodegen.cache"
+            fi
+          fi
+          if [ "${SIM_FAST:-}" = true ]; then
+            echo "SIM_PROJECT_S=$(( SECONDS - BEGIN ))" >> "$GITHUB_ENV"
+            BEGIN=$SECONDS
+            while [ ! -f "$RUNNER_TEMP/pick.status" ]; do
+              if (( SECONDS - BEGIN >= 65 )); then
+                echo "error: Timed out waiting for the selected simulator."
+                exit 1
+              fi
+              sleep 0.25
+            done
+            cat "$RUNNER_TEMP/pick.log"
+            STATUS=$(cat "$RUNNER_TEMP/pick.status")
+            if [ "$STATUS" != 0 ]; then exit "$STATUS"; fi
+            cat "$RUNNER_TEMP/pick.env" >> "$GITHUB_ENV"
+            echo "SIM_PICK_WAIT_S=$(( SECONDS - BEGIN ))" >> "$GITHUB_ENV"
+          fi
+
       - name: Compile
+        id: compile
+        env:
+          SIM_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
-          if [ -z "$PROJECT" ]; then
-            echo "error: no Xcode project found in the repository root"
-            exit 1
-          fi
-          xcodebuild \
-            -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -configuration Debug \
-            -destination "id=$SIM_UDID" \
-            -derivedDataPath build \
-            -quiet \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+          # Both selection paths have now exported the actual runtime.
+          echo "toolchain=$SIM_XCODE-$(echo "$SIM_RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+          python3 .github/swiftbridge/sim_runtime.py compile-session
 
-      - name: Boot simulator
+      # Start this shell before the cold boot. Avoid handing control back
+      # to Actions when the new simulator is busiest.
+      - name: Boot, install and launch
+        timeout-minutes: 10
         run: |
-          xcrun simctl boot "$SIM_UDID" > /dev/null 2>&1 || true
-          xcrun simctl bootstatus "$SIM_UDID" -b
-
-      - name: Install and launch
-        run: |
-          APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP" ]; then
-            echo "error: the build produced no .app bundle"
-            exit 1
+          BEGIN=$SECONDS
+          APP="${SIM_INITIAL_APP:-}"
+          BUNDLE_ID="${SIM_INITIAL_BUNDLE:-}"
+          if [ -z "$APP" ] || [ -z "$BUNDLE_ID" ] || [ ! -f "$APP/Info.plist" ]; then
+            APP=$(python3 .github/swiftbridge/sim_runtime.py product Debug iphonesimulator)
+            BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
           fi
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          PRODUCT_S=$(( SECONDS - BEGIN ))
+          START=$SECONDS
+          python3 .github/swiftbridge/sim_runtime.py session-boot
+          BOOT_CHECK_S=$(( SECONDS - START ))
+          # Only larger runners booted alongside the compiler. Leave the
+          # small runner headless until the app has a process of its own.
+          EARLY=
+          if [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] && \
+              [ -f "$RUNNER_TEMP/helper.done" ] && [ -x "$RUNNER_TEMP/sim_screen" ]; then
+            python3 .github/swiftbridge/sim_runtime.py preopen-window "$RUNNER_TEMP/sim_screen" > "$RUNNER_TEMP/preopen.log" 2>&1 &
+            EARLY=$!
+            trap 'kill "$EARLY" 2>/dev/null || true' EXIT
+          fi
+          trap 'python3 .github/swiftbridge/sim_runtime.py check-device' ERR
+          START=$SECONDS
           xcrun simctl install "$SIM_UDID" "$APP"
+          INSTALL_S=$(( SECONDS - START ))
           # What the app prints is kept, for whoever asks why it misbehaves.
           # It is written as it is printed, as under Xcode, and not when a
           # buffer is full, which a crash would never let it become.
           : > "$RUNNER_TEMP/app.out"
           : > "$RUNNER_TEMP/app.err"
+          START=$SECONDS
           LAUNCHED=$(SIMCTL_CHILD_NSUnbufferedIO=YES SIMCTL_CHILD_OS_ACTIVITY_DT_MODE=YES \
             xcrun simctl launch --stdout="$RUNNER_TEMP/app.out" --stderr="$RUNNER_TEMP/app.err" \
             "$SIM_UDID" "$BUNDLE_ID")
-          echo "$LAUNCHED"
+          LAUNCH_S=$(( SECONDS - START ))
+          trap - ERR
+          # simctl may emit diagnostics before "bundle.id: 12345". Never
+          # pass those lines to GITHUB_ENV or retry an ambiguous launch.
+          RESULT="${LAUNCHED##*$'\n'}"
+          APP_PID="${RESULT##*: }"
+          if [[ "$RESULT" != "$BUNDLE_ID: $APP_PID" || ! "$APP_PID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "error: simctl did not confirm a process for the selected app."
+            python3 .github/swiftbridge/sim_runtime.py check-device
+            exit 1
+          fi
+          echo "$RESULT"
+          START=$SECONDS
+          if [ -n "$EARLY" ]; then
+            wait "$EARLY" || echo "Retrying window setup after launch"
+            trap - EXIT
+            cat "$RUNNER_TEMP/preopen.log" || true
+          fi
+          WAIT_S=$(( SECONDS - START ))
+          TOTAL_S=$(( SECONDS - BEGIN ))
+          echo "Startup (s) product=$PRODUCT_S boot_and_check=$BOOT_CHECK_S install=$INSTALL_S launch=$LAUNCH_S window_wait=$WAIT_S shell=$TOTAL_S"
+          echo "SIM_PRODUCT_S=$PRODUCT_S" >> "$GITHUB_ENV"
+          echo "SIM_BOOT_CHECK_S=$BOOT_CHECK_S" >> "$GITHUB_ENV"
+          echo "SIM_INSTALL_CMD_S=$INSTALL_S" >> "$GITHUB_ENV"
+          echo "SIM_LAUNCH_CMD_S=$LAUNCH_S" >> "$GITHUB_ENV"
+          echo "SIM_WINDOW_WAIT_S=$WAIT_S" >> "$GITHUB_ENV"
+          echo "SIM_APP_SCRIPT_S=$TOTAL_S" >> "$GITHUB_ENV"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
-          # "com.example.app: 12345": the number is the app's process.
-          echo "APP_PID=${LAUNCHED##*: }" >> "$GITHUB_ENV"
+          echo "APP_PID=$APP_PID" >> "$GITHUB_ENV"
 
       # The fast way to see and touch the simulator is its own window on the
       # Mac's screen: the screen is recorded, and clicks and keys are sent to
@@ -287,56 +410,24 @@ jobs:
       # it does not, WebDriverAgent is used instead, in the steps after this.
       - name: Open the Simulator window
         id: screen
+        timeout-minutes: 6
         run: |
           ROUTE=webdriver
           HELPER="$RUNNER_TEMP/sim_screen"
-          for attempt in $(seq 1 180); do
+          for attempt in $(seq 1 "$(( 180 - ${SIM_HELPER_WAIT_S:-0} ))"); do
             [ -f "$RUNNER_TEMP/helper.done" ] && break
             sleep 1
           done
-          if [ -x "$HELPER" ] && "$HELPER" check; then
-            # The runner's display starts out too small to show a phone.
-            "$HELPER" display 1600 1200 || echo "The display keeps its own size"
-            # The Dock would sit over the bottom of the window.
-            defaults write com.apple.dock autohide -bool true || true
-            # So would the dialog macOS shows when a program quits
-            # unexpectedly, which the simulator's own apps sometimes do.
-            defaults write com.apple.CrashReporter DialogType none || true
-            killall Dock > /dev/null 2>&1 || true
-            # This step took 12 seconds in one session and three minutes in
-            # another, so it says where its time went.
-            ASKED=$(date +%s)
-            open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID" || true
-            echo "The Simulator was asked to open, which took $(( $(date +%s) - ASKED )) s"
-            for attempt in $(seq 1 90); do
-              if "$HELPER" window > /dev/null 2>&1; then
-                ROUTE=window
-                break
-              fi
-              sleep 1
-            done
-            echo "Its window was looked for $attempt times, until $(( $(date +%s) - ASKED )) s after that"
+          if [ -x "$HELPER" ] && python3 .github/swiftbridge/sim_runtime.py session-window "$HELPER"; then
+            ROUTE=window
           else
+            # WebDriverAgent also needs a running simulator.
+            python3 .github/swiftbridge/sim_runtime.py check-device
             tail -n 5 "$RUNNER_TEMP/helper.log" 2> /dev/null || true
           fi
-
-          if [ "$ROUTE" = window ]; then
-            sleep 2
-            # Command-2 shows the device point for point, which is sharpest.
-            # A device too large for the display is fitted to it instead,
-            # with Command-4.
-            echo "key 19 cmd" | "$HELPER" serve > /dev/null || true
-            sleep 2
-            read -r _ X Y WIDTH HEIGHT ACROSS DOWN <<< "$("$HELPER" window || true)"
-            if [ -n "$DOWN" ]; then
-              if [ $(( X + WIDTH )) -gt "$ACROSS" ] || [ $(( Y + HEIGHT )) -gt "$DOWN" ] || [ "$X" -lt 0 ]; then
-                echo "key 21 cmd" | "$HELPER" serve > /dev/null || true
-                sleep 2
-              fi
-            fi
-            echo "Using the Simulator's own window: $("$HELPER" window || true), $(( $(date +%s) - ASKED )) s after it was asked to open"
-          else
-            echo "The Simulator's window cannot be used here; using WebDriverAgent"
+          echo "Screen control: $ROUTE"
+          if [ "$ROUTE" = webdriver ] && [ "$SIM_NATIVE" = true ]; then
+            touch "$RUNNER_TEMP/ffmpeg.request"
           fi
           echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
           echo "SCREEN_ROUTE=$ROUTE" >> "$GITHUB_ENV"
@@ -351,10 +442,11 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/wda-products
-          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.pick.outputs.toolchain }}
+          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.compile.outputs.toolchain }}
 
       - name: Start remote control
         if: steps.screen.outputs.route == 'webdriver'
+        timeout-minutes: 15
         run: |
           PRODUCTS="$RUNNER_TEMP/wda-products"
           RUN_FILE=$(find "$PRODUCTS" -maxdepth 1 -name "*.xctestrun" 2> /dev/null | head -n 1)
@@ -366,7 +458,7 @@ jobs:
             xcodebuild build-for-testing \
               -project WebDriverAgent.xcodeproj \
               -scheme WebDriverAgentRunner \
-              -destination "id=$SIM_UDID" \
+              -destination "id=$SIM_UDID" -destination-timeout 120 \
               -derivedDataPath "$RUNNER_TEMP/wda-build" \
               -quiet \
               CODE_SIGNING_ALLOWED=NO \
@@ -387,10 +479,10 @@ jobs:
           # what keeps it at full speed while another app is on screen.
           nohup xcodebuild test-without-building \
             -xctestrun "$RUN_FILE" \
-            -destination "id=$SIM_UDID" \
+            -destination "id=$SIM_UDID" -destination-timeout 120 \
             > "$RUNNER_TEMP/wda.log" 2>&1 &
           for attempt in $(seq 1 120); do
-            if curl -fsS http://127.0.0.1:8100/status > /dev/null 2>&1; then
+            if curl -fsS --max-time 2 http://127.0.0.1:8100/status > /dev/null 2>&1; then
               echo "WebDriverAgent is running"
               exit 0
             fi
@@ -405,14 +497,11 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/wda-products
-          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.pick.outputs.toolchain }}
+          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.compile.outputs.toolchain }}
 
-      # The video encoder is installed in the background from the start. On
-      # a small Mac that can take longer than everything else, and a session
-      # opened before it is done shows a picture every second or so instead
-      # of video. So the session waits for it here, where the wait does not
-      # count against the session's time.
+      # Only wait for an encoder installation when one is needed.
       - name: Get the video ready
+        if: steps.screen.outputs.route != 'window' || env.SIM_NATIVE != 'true'
         run: |
           for attempt in $(seq 1 480); do
             if [ -f "$RUNNER_TEMP/tools.done" ]; then
@@ -429,6 +518,7 @@ jobs:
 
       - name: Start the session's agent
         env:
+          SIM_LOW_BANDWIDTH: ${{ inputs.low_bandwidth }}
           # A secret, so it never appears in logs. The CLI sets it per session.
           SESSION_TOKEN: ${{ secrets.SWIFTBRIDGE_SESSION_TOKEN }}
         run: |
@@ -462,8 +552,10 @@ jobs:
           export SESSION_ENDS_FILE="$RUNNER_TEMP/session.ends"
           export STOP_FILE="$RUNNER_TEMP/swiftbridge-stop"
           echo "STOP_FILE=$STOP_FILE" >> "$GITHUB_ENV"
+          export SIM_TUNNEL_S="$(cat "$RUNNER_TEMP/tunnel.seconds" 2> /dev/null || true)"
+          export SIM_HELPER_S="$(cat "$RUNNER_TEMP/helper.seconds" 2> /dev/null || true)"
 
-          nohup python3 .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
+          nohup python3 -B .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
           for attempt in $(seq 1 90); do
             if grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
               break
@@ -475,12 +567,35 @@ jobs:
             echo "error: the agent beside the simulator did not start"
             exit 1
           fi
-          # Give the video a moment to start, so the first thing shown moves.
+          # A real window picture is usable while native video starts.
+          # The viewer switches to the stream when it decodes a frame.
+          if [ "$SIM_NATIVE" = true ] && [ "$SCREEN_ROUTE" = window ]; then
+            FAST_VIEWER=false
+            if [ "${SIM_FAST:-}" = true ] && [ "${SETTLE:-}" != true ]; then FAST_VIEWER=true; fi
+            for attempt in $(seq 1 46); do
+              grep -qE "video is live|window picture is ready" "$RUNNER_TEMP/agent.log" && exit 0
+              # Fast can request its backup while native capture is still
+              # starting. A picture from either route can open the viewer.
+              if [ "$FAST_VIEWER" != true ] && [ -f "$RUNNER_TEMP/ffmpeg.request" ]; then break; fi
+              sleep 1
+            done
+            if [ "$FAST_VIEWER" = true ]; then
+              grep -qE "video is live|window picture is ready" "$RUNNER_TEMP/agent.log" && exit 0
+              echo "error: No simulator picture or decodable video within the Fast startup window."
+              exit 1
+            fi
+            # A failed stream may have to install its fallback. Charge
+            # that wait to startup, just as on the WebDriver route.
+            if [ -f "$RUNNER_TEMP/ffmpeg.request" ]; then
+              for attempt in $(seq 1 480); do
+                [ -f "$RUNNER_TEMP/tools.done" ] && break
+                sleep 1
+              done
+            fi
+          fi
           if command -v ffmpeg > /dev/null; then
             for attempt in $(seq 1 45); do
-              if grep -q "video is live" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
-                break
-              fi
+              grep -q "video is live" "$RUNNER_TEMP/agent.log" && break
               sleep 1
             done
           fi
@@ -506,6 +621,7 @@ jobs:
 
       - name: Open session
         run: |
+          python3 .github/swiftbridge/sim_runtime.py check-device
           case "$MINUTES" in
             ''|*[!0-9]*) MINUTES=10 ;;
           esac
@@ -539,9 +655,20 @@ jobs:
           while [ "$(date +%s)" -lt "$SESSION_ENDS" ] && [ ! -f "$STOP_FILE" ]; do
             sleep 2
           done
+          if [ -f "$STOP_FILE.error" ]; then
+            echo "error: Simulator on the Mac: the simulator stopped or its runtime disappeared. Start a new session on a fresh runner."
+            exit 1
+          fi
           echo "Session ended"
 
       # After the session, so that nobody waits for it.
+      - name: Keep the window helper
+        if: always() && steps.screen.outputs.route == 'window' && steps.helper.outputs.cache-hit != 'true' && steps.helper.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sim_screen
+          key: ${{ steps.helper.outputs.cache-primary-key }}
+
       - name: Keep the session's tools
         if: always() && env.packed == 'true' && steps.tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

@@ -26,10 +26,14 @@ on:
         description: Simulator name (leave empty for the newest iPhone)
         required: false
         default: ""
+      both_displays:
+        description: Capture both displays on iPhone Duo
+        type: boolean
+        default: false
       runner:
         description: Runner label
         required: false
-        default: macos-latest
+        default: xcode-27
       ipa:
         description: Also build for a real iPhone and package an unsigned .ipa
         type: boolean
@@ -48,99 +52,101 @@ jobs:
       SCHEME: ${{ inputs.scheme }}
       CONFIGURATION: ${{ inputs.configuration }}
       DEVICE: ${{ inputs.device }}
+      BOTH_DISPLAYS: ${{ inputs.both_displays }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
       - name: Generate Xcode project
+        env:
+          REQUEST: ${{ inputs.request_id }}
         run: |
+          if [[ "${REQUEST:-}" =~ ^sb-[0-9a-f]+-([0-9a-f]{40}|[0-9a-f]{64})$ && "$GITHUB_SHA" != "${BASH_REMATCH[1]}" ]]; then
+            echo "error: The branch changed after sync. Build again from the intended commit."
+            exit 1
+          fi
           if [ -f project.yml ]; then
-            command -v xcodegen >/dev/null || brew install xcodegen
+            # Pin the generator and verify it before running any code from the archive.
+            version=2.49.1
+            digest=85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+            if [[ -f .xcodegen-version ]]; then
+              read -r version digest < .xcodegen-version || [[ -n "$digest" ]]
+              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || {
+                echo "error: Put the XcodeGen version and xcodegen.zip SHA-256 in .xcodegen-version."
+                exit 1
+              }
+            fi
+            zip="$RUNNER_TEMP/xcodegen.zip"
+            curl -fsSL --retry 2 --max-time 60 "https://github.com/yonaskolb/XcodeGen/releases/download/$version/xcodegen.zip" -o "$zip"
+            echo "$digest  $zip" | shasum -a 256 -c -
+            ditto -x -k "$zip" "$RUNNER_TEMP"
+            export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+            echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+            xcodegen --version
             xcodegen generate
           fi
 
       - name: Pick a simulator
+        timeout-minutes: 3
         run: |
-          FILTER='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .key as $runtime | .value[]
-              | select(.isAvailable)
-              | { udid, name, runtime: $runtime } ] as $all
-            | ( ($all | map(select(.name == $want)) | first)
-                // ($all | map(select(.name | test("^iPhone [0-9]+ Pro$"))) | first)
-                // ($all | map(select(.name | startswith("iPhone"))) | first) )
-            | select(. != null)
-            | "\(.udid)\t\(.name)\t\(.runtime)"
-          '
-          PICK=$(xcrun simctl list devices available -j | jq -r --arg want "$DEVICE" "$FILTER")
-          if [ -z "$PICK" ]; then
-            echo "error: no iPhone simulator is available on this runner"
+          xcodebuild -version
+          python3 .github/swiftbridge/sim_runtime.py pick
+
+      - name: Prepare Duo controls
+        if: inputs.both_displays
+        timeout-minutes: 3
+        run: |
+          if [ "$SIM_NAME" != "iPhone Duo" ] || [ ! -f .github/swiftbridge/sim_screen.swift ]; then
+            echo 'error: Run sb build --device "iPhone Duo" --both-displays to install the Duo controls.'
             exit 1
           fi
-          IFS=$'\t' read -r UDID NAME RUNTIME <<< "$PICK"
-          RUNTIME=$(echo "$RUNTIME" | sed -E 's/.*SimRuntime\.//; s/-/ /; s/-/./g')
-          echo "Using $NAME ($RUNTIME)"
-
-          # Which simulators this Mac has, newest iOS first, for the CLI to
-          # offer as a choice next time.
-          NAMES='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .value[] | select(.isAvailable) | .name ]
-            | reduce .[] as $name ([]; if index($name) then . else . + [$name] end)
-          '
-          xcrun simctl list devices available -j | jq -c "$NAMES" > "$RUNNER_TEMP/simulators.json" \
-            || echo "[]" > "$RUNNER_TEMP/simulators.json"
-          {
-            echo "SIM_UDID=$UDID"
-            echo "SIM_NAME=$NAME"
-            echo "SIM_RUNTIME=$RUNTIME"
-          } >> "$GITHUB_ENV"
+          swiftc -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift
 
       - name: Compile
         run: |
           PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
-          if [ -z "$PROJECT" ]; then
+          if [ -z "$PROJECT" ] || [ ! -d "$PROJECT" ] || [[ "$PROJECT" == *$'\r'* ]]; then
             echo "error: no Xcode project found in the repository root"
             exit 1
           fi
+          echo "BUILD_PROJECT=$PROJECT" >> "$GITHUB_ENV"
           xcodebuild \
             -project "$PROJECT" \
             -scheme "$SCHEME" \
             -configuration "$CONFIGURATION" \
-            -destination "id=$SIM_UDID" \
+            -destination "id=$SIM_UDID" -destination-timeout 120 \
             -derivedDataPath build \
             -quiet \
             CODE_SIGNING_ALLOWED=NO \
             build
 
       - name: Boot simulator
+        timeout-minutes: 5
         run: |
-          xcrun simctl boot "$SIM_UDID" || true
-          xcrun simctl bootstatus "$SIM_UDID" -b
-          xcrun simctl status_bar "$SIM_UDID" override \
-            --time "9:41" --batteryState charged --batteryLevel 100 || true
+          python3 .github/swiftbridge/sim_runtime.py boot
 
       - name: Install and launch
+        timeout-minutes: 5
         run: |
-          APP=$(find "build/Build/Products/$CONFIGURATION-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP" ]; then
-            echo "error: the build produced no .app bundle"
-            exit 1
-          fi
+          APP=$(python3 .github/swiftbridge/sim_runtime.py product "$CONFIGURATION" iphonesimulator "$BUILD_PROJECT")
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          python3 .github/swiftbridge/sim_runtime.py check-device
+          trap 'python3 .github/swiftbridge/sim_runtime.py check-device' ERR
           xcrun simctl install "$SIM_UDID" "$APP"
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+          trap - ERR
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"
+          echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
 
       - name: Capture screenshot
+        timeout-minutes: 5
         run: |
           sleep 8
+          # A new runtime can take a minute to answer cosmetic requests
+          # right after boot. Let the app start before changing the clock.
+          python3 .github/swiftbridge/sim_runtime.py status-bar
           mkdir -p out
-          xcrun simctl io "$SIM_UDID" screenshot out/screenshot.png
+          python3 .github/swiftbridge/sim_runtime.py screenshot "$RUNNER_TEMP/sim_screen"
           # A smaller copy as well, which is the one handed to an AI agent.
           sips -s format jpeg -s formatOptions 70 -Z 1400 out/screenshot.png \
             --out out/screenshot.jpg > /dev/null 2>&1 || true
@@ -159,9 +165,17 @@ jobs:
       - name: Package for iPhone
         if: ${{ inputs.ipa }}
         run: |
-          PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
+          # This step is also copied into older, customized workflows.
+          if [ -z "${BUILD_PROJECT:-}" ]; then
+            projects=( ./*.xcodeproj )
+            if [ "${#projects[@]}" != 1 ] || [ ! -d "${projects[0]}" ]; then
+              echo "error: set BUILD_PROJECT to the Xcode project used to compile the app"
+              exit 1
+            fi
+            BUILD_PROJECT="${projects[0]}"
+          fi
           xcodebuild \
-            -project "$PROJECT" \
+            -project "$BUILD_PROJECT" \
             -scheme "$SCHEME" \
             -configuration "$CONFIGURATION" \
             -destination "generic/platform=iOS" \
@@ -169,10 +183,11 @@ jobs:
             -quiet \
             CODE_SIGNING_ALLOWED=NO \
             build
-          APP=$(find "build/Build/Products/$CONFIGURATION-iphoneos" -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP" ]; then
-            echo "error: the build for iPhone produced no .app bundle"
-            exit 1
+          apps=( "build/Build/Products/$CONFIGURATION-iphoneos"/*.app )
+          if [ "${#apps[@]}" = 1 ] && [ -d "${apps[0]}" ]; then
+            APP="${apps[0]}"
+          else
+            APP=$(python3 .github/swiftbridge/sim_runtime.py product "$CONFIGURATION" iphoneos "$BUILD_PROJECT")
           fi
           # An .ipa is a zip with the app in a folder called Payload.
           STAGE="$RUNNER_TEMP/ipa"

@@ -72,7 +72,12 @@ impl Mood {
             Mood::Calm => [(0, 110, 240), (38, 170, 255), (150, 215, 255), WHITE],
             Mood::Waiting => [(176, 104, 0), (240, 168, 36), (255, 216, 128), WHITE],
             Mood::Success => [(0, 138, 72), (44, 204, 112), (158, 240, 186), WHITE],
-            Mood::Failure => [(150, 22, 34), (232, 54, 54), (255, 128, 108), (255, 208, 198)],
+            Mood::Failure => [
+                (150, 22, 34),
+                (232, 54, 54),
+                (255, 128, 108),
+                (255, 208, 198),
+            ],
         }
     }
 
@@ -529,7 +534,9 @@ impl Actor {
     pub fn new(mood: Mood) -> Actor {
         Actor {
             mood,
-            colors: mood.palette().map(|(r, g, b)| [r as f32, g as f32, b as f32]),
+            colors: mood
+                .palette()
+                .map(|(r, g, b)| [r as f32, g as f32, b as f32]),
             flight: Flight::Arriving(0.0),
             working: false,
             hold: FLY_IN_SECONDS,
@@ -750,7 +757,10 @@ mod tests {
         assert!(lit_dots(Pose::flying(0.3)) < lit_dots(Pose::flying(0.6)));
         assert!(lit_dots(Pose::flying(0.6)) < lit_dots(Pose::REST));
 
-        let leaving = |start: f32| Pose { start, ..Pose::REST };
+        let leaving = |start: f32| Pose {
+            start,
+            ..Pose::REST
+        };
         assert!(lit_dots(leaving(0.5)) < lit_dots(Pose::REST));
         assert_eq!(lit_dots(leaving(1.0)), 0);
     }
@@ -800,7 +810,9 @@ mod tests {
         let (calm, failure) = (Mood::Calm.accent(), Mood::Failure.accent());
         let now = actor.accent();
         assert_ne!(now, calm);
-        assert!((now.0 as i32 - calm.0 as i32).abs() < (failure.0 as i32 - calm.0 as i32).abs() / 3);
+        assert!(
+            (now.0 as i32 - calm.0 as i32).abs() < (failure.0 as i32 - calm.0 as i32).abs() / 3
+        );
         // And the trail is still whole: it collapses gradually.
         assert_eq!(actor.pose().droop, 0.0);
         assert_eq!(actor.pose().progress, 1.0);

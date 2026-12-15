@@ -40,8 +40,12 @@ import tempfile
 import threading
 import time
 import urllib.request
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+import sim_runtime
+from sim_runtime import alive
 
 PORT = 8787
 WDA = "http://127.0.0.1:8100"
@@ -50,6 +54,8 @@ MJPEG = "http://127.0.0.1:9100"
 TOKEN = os.environ.get("SESSION_TOKEN", "")
 # Creating this file tells the workflow to end the session.
 STOP_FILE = os.environ.get("STOP_FILE", "/tmp/swiftbridge-stop")
+DEVICE_LOST = threading.Event()
+DEVICE_ERROR = "The simulator stopped or its runtime disappeared. Start a new session on a fresh runner."
 # When the session ends, in seconds since 1970. The workflow writes it into
 # this file at the moment it opens the session, which is after this agent
 # has started: the time it takes to get ready is not the session's time.
@@ -85,6 +91,23 @@ SIM_UDID = os.environ.get("SIM_UDID", "")
 # The app, and the two files that keep what it prints from every start of it.
 APP_BUNDLE = os.environ.get("APP_BUNDLE_ID", "")
 APP_FILES = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+LOW_BANDWIDTH = os.environ.get("SIM_LOW_BANDWIDTH") == "true"
+SMALL_EDGE = 720
+STARTUP = {
+    "xcode": os.environ.get("SIM_XCODE", ""),
+    "tools": os.environ.get("SIM_TOOLS", ""),
+    "helper": os.environ.get("SIM_HELPER", ""),
+    "low_bandwidth": LOW_BANDWIDTH,
+    "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
+    "boot_confirmed": os.environ.get("SIM_BOOT_CONFIRMED") == "true",
+}
+for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s",
+            "pick_s", "project_s", "pick_wait_s",
+            "product_s", "boot_check_s", "device_check_ms", "install_cmd_s",
+            "launch_cmd_s", "display_prep_ms", "window_prep_ms", "window_wait_s", "app_script_s"):
+    value = os.environ.get("SIM_" + key.upper(), "")
+    if re.fullmatch(r"\d{1,9}", value):
+        STARTUP[key] = int(value)
 APP_OUT, APP_ERR = os.path.join(APP_FILES, "app.out"), os.path.join(APP_FILES, "app.err")
 # Where macOS writes down why a program stopped.
 CRASH_REPORTS = os.path.expanduser("~/Library/Logs/DiagnosticReports")
@@ -134,11 +157,12 @@ CAPTURE = {"rate": 30, "scale": 50, "quality": 45}
 # every 20 seconds or so. Full size gave a steady 20-27, and the encoder
 # shrinks the pictures instead.
 VIDEO_CAPTURE = {"rate": 30, "scale": 100, "quality": 45}
-# Video frames a viewer may fall behind before it is cut off to reconnect.
-VIEWER_BACKLOG = 240
-# The shortest a press may last. A press and release in the same instant,
-# as a script or a very quick click makes, goes unnoticed by iOS.
-SHORTEST_PRESS = 0.05
+# The encoders send a key frame at least once per second. Bound the cache
+# even if an encoder stops doing so.
+MAX_GROUP = WINDOW_RATE * 2
+# Allow two display refreshes after the Mac has posted a press. Counting
+# the time it took to focus the window can otherwise produce a zero-length tap.
+SHORTEST_PRESS = 0.034
 # With the encoder silent for this long, what it has sent is a whole frame.
 QUIET = 0.02
 
@@ -204,6 +228,15 @@ KEYS_BY_CHARACTER = {"\n": KEY_RETURN, "\r": KEY_RETURN, "\t": KEY_TAB, "\b": KE
 MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
 
 
+def checked_text(text):
+    """Validate before sending a prefix. Never put the input in an error."""
+    if not isinstance(text, str) or not 0 < len(text) <= MAX_TEXT:
+        raise ValueError("text must be 1 to 200 characters")
+    if re.search(r"[\x00-\x07\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]", text):
+        raise ValueError("text contains an unsupported control or invalid Unicode")
+    return text.replace("\r\n", "\n")
+
+
 def log(message):
     print(time.strftime("%H:%M:%S"), message, flush=True)
 
@@ -229,13 +262,19 @@ class Frames:
         self.data = b""
         self.kind = "image/jpeg"
         self.number = 0
-        # When a viewer last asked for a picture.
-        self.wanted = 0.0
+        self.changed_at = 0
+        # A single outstanding capture can serve multiple waiting viewers.
+        self.wanted = threading.Event()
+        self.produced = 0.0
 
     def put(self, data, kind="image/jpeg", encode=False):
         with self.changed:
-            self.data, self.kind = data, kind
             self.number += 1
+            if self.kind != kind or self.data != data:
+                self.changed_at = self.number
+            self.data, self.kind = data, kind
+            self.produced = time.monotonic()
+            self.wanted.clear()
             self.changed.notify_all()
         PICTURES.tick()
         if encode and kind == "image/jpeg":
@@ -253,15 +292,37 @@ class Frames:
                 except queue.Full:
                     pass
 
-    def after(self, number, wait):
-        """Returns (number, kind, data) once a frame newer than `number` exists."""
+    def after(self, number, wait, *, changes_only=False):
+        """Return the next capture. A viewer that already displays the
+        exact bytes can advance its frame number without downloading them."""
         with self.changed:
-            self.wanted = time.time()
-            if self.number <= number:
-                self.changed.wait(wait)
-            if self.number <= number:
+            # JPEG capture can be asleep for minutes while video is active.
+            # Restart it without exposing the last picture from before that.
+            fresh = time.monotonic() - self.produced <= 3
+            continuing = 0 < number <= self.number and fresh
+            visible = number if changes_only and 0 < number <= self.number else 0
+            if not fresh:
+                number = max(number, self.number)
+
+            def ready():
+                if self.number > number:
+                    return True
+                # MCP asks to skip a picture that may be in flight.
+                # Each completed capture clears wanted. Request the
+                # following one without another trip through the tunnel.
+                if number <= self.number + 1:
+                    self.wanted.set()
+                return False
+
+            if not self.changed.wait_for(ready, wait):
                 return None
-            return self.number, self.kind, self.data
+            unchanged = visible and visible >= self.changed_at
+            if continuing and not unchanged:
+                # Overlap a changing picture with the viewer's round trip.
+                # Once the screen is still, a prefetched picture would be
+                # from before the next input. Wait for the next request.
+                self.wanted.set()
+            return self.number, self.kind, None if unchanged else self.data
 
 
 class Rate:
@@ -287,89 +348,93 @@ class Rate:
         return round(len(recent) / self.WINDOW, 1)
 
 
-class Viewer:
-    """One connection that is watching the video."""
-
-    def __init__(self):
-        self.waiting = queue.Queue(maxsize=VIEWER_BACKLOG)
-        self.dropped = False
-
-
 class Video:
-    """The H.264 stream, and who is watching it.
+    """Keep only the current independently decodable group of H.264 frames.
 
-    H.264 frames build on the frames before them, back to the last key frame.
-    So the frames since that key frame are kept, and a viewer that joins is
-    first sent those, which lets it start decoding straight away.
+    Each viewer has a cursor. When a socket falls behind, the next key
+    frame replaces its backlog. Never skip just part of a chain of deltas.
     """
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.changed = threading.Condition()
         self.group = []
         self.codec = None
-        self.viewers = set()
-        self.began = time.time()
-        # Whether a first key frame has been seen since the stream began.
-        self.live = False
+        self.number = 0
+        self.generation = 0
+        self.began = time.monotonic()
+        self.latest_us = 0
+        self.resizing_until = 0
+        self.timings = {}
 
-    def restart(self):
-        """Forgets the stream so far, for when a new one begins with another
-        size. Whoever is watching is cut off and connects again."""
-        with self.lock:
-            self.group = []
+    def restart(self, resizing=False):
+        """A new encoder needs a new decoder, even for the same codec.
+        Keep the WebSocket open while the first key frame is on its way."""
+        with self.changed:
+            self.group.clear()
             self.codec = None
-            self.live = False
-            for viewer in self.viewers:
-                viewer.dropped = True
-            self.viewers = set()
+            self.generation += 1
+            self.latest_us = 0
+            self.resizing_until = time.monotonic() + 10 if resizing else 0
+            self.changed.notify_all()
 
-    def publish(self, frame):
+    def clock_us(self):
+        return int((time.monotonic() - self.began) * 1_000_000)
+
+    def frame_time(self, stamp):
+        with self.changed:
+            return self.timings.get(stamp)
+
+    def publish(self, frame, timing=None, *, source=None):
         """Takes one encoded frame and passes it to every viewer."""
         key = False
+        codec = None
         for unit in UNIT_START.finditer(frame):
             kind = unit.group(1)[0] & 0x1F
             if kind == 7:
                 # The stream's settings: profile, constraints and level. The
                 # browser's decoder is configured with exactly these.
                 at = unit.end()
-                self.codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
+                if at + 3 <= len(frame):
+                    codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
             elif kind == 5:
                 key = True
 
         ENCODED.tick()
-        microseconds = int((time.time() - self.began) * 1_000_000)
+        microseconds = self.clock_us()
         message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
-        with self.lock:
+        with self.changed:
             if key:
-                if not self.live:
-                    self.live = True
+                if not codec:
+                    return
+                if not self.codec:
+                    if not self.number and self is VIDEO:
+                        STARTUP["first_video_ms"] = microseconds // 1000
+                    if self is VIDEO and source:
+                        STARTUP["video_source"] = source
                     log("video is live")
-                self.group = []
-            elif not self.group:
-                return  # Nothing can be decoded before the first key frame.
+                self.codec = codec
+                self.group.clear()
+            elif not self.group or len(self.group) >= MAX_GROUP:
+                return
             self.group.append(message)
-            for viewer in list(self.viewers):
-                try:
-                    viewer.waiting.put_nowait(message)
-                except queue.Full:
-                    viewer.dropped = True
-                    self.viewers.discard(viewer)
+            self.number += 1
+            if timing:
+                # Numeric timestamps only. Keep enough history for a report
+                # requested when the frame has made it to the browser.
+                self.timings[microseconds] = dict(timing, published_us=microseconds)
+                if len(self.timings) > 512:
+                    del self.timings[next(iter(self.timings))]
+            self.latest_us = microseconds
+            self.resizing_until = 0
+            self.changed.notify_all()
 
-    def join(self):
-        viewer = Viewer()
-        with self.lock:
-            for message in self.group:
-                viewer.waiting.put_nowait(message)
-            self.viewers.add(viewer)
-        return viewer
-
-    def leave(self, viewer):
-        with self.lock:
-            self.viewers.discard(viewer)
-
-    def watched(self):
-        with self.lock:
-            return bool(self.viewers)
+    def after(self, number, wait):
+        with self.changed:
+            if not self.changed.wait_for(lambda: self.group and self.number > number, wait):
+                return None
+            first = self.number - len(self.group) + 1
+            next_number = max(first, number + 1)
+            return next_number, (self.generation, self.codec), self.group[next_number - first]
 
 
 def split_frames(stream):
@@ -404,7 +469,7 @@ def publish_stream(pipe):
         ready, _, _ = select.select([descriptor], [], [], QUIET if stream else None)
         if not ready:
             if stream.startswith((FRAME_START, b"\x00" + FRAME_START)):
-                VIDEO.publish(stream)
+                VIDEO.publish(stream, source="ffmpeg")
             stream = b""
             continue
         piece = os.read(descriptor, 65536)
@@ -412,7 +477,7 @@ def publish_stream(pipe):
             return
         frames, stream = split_frames(stream + piece)
         for frame in frames:
-            VIDEO.publish(frame)
+            VIDEO.publish(frame, source="ffmpeg")
 
 
 def encoder_command(source, key_every, bitrate=None):
@@ -441,10 +506,19 @@ def encoder_command(source, key_every, bitrate=None):
     ]
 
 
+def request_ffmpeg():
+    # Only the existing background installer (without SESSION_TOKEN) may
+    # install anything. Repeated signals for the same job are harmless.
+    if os.environ.get("SIM_NATIVE") == "true" and os.environ.get("RUNNER_TEMP"):
+        with open(os.path.join(os.environ["RUNNER_TEMP"], "ffmpeg.request"), "a"):
+            pass
+
+
 def wait_for_ffmpeg():
     announced = False
     while shutil.which("ffmpeg") is None:
         if not announced:
+            request_ffmpeg()
             log("waiting for ffmpeg; single pictures are served meanwhile")
             announced = True
         time.sleep(2)
@@ -558,19 +632,6 @@ def under_the_tab_bar(listed, bounds, known=None):
         else:
             entry["covered"] = True
     return edge, tall
-
-
-def alive(pid):
-    """Whether a process of this number is there."""
-    if os.name != "posix":
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True
-    return True
 
 
 class App:
@@ -856,6 +917,14 @@ def device_part(everything):
     raise RuntimeError("the Simulator's window shows no device")
 
 
+def window_profile(name, cores):
+    """Keep enough CPU for Device Hub to draw the large simulator displays.
+    Width and height used for input always stay in the Mac's coordinates."""
+    if name.startswith("iPad") or name == "iPhone Duo":
+        return (30, 896) if cores <= 3 else (45, 1152)
+    return WINDOW_RATE, None
+
+
 class Window:
     """The simulator as its own window on the Mac's screen.
 
@@ -866,7 +935,7 @@ class Window:
     mode = "window"
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.id = 0
         # The part of the screen that is recorded: the window, as far as it
         # is on the display.
@@ -874,9 +943,17 @@ class Window:
         self.top = 0
         self.width = 0
         self.height = 0
-        self.capture = {"rate": WINDOW_RATE}
+        rate, self.edge = window_profile(os.environ.get("SIM_NAME", ""), os.cpu_count() or 1)
+        self.native = bool(self.edge) or os.environ.get("SIM_NATIVE") == "true"
+        # Choose the capture route first. Reducing the stream size must
+        # never require ScreenCaptureKit on an older Mac.
+        if LOW_BANDWIDTH:
+            rate, self.edge = min(rate, 30), SMALL_EDGE
+        self.capture = {"rate": rate}
         self.input = None
         self.pressed_at = 0.0
+        self.press_us = self.release_us = None
+        self.touch = None
         # One reading of the screen's elements at a time.
         self.reading = threading.Lock()
         # Whether the device has described its screen yet. It starts doing
@@ -906,6 +983,10 @@ class Window:
         right, bottom = min(x + width, across), min(y + height, down)
         if right - left < 64 or bottom - top < 64:
             raise RuntimeError("the Simulator's window is off the screen")
+        # Native JPEG and ScreenCaptureKit both capture by window ID.
+        # Use the same coordinates before and after the first video header.
+        if self.native:
+            return number, x, y, width, height
         return number, left, top, (right - left) // 2 * 2, (bottom - top) // 2 * 2
 
     def look(self):
@@ -915,40 +996,166 @@ class Window:
 
     def start(self):
         self.look()
+        STARTUP["agent_window_ms"] = VIDEO.clock_us() // 1000
 
     def run(self):
+        if self.native:
+            # Loading the helper on a busy Mac can take longer than the
+            # rotation itself. Let it wait for input while video starts.
+            self.start_input()
         threading.Thread(target=self.record_forever, daemon=True).start()
         threading.Thread(target=self.take_pictures, daemon=True).start()
+        if self.native and SESSION_ENDS_FILE and not SETTLE:
+            threading.Thread(target=self.first_picture, daemon=True).start()
+
+    def first_picture(self):
+        """Open on a still image while H.264 starts. An empty or partial
+        screenshot during launch must not permanently consume that chance."""
+        fast = os.environ.get("SIM_FAST") == "true"
+        with VIDEO.changed:
+            if VIDEO.changed.wait_for(lambda: VIDEO.codec is not None, timeout=1 if fast else 3):
+                return
+        cursor = 0
+        for _ in range(3 if fast else 1):
+            if (not self.native and not fast) or not self.id or os.path.exists(STOP_FILE) or VIDEO.codec:
+                return
+            frame = FRAMES.after(cursor, 13 if fast else 16)
+            if not frame:
+                continue
+            if VIDEO.codec or (not self.native and not fast):
+                return
+            cursor, kind, data = frame
+            if kind == "image/jpeg" and data and data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
+                STARTUP["first_jpeg_ms"] = VIDEO.clock_us() // 1000
+                log("window picture is ready")
+                return
 
     # Seeing
 
     def record_forever(self):
+        if self.native:
+            try:
+                self.stream()
+            except Exception as error:
+                log(f"window stream stopped: {error}. Trying ffmpeg.")
+                VIDEO.restart()
         wait_for_ffmpeg()
+        # Keep JPEGs and input in window coordinates while the encoder is
+        # being prepared. Only the screen recorder uses a clipped rectangle.
+        self.native = False
         while True:
             try:
-                self.record()
+                if self.record():
+                    continue  # The geometry changed. Start the new crop now.
             except Exception as error:
                 log(f"recording stopped: {error}")
             time.sleep(1)
+
+    def watch_first_video(self, helper, ready):
+        """One deadline for the first decodable keyframe, including fallback
+        preparation. Do not disturb a slow native stream until we can replace it."""
+        deadline = time.monotonic() + 45
+        if os.environ.get("SIM_FAST") == "true":
+            if ready.wait(12):
+                return
+            STARTUP["video_fallback_ms"] = VIDEO.clock_us() // 1000
+            if not shutil.which("ffmpeg"):
+                log("no keyframe yet, preparing ffmpeg while window capture continues")
+                try:
+                    request_ffmpeg()
+                except OSError:
+                    log("could not signal the fallback installer")
+            while not shutil.which("ffmpeg"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if ready.wait(min(1, remaining)):
+                    return
+        elif ready.wait(max(0, deadline - time.monotonic())):
+            return
+        if not ready.is_set() and VIDEO.codec is None and helper.poll() is None:
+            log("no first keyframe, switching from native window capture")
+            helper.kill()
+
+    def stream(self):
+        """Read complete H.264 frames directly from the window helper.
+
+        The first frame at a new size carries the new mouse coordinates.
+        There is no need to probe for frame boundaries or restart capture.
+        """
+        rate = self.capture["rate"]
+        # Phones normally use the full window. The helper never upscales.
+        edge = self.edge or 4096
+        log(f"starting window capture at up to {rate} fps and {edge} pixels")
+        with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(edge), "--timings"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as helper:
+            # ScreenCaptureKit may need several seconds just to open Device
+            # Hub after a cold boot. JPEGs remain available during startup.
+            ready = threading.Event()
+            guard = threading.Thread(target=self.watch_first_video, args=(helper, ready), daemon=True)
+            guard.start()
+            try:
+                # Geometry updates, deltas and malformed keyframes cannot
+                # start a decoder. Keep the watchdog until VIDEO accepted one.
+                while not self.read_frame(helper.stdout) or VIDEO.codec is None:
+                    pass
+                ready.set()
+                while True:
+                    self.read_frame(helper.stdout)
+            finally:
+                ready.set()
+                helper.kill()
+
+    def read_frame(self, pipe):
+        header = pipe.readline(128)
+        if not header:
+            raise RuntimeError("the screen helper exited")
+        left, top, width, height, size, *extra = map(int, header.split())
+        if extra and (len(extra) != 3 or min(extra) < 0):
+            raise ValueError("invalid window timing header")
+        if not header.endswith(b"\n") or min(width, height) < 64 or not 0 <= size <= 8 * 1024 * 1024:
+            raise ValueError("invalid window frame header")
+        data = pipe.read(size)
+        if len(data) != size:
+            raise ValueError("short window frame")
+        if (width, height) != (self.width, self.height):
+            VIDEO.restart(resizing=True)
+            log(f"window resized to {width}x{height}")
+        self.left, self.top, self.width, self.height = left, top, width, height
+        if data:
+            timing = None
+            if extra:
+                capture, queued, elapsed = extra
+                timing = {"capture": capture, "queue_us": queued, "encode_us": elapsed,
+                          "press_us": self.press_us, "release_us": self.release_us}
+            VIDEO.publish(data, timing, source="native")
+        return bool(data)
 
     def record(self):
         """Records the window as video until the recording ends or the
         window moves or changes size, as it does when the device is rotated."""
         recording = self.look()
         _, left, top, width, height = recording
+        rate = self.capture["rate"]
+        crop = f"crop={width}:{height}:{left}:{top}"
+        if self.edge and max(width, height) > self.edge:
+            scale = self.edge / max(width, height)
+            crop += f",scale={int(width * scale) // 2 * 2}:{int(height * scale) // 2 * 2}:flags=fast_bilinear"
         source = [
-            "-f", "avfoundation", "-framerate", str(WINDOW_RATE), "-capture_cursor", "0",
+            "-probesize", "32", "-fpsprobesize", "0",
+            "-f", "avfoundation", "-framerate", str(rate), "-capture_cursor", "0",
             "-pixel_format", "nv12", "-i", "Capture screen 0:none",
             # Only the part of the screen where the window is.
-            "-vf", f"crop={width}:{height}:{left}:{top}",
+            "-vf", crop,
         ]
         encoder = subprocess.Popen(
-            encoder_command(source, WINDOW_RATE * 2),
+            encoder_command(source, rate),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
         VIDEO.restart()
         log(f"recording the window: {width}x{height} at {left},{top}")
-        threading.Thread(target=self.watch_window, args=(encoder, recording), daemon=True).start()
+        resized = threading.Event()
+        threading.Thread(target=self.watch_window, args=(encoder, recording, resized), daemon=True).start()
         threading.Thread(target=self.pass_on_complaints, args=(encoder,), daemon=True).start()
         try:
             publish_stream(encoder.stdout)
@@ -958,6 +1165,8 @@ class Window:
             except OSError:
                 pass
             log(f"the recording ended with code {encoder.wait()}")
+            VIDEO.restart()
+        return resized.is_set()
 
     def pass_on_complaints(self, encoder):
         """Logs what ffmpeg says, leaving out what it repeats about the
@@ -969,15 +1178,16 @@ class Window:
                 seen.add(text)
                 log(f"ffmpeg: {text[:200]}")
 
-    def watch_window(self, encoder, recording):
+    def watch_window(self, encoder, recording, resized):
         while encoder.poll() is None:
             time.sleep(1)
             try:
                 now = self.find()
             except Exception:
                 continue
-            if now != recording:
+            if now != recording and encoder.poll() is None:
                 log("the window changed, recording it again")
+                resized.set()
                 try:
                     encoder.kill()
                 except OSError:
@@ -990,22 +1200,44 @@ class Window:
         with tempfile.TemporaryDirectory() as folder:
             target = os.path.join(folder, "window.jpg")
             while True:
-                if time.time() - FRAMES.wanted > 3 or not self.id:
+                FRAMES.wanted.wait()
+                if not self.id:
                     time.sleep(0.2)
                     continue
+                FRAMES.wanted.clear()
                 try:
                     FRAMES.put(self.picture(target))
                 except Exception as error:
                     log(f"picture failed: {error}")
+                    if self.native and os.environ.get("SIM_FAST") == "true" and not VIDEO.codec:
+                        # The window selected during launch may have been
+                        # replaced. Refresh its ID and input bounds together.
+                        try:
+                            self.look()
+                        except Exception:
+                            pass
                     time.sleep(1)
+                    # Wake only pending callers. Their predicate requests
+                    # another capture without waiting out the long poll.
+                    with FRAMES.changed:
+                        FRAMES.changed.notify_all()
 
     def picture(self, target):
         """One picture of the window, written to `target` and handed back."""
         area = f"{self.left},{self.top},{self.width},{self.height}"
+        # Match the independent window stream even if another Mac window
+        # overlaps it or the device moves during the screenshot.
+        source = ["-o", "-l", str(self.id)] if self.native else ["-R", area]
         subprocess.run(
-            ["screencapture", "-x", "-R", area, "-t", "jpg", target],
+            ["screencapture", "-x", *source, "-t", "jpg", target],
             check=True, capture_output=True, timeout=15,
         )
+        if (os.environ.get("SIM_FAST") == "true" and not SETTLE
+                and "first_jpeg_ms" not in STARTUP and "first_video_ms" not in STARTUP):
+            # A JPEG can be perfectly formed and still show an unlit device.
+            # Reuse the native thumbnail check only at startup.
+            if subprocess.run([HELPER, "lit", target], capture_output=True, timeout=4).returncode:
+                raise RuntimeError("initial simulator picture is black or unreadable")
         with open(target, "rb") as file:
             return file.read()
 
@@ -1172,36 +1404,49 @@ class Window:
 
     # Touching
 
+    def start_input(self):
+        self.input = subprocess.Popen(
+            [HELPER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, bufsize=1,
+        )
+
     def send(self, line):
         """Hands one input command to the helper and waits for its answer."""
         self.touched_at = time.time()
         with self.lock:
             if self.input is None or self.input.poll() is not None:
-                self.input = subprocess.Popen(
-                    [HELPER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    text=True, bufsize=1,
-                )
+                self.start_input()
             self.input.stdin.write(line + "\n")
             self.input.stdin.flush()
+            descriptor = self.input.stdout.fileno()
+            if isinstance(descriptor, int) and not select.select([descriptor], [], [], 8)[0]:
+                # The command might already have arrived. Discard only the
+                # stuck helper and let the next new command start a fresh one.
+                self.input.kill()
+                raise RuntimeError("the input helper did not answer")
             if self.input.stdout.readline().strip() != "ok":
                 raise RuntimeError("the simulator did not accept that")
 
     def mouse(self, verb, x, y):
         """Sends the mouse to a place given as fractions of the picture."""
         if verb == "down":
-            self.pressed_at = time.time()
+            self.press_us, self.release_us = VIDEO.clock_us(), None
         elif verb == "up":
-            held = time.time() - self.pressed_at
+            held = time.monotonic() - self.pressed_at
             if held < SHORTEST_PRESS:
                 time.sleep(SHORTEST_PRESS - held)
         across = self.left + x * (self.width - 1)
         down = self.top + y * (self.height - 1)
         self.send(f"{verb} {across:.1f} {down:.1f}")
+        if verb == "down":
+            self.pressed_at = time.monotonic()
+        elif verb == "up":
+            self.release_us = VIDEO.clock_us()
 
     def tap(self, x, y):
-        self.mouse("down", x, y)
-        time.sleep(0.06)
-        self.mouse("up", x, y)
+        with self.lock:
+            self.mouse("down", x, y)
+            self.mouse("up", x, y)
 
     def swipe(self, x1, y1, x2, y2, milliseconds):
         steps = max(2, milliseconds // 16)
@@ -1212,20 +1457,50 @@ class Window:
             self.mouse("move", x1 + (x2 - x1) * along, y1 + (y2 - y1) * along)
         self.mouse("up", x2, y2)
 
+    def paste(self, data):
+        """Paste only if this simulator can read back the exact UTF-8 bytes."""
+        if not SIM_UDID:
+            raise RuntimeError("no selected simulator for paste")
+
+        def clipboard(action, content=None):
+            # Keep text out of argv, exceptions and the runner's logs.
+            result = subprocess.run(
+                ["xcrun", "simctl", action, SIM_UDID], input=content, capture_output=True,
+                timeout=4, env=dict(os.environ, LANG="en_US.UTF-8"),
+            )
+            return result.stdout if result.returncode == 0 else None
+
+        mirrored = clipboard("pbcopy", data) is None or clipboard("pbpaste") != data
+        if mirrored:
+            # Device Hub can mirror the host over a successful simctl pbcopy.
+            # Borrow a plain text clipboard only until the paste is delivered.
+            self.send("clip " + base64.b64encode(data).decode())
+        try:
+            if mirrored:
+                for delay in (0.1, 0.25, 0.5):
+                    time.sleep(delay)
+                    if clipboard("pbpaste") == data:
+                        break
+                else:
+                    raise RuntimeError("the simulator pasteboard did not accept the text")
+            self.send("chord 9 cmd")
+            # Do not let a following paste replace the data before Cmd+V.
+            time.sleep(0.25)
+        finally:
+            if mirrored:
+                self.send("unclip")
+
     def type(self, text):
-        """Types text, pressing the real keys for Return, Tab and Backspace."""
-        written = ""
-        for character in text:
-            code = KEYS_BY_CHARACTER.get(character)
-            if code is None:
-                written += character
-                continue
-            if written:
-                self.send("text " + base64.b64encode(written.encode()).decode())
-                written = ""
-            self.send(f"key {code}")
-        if written:
-            self.send("text " + base64.b64encode(written.encode()).decode())
+        """Type printable keys, paste Unicode runs, and preserve editing keys."""
+        text = checked_text(text)
+        with self.lock:
+            for part in re.split(r"([\r\n\t\b])", text):
+                if part in KEYS_BY_CHARACTER:
+                    self.send(f"key {KEYS_BY_CHARACTER[part]}")
+                elif part and part.isascii():
+                    self.send("text " + base64.b64encode(part.encode()).decode())
+                elif part:
+                    self.paste(part.encode())
 
     def clear(self):
         """Empties the field that has the keyboard: everything in it is
@@ -1237,17 +1512,32 @@ class Window:
     def home(self):
         self.send(f"key {KEY_H} cmd+shift")
 
-    def live(self, message):
+    def lift(self, owner):
+        """Release only this socket's finger. A delayed close must never
+        interrupt a drag that has already started on a new connection."""
+        with self.lock:
+            if self.touch and self.touch[0] is owner:
+                _, x, y = self.touch
+                self.touch = None
+                self.mouse("up", x, y)
+
+    def live(self, message, owner=None):
         """Acts on one message from the viewer's live input connection."""
         parts = message.split(" ")
         verb = parts[0]
         if verb in ("d", "m", "u"):
             name = {"d": "down", "m": "move", "u": "up"}[verb]
-            self.mouse(name, fraction(parts[1]), fraction(parts[2]))
+            x, y = fraction(parts[1]), fraction(parts[2])
+            with self.lock:
+                if verb == "d":
+                    if self.touch:
+                        self.lift(self.touch[0])
+                elif not self.touch or self.touch[0] is not owner:
+                    return False
+                self.touch = None if verb == "u" else (owner, x, y)
+                self.mouse(name, x, y)
         elif verb == "t":
             text = base64.b64decode(parts[1], validate=True).decode("utf-8")
-            if not 0 < len(text) <= MAX_TEXT:
-                raise ValueError("text must be 1 to 200 characters")
             self.type(text)
         elif verb == "k":
             code = int(parts[1])
@@ -1257,7 +1547,7 @@ class Window:
             self.send(f"key {code} {'+'.join(held)}".strip())
         elif verb == "h":
             self.home()
-        elif verb != "p":  # "p" only keeps the connection open
+        elif verb not in ("p", "ping"):
             raise ValueError("unknown input")
 
 
@@ -1320,7 +1610,10 @@ class WebDriver:
         """The size of the video: half the screen's pixels, rounded to even
         numbers as H.264 needs. It stays the same whatever size the pictures
         from WebDriverAgent are, so the capture can be retuned mid-stream."""
-        return int(self.width * 1.5) // 2 * 2, int(self.height * 1.5) // 2 * 2
+        scale = 1.5
+        if LOW_BANDWIDTH:
+            scale = min(scale, SMALL_EDGE / max(self.width, self.height, 1))
+        return int(self.width * scale) // 2 * 2, int(self.height * scale) // 2 * 2
 
     def post(self, path, body):
         with self.lock:
@@ -1360,7 +1653,7 @@ class WebDriver:
         self.touch((x1, y1), (x2, y2), milliseconds)
 
     def type(self, text):
-        self.post("/wda/keys", {"value": list(text)})
+        self.post("/wda/keys", {"value": list(checked_text(text))})
 
     def clear(self):
         """Empties the field that has the keyboard."""
@@ -1484,6 +1777,12 @@ DEVICE_PAUSE = 5
 NO_DEVICE = re.compile(
     r"xcodebuild: error: Unable to find a (device|destination) matching the provided destination specifier"
 )
+FETCH_INTERRUPTED = re.compile(
+    r"could(?: not|n't) resolve host|failed to connect|couldn't connect to server|"
+    r"connection (?:was )?(?:reset|aborted|timed out)|operation timed out|"
+    r"network is unreachable|operation too slow|(?:http |returned error: )50[0234]\b",
+    re.IGNORECASE,
+)
 
 
 def device_not_found(output):
@@ -1508,8 +1807,13 @@ class Rebuild:
     """
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.asked = 0        # rebuilds asked for so far
+        self.covering = 0     # the request the single worker is processing
+        self.recent = {}      # a retried POST must not trigger another build
+        self.queued = time.monotonic()
+        self.latest = {}
+        self.timings = {}
         self.finished = 0     # the newest request that a finished build covers
         self.state = "idle"   # idle, building, ok or failed
         self.stage = ""
@@ -1524,16 +1828,33 @@ class Rebuild:
         # had stopped and was only started again, or nothing.
         self.did = ""
 
-    def ask(self):
+    def ask(self, request=None):
         """Asks for a rebuild and returns its number. A request that arrives
-        during a build is covered by one more build after it."""
+        during a build is covered by one more build after it. Older clients
+        send {}. Only an opaque ID and timings are accepted from the client,
+        never commands, source, paths or git refs."""
+        request = request or {}
+        key = request.get("id")
+        if key is not None and (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{24}", key)):
+            raise ValueError("invalid reload id")
+        latest = {name: request[name] for name in ("saved_at_ms", "detection_ms", "sync_ms", "delivery_wait_ms")
+                  if type(request.get(name)) is int and 0 <= request[name] < 2**53}
         with self.lock:
+            if key in self.recent:
+                return self.recent[key]
             self.asked += 1
             number = self.asked
+            if key is not None:
+                self.recent[key] = number
+                if len(self.recent) > 32:
+                    del self.recent[next(iter(self.recent))]
+            self.latest, self.queued = latest, time.monotonic()
             if self.state == "building":
+                self.lock.notify_all()  # Wake a pending destination retry.
                 return number
             self.state = "building"
             self.stage = "Starting"
+            self.errors, self.mac, self.did, self.timings = [], False, "", {}
         threading.Thread(target=self.work, daemon=True).start()
         return number
 
@@ -1545,6 +1866,7 @@ class Rebuild:
                 "state": self.state,
                 "stage": self.stage,
                 "seconds": self.seconds,
+                "timings": dict(self.timings),
                 "errors": list(self.errors),
                 "mac": self.mac,
                 "did": self.did,
@@ -1553,8 +1875,10 @@ class Rebuild:
     def work(self):
         while True:
             with self.lock:
-                covering = self.asked
-            began = time.time()
+                began = time.monotonic()
+                self.covering = self.asked
+                self.did = ""
+                self.timings = dict(self.latest, queue_ms=round((began - self.queued) * 1000))
             try:
                 self.build()
                 state, errors, mac = "ok", [], False
@@ -1562,50 +1886,106 @@ class Rebuild:
                 state, errors, mac = "failed", failure.lines, failure.mac
             except Exception as error:
                 state, errors, mac = "failed", [str(error)[:300]], False
-            log(f"rebuild {covering}: {state} after {time.time() - began:.1f} s")
+            elapsed = time.monotonic() - began
             with self.lock:
-                self.seconds = round(time.time() - began, 1)
-                self.finished = covering
+                if self.asked != self.covering:
+                    # Do not publish a stale success or a stale compiler error.
+                    log(f"rebuild {self.covering}: superseded after {elapsed:.1f} s")
+                    continue
+                self.seconds = round(elapsed, 1)
+                self.finished = self.covering
                 self.errors = errors
                 self.mac = mac
-                if self.asked == covering:
-                    self.state = state
-                    self.stage = ""
-                    return
-                # More changes arrived during this build: build once more.
+                self.state = state
+                self.stage = ""
+                stages = " ".join(f"{key}={value}" for key, value in self.timings.items()
+                                  if key.endswith("_ms") and key != "saved_at_ms")
+            log(f"rebuild {self.covering}: {state} after {elapsed:.1f} s ({stages})")
+            return
+
+    def superseded(self):
+        with self.lock:
+            return self.asked > self.covering
+
+    def check_simulator(self):
+        try:
+            sim_runtime.check_device(SIM_UDID)
+        except sim_runtime.SimulatorError as error:
+            raise BuildFailed([str(error)], mac=True) from error
+
+    def execute(self, command, timeout):
+        # A full-priority compile can starve video and input on a small Mac.
+        return subprocess.run(
+            ["nice", "-n", "15", *command], cwd=WORKSPACE, capture_output=True, text=True,
+            errors="replace", timeout=timeout,
+        )
 
     def step(self, stage, command, timeout):
+        if DEVICE_LOST.is_set():
+            raise BuildFailed([DEVICE_ERROR], mac=True)
         with self.lock:
             self.stage = stage
+        began = time.monotonic()
         try:
-            # At low priority, so the work takes only what drawing, recording
-            # and sending the screen leave over. On a Mac with three cores a
-            # compile at full priority starves them, and the session stops
-            # answering until it is done.
-            done = subprocess.run(
-                ["nice", "-n", "15", *command], cwd=WORKSPACE, capture_output=True, text=True,
-                errors="replace", timeout=timeout,
-            )
+            done = self.execute(command, timeout)
         except subprocess.TimeoutExpired:
-            raise BuildFailed([f"{stage} took longer than {timeout} seconds"])
+            raise BuildFailed([f"{stage} took longer than {timeout} seconds"], mac=True)
+        finally:
+            key = {"git": "fetch_ms", "xcodegen": "project_ms", "xcodebuild": "compile_ms",
+                   "xcrun": "install_ms" if stage == "Installing" else "launch_ms"}.get(command[0])
+            if key:
+                with self.lock:
+                    self.timings[key] = self.timings.get(key, 0) + round((time.monotonic() - began) * 1000)
         if done.returncode != 0:
+            if command[:2] == ["xcrun", "simctl"]:
+                self.check_simulator()
             output = done.stdout + "\n" + done.stderr
             raise BuildFailed(why_it_failed(output), output)
         return done.stdout
 
+    def fetch(self):
+        """The push has succeeded. Retry a lost connection to GitHub
+        within the original fetch deadline, unless a newer save arrives."""
+        command = ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"]
+        remaining = 120
+        deadline = time.monotonic() + remaining
+        for delay in (1, 2, None):
+            if self.superseded():
+                return
+            try:
+                return self.step("Fetching your changes", command, remaining)
+            except BuildFailed as failure:
+                if not FETCH_INTERRUPTED.search(failure.output):
+                    raise
+            if delay is None or time.monotonic() + delay >= deadline:
+                break
+            with self.lock:
+                self.stage = "Waiting to retry the fetch"
+                began = time.monotonic()
+                if self.lock.wait_for(lambda: self.asked > self.covering, timeout=delay):
+                    return
+                waited = round((time.monotonic() - began) * 1000)
+                self.timings["fetch_wait_ms"] = self.timings.get("fetch_wait_ms", 0) + waited
+            remaining = int(deadline - time.monotonic())
+            if remaining <= 0:
+                break
+        raise BuildFailed(["The Mac lost its connection to GitHub while fetching your changes."], mac=True)
+
     def build(self):
         if not (BRANCH and SCHEME and SIM_UDID):
             raise BuildFailed(["this session was not started in a way that can rebuild"])
-        self.step(
-            "Fetching your changes",
-            ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"],
-            120,
-        )
+        self.fetch()
+        if self.superseded():
+            return
         self.step("Fetching your changes", ["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], 60)
+        if self.superseded():
+            return
         # A request can arrive twice: when its answer is lost on the way back,
         # it is sent again. The code is then the same as what is running, and
         # building it once more would only restart the app under the user.
         commit = self.commit()
+        if self.superseded():
+            return
         self.did = ""
         if commit and commit == self.built:
             # Unless the app has stopped: then it is started again as it is.
@@ -1617,20 +1997,69 @@ class Rebuild:
                 log("rebuild: this code is already running")
             return
         if os.path.exists(os.path.join(WORKSPACE, "project.yml")):
-            self.step("Generating the Xcode project", ["xcodegen", "generate", "--quiet"], 120)
+            generate = ["xcodegen", "generate", "--quiet"]
+            if not os.path.isfile(os.path.join(WORKSPACE, ".xcodegen-version")):
+                generate += ["--use-cache", "--cache-path", os.path.join(APP_FILES, "sim-xcodegen.cache")]
+            self.step("Generating the Xcode project", generate, 120)
+        if self.superseded():
+            return
         projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
         if not projects:
             raise BuildFailed(["no Xcode project was found in the repository root"])
-        self.compile(projects[0])
-        apps = sorted(glob.glob(os.path.join(
-            WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
+        try:
+            self.compile(projects[0])
+        except BuildFailed as failure:
+            if self.superseded():
+                return
+            # A runtime can unmount while Xcode is compiling.
+            if not failure.mac and ".swift:" not in failure.output:
+                self.check_simulator()
+            raise
+        if self.superseded():
+            return
+        app, bundle = self.product(projects[0])
+        if self.superseded():
+            return
+        if not verify_live_device():
+            raise BuildFailed([DEVICE_ERROR], mac=True)
+        if self.superseded():
+            return
+        # Once installation has begun, always finish the launch. A failed
+        # launch leaves no known-good installed commit to skip on a retry.
+        self.built = ""
+        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, app], 150)
+        with self.lock:
+            self.timings["launch_started_us"] = VIDEO.clock_us()
+        APP.launched(bundle, self.step("Launching", APP.launching(bundle), 90))
+        with self.lock:
+            self.timings["launched_us"] = VIDEO.clock_us()
+        self.built, self.did = commit, "built"
+
+    def product(self, project):
+        """A renamed product can leave an earlier .app in DerivedData,
+        even with the same bundle ID. Ask Xcode only on ambiguous builds."""
+        apps = glob.glob(os.path.join(WORKSPACE, "build", "Build", "Products",
+                                      "Debug-iphonesimulator", "*.app"))
         if not apps:
             raise BuildFailed(["the build produced no .app bundle"])
-        with open(os.path.join(apps[0], "Info.plist"), "rb") as file:
+        if len(apps) > 1:
+            query = ["xcodebuild", "-project", project, "-scheme", SCHEME, "-configuration", "Debug",
+                     "-destination", f"id={SIM_UDID}", "-derivedDataPath", "build", "-showBuildSettings", "-json"]
+            try:
+                settings = self.step("Choosing the app", query, 120)
+                return sim_runtime.scheme_product(apps, settings, APP.bundle)
+            except BuildFailed as failure:
+                # Keep the timeout diagnostic, but never forward a dump
+                # of the project's build settings to the viewer.
+                if failure.mac:
+                    raise
+                raise BuildFailed(["Xcode could not list the products of the selected scheme."]) from None
+            except sim_runtime.SimulatorError as error:
+                raise BuildFailed([str(error)]) from None
+        app = apps[0]
+        with open(os.path.join(app, "Info.plist"), "rb") as file:
             bundle = plistlib.load(file)["CFBundleIdentifier"]
-        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 120)
-        APP.launched(bundle, self.step("Launching", APP.launching(bundle), 60))
-        self.built, self.did = commit, "built"
+        return app, bundle
 
     def compile(self, project):
         """Builds the app for the session's simulator.
@@ -1641,15 +2070,13 @@ class Rebuild:
         it than it takes by itself, and tried once more when it still does
         not; when that fails the same way, the rebuild is reported as the
         Mac's failure and not as a change that does not build."""
-        command = [
-            "xcodebuild", "-project", project, "-scheme", SCHEME,
-            "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
-            "-destination-timeout", str(DEVICE_WAIT),
-            "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
-        ]
+        jobs = max(1, min(8, (os.cpu_count() or 3) - 1))
+        command = sim_runtime.build_command(project, SCHEME, SIM_UDID, jobs, DEVICE_WAIT)
         try:
             return self.step("Compiling", command, 900)
         except BuildFailed as failure:
+            if self.superseded():
+                return
             if not device_not_found(failure.output):
                 raise
             # What it lists as available tells a service that did not
@@ -1657,7 +2084,11 @@ class Rebuild:
             log("rebuild: xcodebuild did not find the simulator and is tried once more. It wrote:")
             for line in [line.strip() for line in failure.output.splitlines() if line.strip()][:12]:
                 log("  " + line[:200])
-        time.sleep(DEVICE_PAUSE)
+        # A newer save gets its own destination check. Leave the existing
+        # compiler invocation alone, but skip a stale delay or second build.
+        with self.lock:
+            if self.lock.wait_for(lambda: self.asked > self.covering, timeout=DEVICE_PAUSE):
+                return
         try:
             return self.step("Compiling, a second time", command, 900)
         except BuildFailed as failure:
@@ -1797,7 +2228,7 @@ def encode_pictures():
         # A fixed size, whatever comes in.
         "-vf", f"scale={width}:{height}:flags=fast_bilinear",
     ]
-    command = encoder_command(source, FRAME_RATE * 2, 2500)
+    command = encoder_command(source, FRAME_RATE, 850 if LOW_BANDWIDTH else 2500)
     while True:
         encoder = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
@@ -1837,6 +2268,44 @@ def end_session():
         file.write("stop\n")
 
 
+def verify_live_device():
+    if DEVICE_LOST.is_set():
+        return False
+    try:
+        sim_runtime.verify_device(SIM_UDID)
+    except sim_runtime.DeviceLost as error:
+        if not os.path.exists(STOP_FILE) and time.time() < session_ends():
+            log(f"Simulator on the Mac: {error}")
+            with open(STOP_FILE + ".error", "w") as file:
+                file.write(DEVICE_ERROR + "\n")
+            DEVICE_LOST.set()
+        return False
+    return not DEVICE_LOST.is_set()
+
+
+def watch_device():
+    """Keep simctl off the input, video and /info paths, even on a busy Mac."""
+    while not os.path.exists(STOP_FILE):
+        ends = session_ends()
+        if not ends:
+            time.sleep(1)
+            continue
+        if time.time() >= ends:
+            return
+        # The workflow has just checked the device before starting the clock.
+        if DEVICE_LOST.wait(30):
+            break
+        if os.path.exists(STOP_FILE) or time.time() >= ends:
+            return
+        if not verify_live_device():
+            break
+    if DEVICE_LOST.is_set():
+        # The viewer can be in a background tab polling only twice a minute.
+        # Keep the error reachable until /stop, with a bound for absent clients.
+        time.sleep(45)
+        end_session()
+
+
 def websocket_frame(kind, payload):
     """One WebSocket message from the server: 1 text, 2 binary, 9 ping."""
     head = bytes([0x80 | kind])
@@ -1857,12 +2326,14 @@ def read_websocket(stream):
         if len(head) < 2:
             return
         kind, size = head[0] & 0x0F, head[1] & 0x7F
-        if not head[1] & 0x80:
+        if not head[1] & 0x80 or not head[0] & 0x80:
             return  # A client must mask what it sends.
-        if size == 126:
-            size = struct.unpack(">H", stream.read(2))[0]
-        elif size == 127:
-            size = struct.unpack(">Q", stream.read(8))[0]
+        if size >= 126:
+            count = 2 if size == 126 else 8
+            length = stream.read(count)
+            if len(length) < count:
+                return
+            size = int.from_bytes(length, "big")
         if size > MAX_BODY:
             return
         mask = stream.read(4)
@@ -1898,7 +2369,15 @@ class Handler(BaseHTTPRequestHandler):
         global last_seen
         given = self.headers.get("Authorization", "").encode()
         if TOKEN and hmac.compare_digest(given, f"Bearer {TOKEN}".encode()):
-            last_seen = time.time()
+            path = urlparse(self.path).path
+            if DEVICE_LOST.is_set() and path != "/stop":
+                # This can reject a POST before its body has been read. Do
+                # not let those bytes become the start of the next request.
+                self.reply(410, {"code": "simulator_unavailable", "error": DEVICE_ERROR},
+                           extra={"Connection": "close"})
+                return False
+            if path != "/health":
+                last_seen = time.time()
             return True
         self.reply(401, {"error": "unauthorized"})
         return False
@@ -1907,7 +2386,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         url = urlparse(self.path)
-        if url.path == "/info":
+        if url.path == "/health":
+            self.reply(200, {"ok": True})
+        elif url.path == "/info":
             self.reply(
                 200,
                 {
@@ -1916,11 +2397,17 @@ class Handler(BaseHTTPRequestHandler):
                     "height": DEVICE.height,
                     "device": os.environ.get("SIM_NAME", ""),
                     "runtime": os.environ.get("SIM_RUNTIME", ""),
+                    "device_watch": bool(SIM_UDID and SESSION_ENDS_FILE),
                     # GitHub hands out Macs with three cores and with five,
                     # and big animations are only smooth on the larger.
                     "cores": os.cpu_count() or 0,
+                    "runner": STARTUP.copy(),
                     "seconds_left": max(0, int(session_ends() - time.time())),
                     "video": VIDEO.codec is not None,
+                    "video_frames": VIDEO.number,
+                    "video_us": VIDEO.latest_us,
+                    "input_ping": DEVICE.mode == "window",
+                    "touch_ack": DEVICE.mode == "window",
                     "pictures_per_second": PICTURES.per_second(),
                     "video_frames_per_second": ENCODED.per_second(),
                     "capture": DEVICE.capture,
@@ -1928,6 +2415,14 @@ class Handler(BaseHTTPRequestHandler):
                     "app_running": APP.running(),
                 },
             )
+        elif url.path == "/frame-time":
+            stamp = parse_qs(url.query).get("us", [""])[0]
+            if not re.fullmatch(r"[0-9]{1,20}", stamp):
+                return self.reply(400, {"error": "invalid frame timestamp"})
+            timing = VIDEO.frame_time(int(stamp))
+            if timing is None:
+                return self.reply(404, {"error": "frame timing unavailable"})
+            self.reply(200, timing)
         elif url.path == "/logs":
             try:
                 self.reply(200, APP.report())
@@ -1935,15 +2430,18 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"logs failed: {error}")
                 self.reply(502, {"error": "what the app printed could not be read"})
         elif url.path == "/frame":
+            query = parse_qs(url.query)
             try:
-                after = int(parse_qs(url.query).get("after", ["0"])[0])
+                after = int(query.get("after", ["0"])[0])
             except ValueError:
                 return self.reply(400, {"error": "bad frame number"})
-            frame = FRAMES.after(after, 2.0)
+            frame = FRAMES.after(after, 2.0, changes_only=query.get("changes") == ["1"])
             if frame is None:
                 return self.reply(204)
             number, kind, data = frame
             extra = {"X-Frame": str(number)}
+            if data is None:
+                return self.reply(204, extra=extra)
             if APP.running() is False:
                 # The picture is of a device whose app has stopped.
                 extra["X-App"] = "stopped"
@@ -1982,9 +2480,9 @@ class Handler(BaseHTTPRequestHandler):
     def stream_video(self):
         """Upgrades to a WebSocket and pushes video frames down it.
 
-        The first message is text and names the codec. Every message after it
-        is one frame: a byte that is 1 for a key frame, eight bytes of time in
-        microseconds, then the H.264 data.
+        A text message names the codec at startup and after each resize.
+        Each binary message is one frame: a byte that is 1 for a key frame,
+        eight bytes of time in microseconds, then the H.264 data.
         """
         global last_seen
         if VIDEO.codec is None:
@@ -1992,26 +2490,31 @@ class Handler(BaseHTTPRequestHandler):
         if not self.upgrade():
             return
 
-        viewer = VIDEO.join()
+        number = 0
         named = None
         try:
-            while not viewer.dropped and not os.path.exists(STOP_FILE):
-                if VIDEO.codec != named and VIDEO.codec is not None:
-                    named = VIDEO.codec
-                    announcement = json.dumps({"codec": named}).encode()
-                    self.wfile.write(websocket_frame(1, announcement))
-                try:
-                    message = viewer.waiting.get(timeout=5)
-                except queue.Empty:
+            while not DEVICE_LOST.is_set() and not os.path.exists(STOP_FILE):
+                item = VIDEO.after(number, 2)
+                if item is None:
+                    if VIDEO.codec is None and time.monotonic() >= VIDEO.resizing_until:
+                        break  # Let the viewer show JPEGs if capture failed.
                     self.wfile.write(websocket_frame(9, b""))
                     last_seen = time.time()
                     continue
+                previous = number
+                number, settings, message = item
+                if settings != named or number > previous + 1:
+                    named = settings
+                    # The group may start well before the current picture.
+                    # Decode its dependencies but paint only the live edge.
+                    announcement = json.dumps({"codec": named[1], "through_us": VIDEO.latest_us,
+                                               "first": number, "width": DEVICE.width,
+                                               "height": DEVICE.height}).encode()
+                    self.wfile.write(websocket_frame(1, announcement))
                 self.wfile.write(websocket_frame(2, message))
                 last_seen = time.time()
         except OSError:
             pass  # The viewer went away.
-        finally:
-            VIDEO.leave(viewer)
 
     def take_input(self):
         """Upgrades to a WebSocket and acts on the touches and keys that come
@@ -2022,14 +2525,41 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "live input is not available"})
         if not self.upgrade():
             return
-        for message in read_websocket(self.rfile):
-            last_seen = time.time()
+        owner = object()
+        self.connection.settimeout(40)
+        pressed = False
+        try:
+            for message in read_websocket(self.rfile):
+                if DEVICE_LOST.is_set():
+                    break
+                last_seen = time.time()
+                if message == "ping":
+                    self.wfile.write(websocket_frame(1, b"pong"))
+                    continue
+                accepted = True
+                try:
+                    accepted = DEVICE.live(message, owner) is not False
+                except Exception:
+                    # Exceptions from decoders or subprocesses can include text.
+                    accepted = False
+                    log("input refused")
+                if message.startswith("t "):
+                    self.wfile.write(websocket_frame(1, b"typed" if accepted else b"refused"))
+                elif message.startswith("d "):
+                    pressed = accepted
+                elif message.startswith("u "):
+                    parts = message.split(" ")
+                    if len(parts) == 4 and re.fullmatch(r"[0-9]{1,9}", parts[3]):
+                        status = "ok" if pressed and accepted else "refused"
+                        self.wfile.write(websocket_frame(1, f"touch {parts[3]} {status}".encode()))
+                    pressed = False
+        except OSError:
+            pass
+        finally:
             try:
-                DEVICE.live(message)
-            except (IndexError, ValueError) as error:
-                log(f"input refused: {error}")
-            except Exception as error:
-                log(f"input failed: {error}")
+                DEVICE.lift(owner)
+            except Exception:
+                log("could not end the interrupted touch")
 
     def do_POST(self):
         if not self.allowed():
@@ -2038,7 +2568,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return self.reply(400, {"error": "bad length"})
-        if length > MAX_BODY:
+        if not 0 <= length <= MAX_BODY:
             return self.reply(413, {"error": "too large"})
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -2046,8 +2576,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("expected an object")
             self.act(urlparse(self.path).path, body)
         except (KeyError, TypeError, ValueError) as error:
+            if urlparse(self.path).path == "/type":
+                return self.reply(400, {"error": "expected 1 to 200 supported text characters"})
             self.reply(400, {"error": str(error)})
         except Exception as error:
+            if urlparse(self.path).path == "/type":
+                return self.reply(502, {"error": "text input failed; check the field before retrying"})
             log(f"{self.path} failed: {error}")
             self.reply(502, {"error": "the simulator did not accept that"})
 
@@ -2065,10 +2599,7 @@ class Handler(BaseHTTPRequestHandler):
                 milliseconds,
             )
         elif path == "/type":
-            text = str(body["text"])
-            if not 0 < len(text) <= MAX_TEXT:
-                raise ValueError("text must be 1 to 200 characters")
-            DEVICE.type(text)
+            DEVICE.type(body["text"])
         elif path == "/clear":
             DEVICE.clear()
         elif path == "/home":
@@ -2086,7 +2617,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("rate 1-60, scale 25-100, quality 5-90")
             DEVICE.tune(capture)
         elif path == "/reload":
-            return self.reply(200, {"ok": True, "build": REBUILD.ask()})
+            return self.reply(200, {"ok": True, "build": REBUILD.ask(body)})
         elif path == "/stop":
             end_session()
         else:
@@ -2116,6 +2647,8 @@ def main():
     if SETTLE:
         threading.Thread(target=DEVICE.settle, daemon=True).start()
     threading.Thread(target=watch_idle, daemon=True).start()
+    if SIM_UDID and SESSION_ENDS_FILE:
+        threading.Thread(target=watch_device, daemon=True).start()
 
     # Listen on this machine only; the tunnel is the one way in.
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)

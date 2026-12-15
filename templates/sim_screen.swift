@@ -10,19 +10,26 @@
 //   sim_screen display WIDTH HEIGHT  switches the Mac's display to that size
 //   sim_screen window                prints "id x y width height" of the device
 //                                    window, then the display's width and height
+//   sim_screen stream ID RATE EDGE   sends H.264 frames of that window
 //   sim_screen serve                 takes input commands, one per line
+//   sim_screen pose Closed|Open      selects the Duo display in Device Hub
+//   sim_screen lit IMAGE             rejects a powered-off display
 //   sim_screen elements              prints what is in the device window, as
 //                                    macOS accessibility describes it, in JSON
 //
 // Input commands give positions in points on the Mac's screen:
 //   down X Y | move X Y | up X Y     the mouse button, for taps and drags
 //   key CODE [cmd+shift+alt+ctrl]    one key, by its macOS key code
-//   text BASE64                      text to type, as UTF-8 in base64
+//   text BASE64                      printable ASCII to type, as UTF-8 in base64
+//   clip BASE64 | unclip             temporary pasteboard for a mirrored simulator
 
 import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
+import ScreenCaptureKit
+import VideoToolbox
 
 func note(_ message: String) {
     FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
@@ -41,26 +48,49 @@ struct DeviceWindow {
     let frame: CGRect
 }
 
-/// The window that shows the device: the largest ordinary window the
-/// Simulator has on screen.
+// Device Hub has its own management window and can show several devices.
+// Prefer the requested phone over a bigger window belonging to another one.
+let deviceHub = ProcessInfo.processInfo.environment["SCREEN_HOST"] == "hub"
+let deviceName = ProcessInfo.processInfo.environment["SIM_NAME"] ?? ""
+
+func belongsToHost(_ pid: pid_t, _ owner: String) -> Bool {
+    if !deviceHub { return owner == "Simulator" }
+    if let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
+        return bundle == "com.apple.dt.Devices"
+    }
+    return ["Device Hub", "DeviceHub", "Devices"].contains(owner)
+}
+
 func deviceWindow() -> DeviceWindow? {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     let all = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-    var best: DeviceWindow?
+    var possible: [DeviceWindow] = []
     for window in all {
-        guard (window[kCGWindowOwnerName as String] as? String) == "Simulator",
-              (window[kCGWindowLayer as String] as? Int) == 0,
+        guard (window[kCGWindowLayer as String] as? Int) == 0,
               let id = window[kCGWindowNumber as String] as? Int,
               let process = window[kCGWindowOwnerPID as String] as? Int,
+              belongsToHost(pid_t(process), window[kCGWindowOwnerName as String] as? String ?? ""),
               let raw = window[kCGWindowBounds as String],
-              let frame = CGRect(dictionaryRepresentation: raw as! CFDictionary)
+              let frame = CGRect(dictionaryRepresentation: raw as! CFDictionary),
+              frame.width >= 150, frame.height >= 150
         else { continue }
-        if let current = best, current.frame.width * current.frame.height >= frame.width * frame.height {
-            continue
+        let candidate = DeviceWindow(id: id, process: pid_t(process), frame: frame)
+        if deviceHub {
+            let title = window[kCGWindowName as String] as? String ?? ""
+            if !deviceName.isEmpty && (title == deviceName || title.contains(deviceName + " – ")
+                || title.contains(deviceName + " — ") || title.contains(deviceName + " (")) {
+                return candidate
+            }
+            if ["Manage Devices", "Devices and Simulators", "Settings"].contains(title) { continue }
+            if !deviceName.isEmpty && (title.contains("iPhone") || title.contains("iPad"))
+                && !title.contains(deviceName) { continue }
         }
-        best = DeviceWindow(id: id, process: pid_t(process), frame: frame)
+        possible.append(candidate)
     }
-    return best
+    // The URL opens a single compact window on a fresh runner. Do not send
+    // input to a guessed window when there is more than one candidate.
+    if deviceHub { return possible.count == 1 ? possible.first : nil }
+    return possible.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
 }
 
 /// Switches the display to another size for the rest of the login session.
@@ -76,6 +106,255 @@ func setDisplay(width: Int, height: Int) -> Bool {
     return CGCompleteDisplayConfiguration(change, .forSession) == .success
 }
 
+// MARK: - Window video
+
+// VideoToolbox writes length-prefixed NAL units. The viewer expects Annex B,
+// with the parameter sets repeated on each independently decodable frame.
+func annexB(_ sample: CMSampleBuffer) -> Data {
+    guard let block = sample.dataBuffer, let format = sample.formatDescription else {
+        fail("missing H.264 data")
+    }
+    let start: [UInt8] = [0, 0, 0, 1]
+    var data = Data()
+    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+        as? [[CFString: Any]]
+    if attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true {
+        var count = 0
+        var length: Int32 = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+            parameterSetCountOut: &count, nalUnitHeaderLengthOut: &length
+        ) == noErr, length == 4 else { fail("unexpected H.264 format") }
+        for index in 0..<count {
+            var bytes: UnsafePointer<UInt8>?
+            var size = 0
+            guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                format, parameterSetIndex: index, parameterSetPointerOut: &bytes,
+                parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+            ) == noErr, let bytes else { fail("missing H.264 parameter set") }
+            data.append(contentsOf: start)
+            data.append(bytes, count: size)
+        }
+    }
+    let offset = data.count
+    let size = CMBlockBufferGetDataLength(block)
+    data.count += size
+    data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+        guard let base = bytes.baseAddress,
+              CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size,
+                                         destination: base.advanced(by: offset)) == noErr
+        else { fail("could not read H.264 frame") }
+        var at = offset
+        while at < bytes.count {
+            guard at + 4 <= bytes.count else { fail("short H.264 header") }
+            let length = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: at, as: UInt32.self)))
+            guard length > 0, at + 4 + length <= bytes.count else { fail("short H.264 unit") }
+            bytes[at] = 0
+            bytes[at + 1] = 0
+            bytes[at + 2] = 0
+            bytes[at + 3] = 1
+            at += 4 + length
+        }
+    }
+    return data
+}
+
+@available(macOS 14.0, *)
+final class WindowVideo: NSObject, SCStreamOutput, SCStreamDelegate {
+    let queue = DispatchQueue(label: "SwiftBridge.video")
+    let rate: Int
+    let edge: Int
+    // Capture callbacks, geometry changes and compressed output all use queue.
+    private var frame = CGRect.zero
+    private var width = 0
+    private var height = 0
+    private var encoder: VTCompressionSession?
+    private var needsKeyFrame = true
+    private var pending = 0
+    private var latest: CMSampleBuffer?
+    private var arrived: UInt64 = 0
+    private var captures: UInt64 = 0
+    private let timed = CommandLine.arguments.contains("--timings")
+    private let lowBandwidth = ProcessInfo.processInfo.environment["SIM_LOW_BANDWIDTH"] == "true"
+
+    init(rate: Int, edge: Int) {
+        self.rate = rate
+        self.edge = edge
+    }
+
+    func configuration(_ rect: CGRect) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        let scale = min(1, CGFloat(edge) / max(rect.width, rect.height))
+        config.width = Int(rect.width * scale) / 2 * 2
+        config.height = Int(rect.height * scale) / 2 * 2
+        config.minimumFrameInterval = CMTime(value: 1, timescale: Int32(rate))
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.queueDepth = 3
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.scalesToFit = true
+        return config
+    }
+
+    func configure(_ rect: CGRect, _ config: SCStreamConfiguration) {
+        frame = rect
+        width = config.width
+        height = config.height
+        latest = nil
+        pending = 0
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: Int32(config.width), height: Int32(config.height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
+            refcon: nil, compressionSessionOut: &session)
+        guard status == noErr, let session else { fail("H.264 encoder unavailable (\(status))") }
+        let properties: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: true,
+            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: rate,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 1,
+            kVTCompressionPropertyKey_ExpectedFrameRate: rate,
+            kVTCompressionPropertyKey_AverageBitRate: min(lowBandwidth ? 850_000 : 4_000_000,
+                                                         config.width * config.height * 5)
+        ]
+        guard VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary) == noErr
+        else { fail("could not configure live H.264") }
+        // Leave CPU time for input and the simulator. The software encoder
+        // on some virtual Macs doesn't offer this optional speed setting.
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                                 value: kCFBooleanTrue)
+        encoder = session
+        needsKeyFrame = true
+        // Let VideoToolbox allocate before ScreenCaptureKit delivers pixels.
+        // A system that cannot preallocate can still encode on demand.
+        _ = VTCompressionSessionPrepareToEncodeFrames(session)
+        // The agent times initial capture, including starting ScreenCaptureKit.
+        // Only watch subsequent resizes here. A still screen has no heartbeat.
+        guard sent > 0 else { return }
+        let before = sent
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
+            if let self, self.encoder === session, self.sent == before {
+                fail("no frame from the new window encoder")
+            }
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        fail("window capture stopped: \(error.localizedDescription)")
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .screen, sample.isValid, let image = sample.imageBuffer,
+              let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                  as? [[SCStreamFrameInfo: Any]])?.first,
+              info[.status] as? Int == SCFrameStatus.complete.rawValue
+        else { return }
+        // A final old frame can arrive while the stream changes dimensions.
+        guard CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height
+        else { return }
+        arrived = DispatchTime.now().uptimeNanoseconds
+        captures += 1
+        latest = sample
+        encodeLatest()
+    }
+
+    private var sent = 0
+
+    func writeFrame(_ data: Data, timing: String = "") {
+        let header = "\(Int(frame.minX)) \(Int(frame.minY)) \(Int(frame.width)) \(Int(frame.height)) \(data.count)\(timing)\n"
+        FileHandle.standardOutput.write(Data(header.utf8))
+        if !data.isEmpty {
+            FileHandle.standardOutput.write(data)
+            sent += 1
+        }
+    }
+
+    func encodeLatest() {
+        guard pending < 2, let sample = latest, let image = sample.imageBuffer,
+              let session = encoder else { return }
+        latest = nil
+        pending += 1
+        let capture = captures
+        let started = DispatchTime.now().uptimeNanoseconds
+        let queued = (started - arrived) / 1_000
+        let first = needsKeyFrame
+        let options: CFDictionary? = first
+            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        let result = VTCompressionSessionEncodeFrame(
+            session, imageBuffer: image, presentationTimeStamp: sample.presentationTimeStamp,
+            duration: .invalid, frameProperties: options, infoFlagsOut: nil
+        ) { [weak self] status, flags, encoded in
+            guard let self else { return }
+            let elapsed = (DispatchTime.now().uptimeNanoseconds - started) / 1_000
+            self.queue.async {
+                guard self.encoder === session else { return }
+                self.pending -= 1
+                guard status == noErr else { fail("H.264 encoding failed (\(status))") }
+                if let encoded, CMSampleBufferDataIsReady(encoded), encoded.dataBuffer != nil {
+                    let timing = self.timed ? " \(capture) \(queued) \(elapsed)" : ""
+                    self.writeFrame(annexB(encoded), timing: timing)
+                } else if first {
+                    self.needsKeyFrame = true
+                }
+                self.encodeLatest()
+            }
+        }
+        if result != noErr { fail("could not encode the window (\(result))") }
+        if first {
+            needsKeyFrame = false
+            // A stationary window might not send another sample. Drain just
+            // the first frame. The callback above only queues its write.
+            let status = VTCompressionSessionCompleteFrames(
+                session, untilPresentationTimeStamp: sample.presentationTimeStamp)
+            if status != noErr { fail("could not finish the first video frame (\(status))") }
+        }
+    }
+
+    func record(_ id: Int) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let window = content.windows.first(where: { $0.windowID == CGWindowID(id) }),
+              let selected = deviceWindow(), selected.id == id else { fail("device window changed") }
+        var rect = selected.frame
+        let config = configuration(rect)
+        queue.sync { configure(rect, config) }
+        let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window),
+                              configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await stream.startCapture()
+        // Leave capture running when Device Hub rotates or unfolds. Wait for
+        // two equal sizes so an animated resize doesn't create many encoders.
+        var previous = rect
+        while getppid() != 1 {
+            // Poll one window. Once it starts resizing, confirm the new
+            // dimensions promptly without creating encoders for every step
+            // of the animation. The Duo can rotate without resizing at all.
+            try await Task.sleep(nanoseconds: previous.size == rect.size ? 80_000_000 : 24_000_000)
+            let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID) as? [[String: Any]]
+            guard let raw = info?.first?[kCGWindowBounds as String],
+                  let next = CGRect(dictionaryRepresentation: raw as! CFDictionary),
+                  next.width >= 64, next.height >= 64 else { fail("device window disappeared") }
+            defer { previous = next }
+            guard next != rect, next.size == previous.size else { continue }
+            if next.size != rect.size {
+                let updated = configuration(next)
+                queue.sync { configure(next, updated) }
+                try await stream.updateConfiguration(updated)
+            } else {
+                // Moving a window need not change its pixels.
+                queue.sync {
+                    frame = next
+                    writeFrame(Data())
+                }
+            }
+            rect = next
+        }
+    }
+}
+
 // MARK: - Input
 
 let source = CGEventSource(stateID: .hidSystemState)
@@ -86,34 +365,42 @@ var known: (process: pid_t, at: Date)?
 /// Makes the Simulator the app in front, which it must be for the mouse and
 /// keyboard to reach it.
 func bringForward() {
+    let front = NSWorkspace.shared.frontmostApplication
+    // On a busy Mac, enumerating every window can take seconds. Device
+    // Hub normally stays in front for the whole session.
+    if deviceHub, front?.bundleIdentifier == "com.apple.dt.Devices" { return }
+    if let known, front?.processIdentifier == known.process { return }
     if known == nil || Date().timeIntervalSince(known!.at) > 2 {
         guard let window = deviceWindow() else { return }
         known = (window.process, Date())
     }
-    guard let process = known?.process,
-          NSWorkspace.shared.frontmostApplication?.processIdentifier != process
+    guard let process = known?.process, front?.processIdentifier != process
     else { return }
     NSRunningApplication(processIdentifier: process)?.activate(options: [.activateAllWindows])
     usleep(150_000)
 }
 
-func mouse(_ type: CGEventType, _ at: CGPoint) {
+func mouse(_ type: CGEventType, _ at: CGPoint) -> Bool {
     guard let event = CGEvent(
         mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: .left
-    ) else { return }
+    ) else { return false }
     if type == .leftMouseDown || type == .leftMouseUp {
         event.setIntegerValueField(.mouseEventClickState, value: 1)
     }
     event.post(tap: .cghidEventTap)
+    return true
 }
 
-func key(_ code: CGKeyCode, _ flags: CGEventFlags) {
-    for down in [true, false] {
-        guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { continue }
+func key(_ code: CGKeyCode, _ flags: CGEventFlags) -> Bool {
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+    else { return false }
+    for event in [down, up] {
         event.flags = flags
         event.post(tap: .cghidEventTap)
         usleep(8_000)
     }
+    return true
 }
 
 /// The key that types each character on a US keyboard, which is the layout
@@ -134,50 +421,63 @@ let shiftedKeys: [Character: CGKeyCode] = [
     "?": 44, ">": 47, "~": 50,
 ]
 
-/// Presses or releases the Shift key itself. Marking a key press as shifted
-/// is not enough: the Simulator goes by which keys are held down.
-func holdShift(_ down: Bool) {
-    let shift: CGKeyCode = 56
-    guard let event = CGEvent(keyboardEventSource: source, virtualKey: shift, keyDown: down) else { return }
-    event.flags = down ? .maskShift : []
-    event.post(tap: .cghidEventTap)
-    usleep(8_000)
-}
-
 /// Presses or releases one key, with the keys that are held at that moment.
-func hold(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
-    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+@discardableResult
+func hold(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) -> Bool {
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return false }
     event.flags = flags
     event.post(tap: .cghidEventTap)
     usleep(8_000)
+    return true
 }
 
-/// Types what it can and returns how many characters had no key.
-func typeText(_ text: String) -> Int {
-    var skipped = 0
-    var shifted = false
+/// Validate the whole run first. The agent sends non-ASCII runs by paste.
+func typeText(_ text: String) -> Bool {
+    guard !text.isEmpty, text.utf8.allSatisfy({ (32...126).contains($0) }) else { return false }
+    var strokes: [(CGKeyCode, Bool)] = []
     for character in text {
-        var code = plainKeys[character]
-        var needsShift = false
-        if code == nil {
-            needsShift = true
-            code = shiftedKeys[character]
-            if code == nil, character.isUppercase, let lower = character.lowercased().first {
-                code = plainKeys[lower]
-            }
-        }
-        guard let found = code else {
-            skipped += 1
-            continue
-        }
+        let lower = Character(character.lowercased())
+        guard let code = plainKeys[lower] ?? shiftedKeys[character] else { return false }
+        strokes.append((code, lower != character || shiftedKeys[character] != nil))
+    }
+    var shifted = false
+    defer { if shifted { hold(56, false, []) } }
+    for (code, needsShift) in strokes {
         if needsShift != shifted {
-            holdShift(needsShift)
+            guard hold(56, needsShift, needsShift ? .maskShift : []) else { return false }
             shifted = needsShift
         }
-        key(found, shifted ? .maskShift : [])
+        guard key(code, shifted ? .maskShift : []) else { return false }
     }
-    if shifted { holdShift(false) }
-    return skipped
+    return true
+}
+
+// Some Device Hub versions mirror the Mac clipboard over the simulator's.
+// Only borrow an empty or plain-text board. Never undo somebody else's copy.
+var borrowed: (change: Int, previous: String?)?
+
+func restoreClipboard() {
+    guard let saved = borrowed else { return }
+    borrowed = nil
+    let board = NSPasteboard.general
+    guard board.changeCount == saved.change else { return }
+    board.clearContents()
+    if let previous = saved.previous { board.setString(previous, forType: .string) }
+}
+
+func borrowClipboard(_ text: String) -> Bool {
+    let board = NSPasteboard.general
+    let items = board.pasteboardItems ?? []
+    guard borrowed == nil, items.count <= 1,
+          items.first?.types.allSatisfy({ $0 == .string || $0.rawValue == "NSStringPboardType" }) ?? true
+    else { return false }
+    let previous = board.string(forType: .string)
+    if !items.isEmpty && previous == nil { return false }
+    board.clearContents()
+    let written = board.setString(text, forType: .string)
+    borrowed = (board.changeCount, previous)
+    if !written { restoreClipboard() }
+    return written
 }
 
 func perform(_ line: String) -> Bool {
@@ -192,13 +492,13 @@ func perform(_ line: String) -> Bool {
         let at = CGPoint(x: x, y: y)
         if verb == "down" {
             bringForward()
-            mouse(.mouseMoved, at)
+            guard mouse(.mouseMoved, at) else { return false }
             usleep(20_000)
-            mouse(.leftMouseDown, at)
+            return mouse(.leftMouseDown, at)
         } else if verb == "move" {
-            mouse(.leftMouseDragged, at)
+            return mouse(.leftMouseDragged, at)
         } else {
-            mouse(.leftMouseUp, at)
+            return mouse(.leftMouseUp, at)
         }
     case "key":
         guard let code = number(1), code >= 0, code < 128 else { return false }
@@ -215,7 +515,7 @@ func perform(_ line: String) -> Bool {
             }
         }
         bringForward()
-        key(CGKeyCode(code), flags)
+        return key(CGKeyCode(code), flags)
     case "chord":
         // A key pressed while others are held, as a person presses Cmd+A on
         // the device's keyboard. The Simulator goes by which keys are held
@@ -235,22 +535,26 @@ func perform(_ line: String) -> Bool {
         }
         bringForward()
         var flags = CGEventFlags()
+        var sent = true
         for (modifier, flag) in held {
             flags.insert(flag)
-            hold(modifier, true, flags)
+            if !hold(modifier, true, flags) { sent = false; break }
         }
-        key(CGKeyCode(code), flags)
+        if sent { sent = key(CGKeyCode(code), flags) }
         for (modifier, flag) in held.reversed() {
             flags.remove(flag)
-            hold(modifier, false, flags)
+            if !hold(modifier, false, flags) { sent = false }
         }
-    case "text":
+        return sent
+    case "unclip":
+        restoreClipboard()
+    case "text", "clip":
         guard parts.count > 1, let data = Data(base64Encoded: parts[1]),
               let text = String(data: data, encoding: .utf8)
         else { return false }
+        if verb == "clip" { return borrowClipboard(text) }
         bringForward()
-        let skipped = typeText(text)
-        if skipped > 0 { note("\(skipped) character(s) have no key on a US keyboard") }
+        return typeText(text)
     default:
         return false
     }
@@ -326,14 +630,7 @@ func axFrame(_ position: AnyObject?, _ size: AnyObject?) -> CGRect? {
     return CGRect(origin: origin, size: extent)
 }
 
-/// Everything macOS accessibility says is in the device window: the window's
-/// own buttons and, among them, what the app on the device shows. The
-/// Simulator passes the device's accessibility on to the Mac, so nothing has
-/// to be installed on the device for this.
-///
-/// Elements come in the order they are met, each with how deep it lies, and
-/// with positions in points on the Mac's screen, as the mouse uses them.
-func screenElements() -> [String: Any]? {
+func accessibleWindow() -> (AXUIElement, AXUIElement)? {
     guard let window = deviceWindow() else { return nil }
     let app = AXUIElementCreateApplication(window.process)
     AXUIElementSetMessagingTimeout(app, 3)
@@ -353,6 +650,71 @@ func screenElements() -> [String: Any]? {
         }
     }
     guard let root = top else { return nil }
+    return (app, root)
+}
+
+// Only touch a host control beside the other pose buttons. Never search
+// inside the app, where an unrelated button can also be called "Open".
+func selectPose(_ label: String) {
+    guard deviceHub, deviceName == "iPhone Duo", AXIsProcessTrusted(),
+          ["Closed", "Open"].contains(label) else { fail("Duo requires Device Hub and Accessibility") }
+    let deadline = Date().addingTimeInterval(12)
+    func find(_ node: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth < 12, Date() < deadline,
+              axText(axValue(node, "AXSubrole")) != deviceScreen,
+              let children = axValue(node, "AXChildren") as? [AXUIElement] else { return nil }
+        var buttons: [String: AXUIElement] = [:]
+        for child in children where axText(axValue(child, "AXRole")) == "AXButton" {
+            buttons[axText(axValue(child, "AXDescription"))] = child
+        }
+        if buttons["Closed"] != nil, buttons["Open"] != nil { return buttons[label] }
+        for child in children {
+            if let button = find(child, depth: depth + 1) { return button }
+        }
+        return nil
+    }
+    repeat {
+        if let (_, root) = accessibleWindow(), let button = find(root, depth: 0) {
+            // An already-selected pose can be disabled. The caller still
+            // checks the actual panel before accepting a screenshot.
+            if axFlag(axValue(button, "AXEnabled")) == false { return }
+            guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+            else { fail("Device Hub did not accept the Duo pose") }
+            return
+        }
+        usleep(250_000)
+    } while Date() < deadline
+    fail("could not find the Duo pose controls in Device Hub")
+}
+
+func isLit(_ path: String) -> Bool {
+    let url = URL(fileURLWithPath: path) as CFURL
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceThumbnailMaxPixelSize: 96
+    ]
+    guard let source = CGImageSourceCreateWithURL(url, nil),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+          let bitmap = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8,
+                                 bytesPerRow: 64, space: CGColorSpaceCreateDeviceGray(),
+                                 bitmapInfo: CGImageAlphaInfo.none.rawValue)
+    else { return false }
+    bitmap.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+    guard let data = bitmap.data else { return false }
+    return withExtendedLifetime(bitmap) {
+        UnsafeRawBufferPointer(start: data, count: 64 * 64).contains { $0 > 4 }
+    }
+}
+
+/// Everything macOS accessibility says is in the device window: the window's
+/// own buttons and, among them, what the app on the device shows. The
+/// Simulator passes the device's accessibility on to the Mac, so nothing has
+/// to be installed on the device for this.
+///
+/// Elements come in the order they are met, each with how deep it lies, and
+/// with positions in points on the Mac's screen, as the mouse uses them.
+func screenElements(hostOnly: Bool = false) -> [String: Any]? {
+    guard let (app, root) = accessibleWindow() else { return nil }
 
     let names = [
         "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
@@ -452,6 +814,9 @@ func screenElements() -> [String: Any]? {
             cut = true
             return
         }
+        // Looking up Rotate should not start an expensive accessibility
+        // inventory of an app on a newly booted device.
+        if hostOnly && axText(axValue(element, "AXSubrole")) == deviceScreen { return }
         let values = axValues(element, names)
         let frame = axFrame(values[8], values[9])
         let known = mark(values, frame)
@@ -544,17 +909,34 @@ case "window":
         "\(window.id) \(Int(frame.minX)) \(Int(frame.minY)) \(Int(frame.width)) \(Int(frame.height))",
         "\(CGDisplayPixelsWide(display)) \(CGDisplayPixelsHigh(display))"
     )
+case "stream":
+    guard #available(macOS 14.0, *), numbers.count == 3 else { fail("window capture unavailable") }
+    Task {
+        do {
+            try await WindowVideo(rate: Int(numbers[1]), edge: Int(numbers[2])).record(Int(numbers[0]))
+            exit(0)
+        } catch { fail(error.localizedDescription) }
+    }
+    dispatchMain()
 case "serve":
+    defer { restoreClipboard() }
+    if deviceHub { bringForward() }
     while let line = readLine() {
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
-case "elements":
-    guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
+case "pose":
+    guard arguments.count == 3 else { fail("usage: sim_screen pose Closed|Open") }
+    selectPose(arguments[2])
+case "lit":
+    guard arguments.count == 3, isLit(arguments[2]) else { fail("display is black or unreadable") }
+case "elements", "toolbar":
+    guard let seen = screenElements(hostOnly: command == "toolbar")
+    else { fail("the Simulator has no window on screen") }
     guard JSONSerialization.isValidJSONObject(seen),
           let data = try? JSONSerialization.data(withJSONObject: seen)
     else { fail("what is on the screen could not be written down") }
     FileHandle.standardOutput.write(data)
 default:
-    fail("usage: sim_screen check | display | window | serve | elements")
+    fail("usage: sim_screen check | display | window | serve | pose | lit | elements | toolbar")
 }

@@ -248,7 +248,9 @@ In the same build folder, `screenshot-outer.png` is the 1398 × 2034 outer
 screen and `screenshot-inner.png` is the 2007 × 2853 inner screen. The
 dimensions reverse in landscape. The original `screenshot.png` and JPEG
 preview still show the outer screen. SwiftBridge switches panels, brings
-the app forward and checks the size and brightness of each capture.
+the app forward and checks the size and brightness of each capture. If
+the simulator reports a process ID, the Mac also checks that the app
+has not exited.
 For `--both-displays`, the CLI also checks the PNG dimensions and end
 markers after downloading. Check the app content in both files before
 uploading them. The optional capture needs macOS Accessibility access for

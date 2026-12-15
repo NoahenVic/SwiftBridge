@@ -163,19 +163,36 @@ class RuntimeTests(unittest.TestCase):
             else:
                 self.assertEqual(args, ["xcrun", "simctl", "launch", "ABC", "example.App"])
                 events.append("launch")
+                return "example.App: 9876" if events.count("launch") == 1 else ""
 
         with tempfile.TemporaryDirectory() as work, \
                 patch.dict(os.environ, SIM_NAME="iPhone Duo", BOTH_DISPLAYS="true", APP_BUNDLE_ID="example.App"), \
                 patch.object(runtime, "window") as window, patch.object(runtime, "command", side_effect=fake), \
+                patch.object(runtime, "alive", return_value=True) as alive, \
                 patch.object(runtime.time, "sleep"):
             folder = Path(work)
             runtime.screenshot("helper", "ABC", folder)
             window.assert_called_once_with("helper", "ABC")
+            alive.assert_called_once_with(9876)
             self.assertEqual(events, ["Closed", "--display=1", "launch", "--display=1",
                                       "Open", "--display=3", "--display=3", "--display=3", "launch", "--display=3"])
             self.assertEqual((folder / "screenshot.png").read_bytes(), outer)
             self.assertEqual((folder / "screenshot-outer.png").read_bytes(), outer)
             self.assertEqual((folder / "screenshot-inner.png").read_bytes(), inner)
+
+    def test_duo_does_not_save_a_lit_home_screen_after_a_crash(self):
+        def fake(args, timeout, **kwargs):
+            if args[:3] == ["xcrun", "simctl", "launch"]:
+                return "example.app: 321"
+            if args[:3] == ["xcrun", "simctl", "io"]:
+                Path(args[-1]).write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 2007, 2853))
+
+        with tempfile.TemporaryDirectory() as work, patch.object(runtime, "command", side_effect=fake), \
+                patch.object(runtime, "alive", return_value=False) as alive, patch.object(runtime.time, "sleep"):
+            with self.assertRaisesRegex(runtime.SimulatorError, "app exited.*inner"):
+                runtime.duo_shot("helper", "ABC", "example.app", Path(work), "inner", 3, (2007, 2853))
+            alive.assert_called_once_with(321)
+            self.assertFalse(list(Path(work).iterdir()))
 
     def test_duo_times_out_instead_of_accepting_an_unusable_picture(self):
         with tempfile.TemporaryDirectory() as work, patch.object(runtime, "command"), \

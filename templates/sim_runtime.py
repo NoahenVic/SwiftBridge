@@ -344,6 +344,19 @@ def window(helper, udid):
     raise SimulatorError("no matching device window appeared before the timeout")
 
 
+def alive(pid):
+    """The simulator runs each app as a process on the host Mac."""
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def duo_shot(helper, udid, bundle, folder, name, port, size):
     """Wait for a live panel, then bring the selected app forward on it."""
     pose = "Closed" if name == "outer" else "Open"
@@ -352,6 +365,7 @@ def duo_shot(helper, udid, bundle, folder, name, port, size):
     pending = folder / f".pending-{name}.png"
     deadline = time.monotonic() + 45
     launched = False
+    pid = None
     reason = "no picture"
     while time.monotonic() < deadline:
         try:
@@ -372,10 +386,17 @@ def duo_shot(helper, udid, bundle, folder, name, port, size):
             time.sleep(1)
             continue
         if not launched:
-            command(["xcrun", "simctl", "launch", udid, bundle], 20)
+            output = command(["xcrun", "simctl", "launch", udid, bundle], 20)
+            # Only trust the selected bundle's launch reply. Older output
+            # formats can lack a PID and retain the existing pixel check.
+            found = re.fullmatch(re.escape(bundle) + r":\s*([1-9]\d{0,8})", output or "")
+            pid = int(found[1]) if found else None
             launched = True
             time.sleep(2)
             continue
+        if pid is not None and not alive(pid):
+            pending.unlink(missing_ok=True)
+            raise SimulatorError(f"the app exited before the iPhone Duo {name} capture. Check the app log.")
         pending.replace(target)
         print(f"Captured {name} display ({width} × {height})", flush=True)
         return target

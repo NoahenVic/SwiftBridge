@@ -455,7 +455,7 @@ fn duo_checks_only_count_screenshots_attached_to_the_primary_locale() {
         })
     };
     let mut replies = Vec::new();
-    for state in ["PARENT_READY_FOR_REVIEW", "FAILED"] {
+    for state in ["PARENT_READY_FOR_REVIEW", "FAILED", "REJECTED", "ARCHIVED"] {
         replies.extend([
             (200,json!({"data":{"attributes":{"primaryLocale":"nl-NL"}}})),
             (200,json!({"data":[{"type":"appStoreVersionLocalizations","id":"local-1","attributes":{"locale":"nl-NL"}}]})),
@@ -467,7 +467,7 @@ fn duo_checks_only_count_screenshots_attached_to_the_primary_locale() {
         ]);
     }
     let (api, calls) = server(replies);
-    for inner in [true, false] {
+    for inner in [true, false, false, false] {
         assert_eq!(
             listing::screenshots(&api, "123", "version-1").unwrap(),
             ("nl-NL".into(), true, inner)
@@ -481,6 +481,28 @@ fn duo_checks_only_count_screenshots_attached_to_the_primary_locale() {
                 .url
                 .starts_with("/v1/appStoreVersionLocalizations/local-1/placements?")
     );
+}
+
+#[test]
+fn incomplete_screenshot_pages_do_not_suggest_an_unnecessary_duo_build() {
+    let (api, calls) = server(vec![
+        (
+            200,
+            json!({"data":{"attributes":{"primaryLocale":"nl-BE"}}}),
+        ),
+        (
+            200,
+            json!({"data":[{"type":"appStoreVersionLocalizations","id":"local-1","attributes":{"locale":"nl-BE"}}]}),
+        ),
+        (200, json!({"data":[], "links":{"next":"more"}})),
+    ]);
+    let issue = listing::screenshots(&api, "123", "version-1").unwrap_err();
+    assert!(issue.to_string().contains("incomplete"));
+    assert!(calls
+        .join()
+        .unwrap()
+        .iter()
+        .all(|call| call.method == "GET"));
 }
 
 #[test]

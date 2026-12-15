@@ -45,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import sim_runtime
+from sim_runtime import alive
 
 PORT = 8787
 WDA = "http://127.0.0.1:8100"
@@ -601,19 +602,6 @@ def under_the_tab_bar(listed, bounds, known=None):
         else:
             entry["covered"] = True
     return edge, tall
-
-
-def alive(pid):
-    """Whether a process of this number is there."""
-    if os.name != "posix":
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True
-    return True
 
 
 class App:

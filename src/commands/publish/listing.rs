@@ -1,6 +1,6 @@
 //! Read-only checks on the App Store draft. Apple decides which metadata
 //! the selected build needs. Do not change the listing or guess an answer.
-use super::apple::{id, plain, rows, Apple};
+use super::apple::{complete, id, plain, rows, Apple};
 use crate::ui;
 use anyhow::{ensure, Context, Result};
 
@@ -118,7 +118,10 @@ pub(super) fn screenshots(apple: &Apple, app: &str, version: &str) -> Result<(St
     let [row] = rows(&localizations)? else {
         anyhow::bail!("Expected one primary locale")
     };
-    ensure!(row["attributes"]["locale"] == locale, "Unexpected locale");
+    ensure!(
+        complete(&localizations) && row["attributes"]["locale"] == locale,
+        "Could not verify the primary locale"
+    );
     let localization = id(row, "appStoreVersionLocalizations")?;
     let page = apple.get(
         &format!("appStoreVersionLocalizations/{localization}/placements"),
@@ -132,7 +135,12 @@ pub(super) fn screenshots(apple: &Apple, app: &str, version: &str) -> Result<(St
     let (mut outer, mut inner) = (false, false);
     for placement in rows(&page)? {
         let attr = &placement["attributes"];
-        if attr["placementType"] != "APP_SCREENSHOT" || attr["state"] == "FAILED" {
+        if attr["placementType"] != "APP_SCREENSHOT"
+            || matches!(
+                attr["state"].as_str(),
+                Some("FAILED" | "ARCHIVED" | "REJECTED")
+            )
+        {
             continue;
         }
         let image = &placement["relationships"]["image"]["data"];
@@ -164,5 +172,11 @@ pub(super) fn screenshots(apple: &Apple, app: &str, version: &str) -> Result<(St
             _ => {}
         }
     }
+    // A later page could contain the missing panel. Do not recommend
+    // another hosted build based on a partial screenshot list.
+    ensure!(
+        (outer && inner) || complete(&page),
+        "Screenshot list incomplete"
+    );
     Ok((plain(locale), outer, inner))
 }

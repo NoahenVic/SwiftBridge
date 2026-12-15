@@ -453,6 +453,36 @@ class RuntimeTests(unittest.TestCase):
                 runtime.initial_product()
                 export.assert_not_called()
 
+    def test_first_build_and_ipa_use_the_scheme_only_for_ambiguous_products(self):
+        target = {"PRODUCT_TYPE": "com.apple.product-type.application", "WRAPPER_NAME": "Chosen App.app",
+                  "PRODUCT_BUNDLE_IDENTIFIER": "be.example.Demo"}
+        def settings(*items):
+            return json.dumps([{"buildSettings": item} for item in items])
+
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, SCHEME="Demo", SIM_UDID="ABC"), \
+                patch.object(runtime, "command") as query:
+            app = Path(work) / target["WRAPPER_NAME"]
+            other = Path(work) / "Other.app"
+            for bundle in (app, other):
+                bundle.mkdir()
+                (bundle / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "be.example.Demo"}))
+            with patch.object(Path, "glob", return_value=[app]):
+                self.assertEqual(runtime.product_path("Debug", "iphonesimulator"), app)
+                query.assert_not_called()
+            with patch.object(Path, "glob", return_value=[other, app]):
+                query.return_value = settings(target)
+                for sdk, destination in [("iphoneos", "generic/platform=iOS"), ("iphonesimulator", "id=ABC")]:
+                    self.assertEqual(runtime.product_path("Release", sdk, "Demo.xcodeproj"), app)
+                    args = query.call_args.args[0]
+                    self.assertEqual(args[args.index("-destination") + 1], destination)
+                    self.assertIn("Release", args)
+                for bad in (settings(target, target), settings(dict(target, WRAPPER_NAME="missing.app")),
+                            settings(dict(target, PRODUCT_BUNDLE_IDENTIFIER="wrong")), "private settings"):
+                    query.return_value = bad
+                    with self.assertRaises(runtime.SimulatorError) as error:
+                        runtime.product_path("Release", "iphoneos", "Demo.xcodeproj")
+                    self.assertNotIn("private settings", str(error.exception))
+
     def test_helper_wait_moves_only_unused_time_and_skips_a_cache_hit(self):
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, RUNNER_TEMP=work, SIM_HELPER="cached"), \
                 patch.object(runtime.time, "sleep") as sleep, patch.object(runtime, "export") as export:
@@ -558,7 +588,8 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn(item, key)
         self.assertIn('if [ "$HELPER_HIT" = true ]', script)
         self.assertIn('swiftc -O -o "$RUNNER_TEMP/sim_screen"', script)
-        self.assertLess(script.index("swiftc -O"), script.index("sim_runtime.py pick"))
+        self.assertLess(script.index("sim_runtime.py pick"), script.index("Restore the window helper"))
+        self.assertLess(script.index("swiftc -O"), script.rindex("sim_runtime.py pick"))
         self.assertIn('180 - ${SIM_HELPER_WAIT_S:-0}', script)
         before, after = script.split("- name: Open session")
         self.assertIn("Wait for the simulator to answer quickly", before)
@@ -576,6 +607,21 @@ class RuntimeTests(unittest.TestCase):
                 runtime.preopen_window("helper", "ABC")
                 run.assert_not_called()
                 export.assert_not_called()
+
+    def test_small_fast_window_needs_a_checked_device_and_prepared_display(self):
+        with patch.dict(os.environ, {"SIM_FAST": "true", "SIM_DISPLAY_READY": "ABC"}, clear=True), \
+                patch.object(os, "cpu_count", return_value=3), patch.object(runtime, "prepare_display") as display, \
+                patch.object(runtime, "selected_host", return_value=("simulator", ["open"])), \
+                patch.object(runtime, "command") as run, patch.object(runtime, "export") as export:
+            runtime.preopen_window("helper", "ABC")
+            os.environ["SIM_READY_UDID"] = "other"
+            runtime.preopen_window("helper", "ABC")
+            run.assert_not_called()
+            os.environ["SIM_READY_UDID"] = "ABC"
+            runtime.preopen_window("helper", "ABC")
+            display.assert_not_called()
+            run.assert_called_once_with(["open"], 15)
+            self.assertEqual(export.call_args.kwargs["SIM_WINDOW_REQUESTED"], "ABC")
 
     def test_fast_simulator_window_keeps_the_core_gate_and_fits_after_launch(self):
         launch = ["open", "-a", "Simulator.app", "--args", "-CurrentDeviceUDID", "ABC"]

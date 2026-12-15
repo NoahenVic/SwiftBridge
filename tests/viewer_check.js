@@ -453,6 +453,12 @@ async function checkBenchmark() {
   });
   vm.runInContext(source, mock);
   let bench = window.swiftBridgeBenchmark;
+  function tap(small = true) {
+    const id = bench.click();
+    bench.release(id, small);
+    bench.sent(id, "socket");
+    return id;
+  }
   const live = {};
   function draw(stamp, boxWidth, boxHeight, wide, green = false, aspect = [536, 778]) {
     data.fill(0);
@@ -460,7 +466,7 @@ async function checkBenchmark() {
       for (let y = 20 - boxHeight / 2; y < 20 + boxHeight / 2; y++) {
         const marker = y === 13 && x >= 17 && x <= 23;
         const color = marker ? (wide ? [0, 255, 255] : [255, 255, 0]) :
-          (green ? [0, 255, 0] : [255, 0, 0]);
+          (green === "blue" ? [0, 0, 255] : green ? [0, 255, 0] : [255, 0, 0]);
         data.set([...color, 255], 4 * (y * 40 + x));
       }
     }
@@ -472,16 +478,16 @@ async function checkBenchmark() {
   }
   bench.announce(1, live);
   draw(1, 18, 30, false);
-  bench.click();
+  tap();
   time += 70;
   draw(80000, 34, 30, false, false, [692, 624]);
   assert.equal(bench.snapshot().responses.length, 0, "window resize alone is not rotation");
   time += 300;
   draw(350000, 34, 16, true);
-  bench.click();
+  tap();
   time += 90;
   draw(450000, 34, 16, true, true);
-  bench.click();
+  tap();
   bench.announce(8, live);
   time += 499;
   draw(930000, 18, 30, false, true);
@@ -526,7 +532,7 @@ async function checkBenchmark() {
   // input result only, even when the status arrived before the tap.
   bench.session(result(1, saved(), 960000));
   time += 150;
-  bench.click();
+  tap();
   draw(970000, 18, 30, false);
   assert.equal(bench.snapshot().responses.at(-1).to, "red");
   assert.equal(bench.snapshot().reloads.length, 0, "tap was misreported as an edit");
@@ -536,7 +542,7 @@ async function checkBenchmark() {
   const second = result(2, saved(), 980000);
   time += 125;
   draw(990000, 18, 30, false, true);
-  bench.click();
+  tap();
   draw(1000000, 18, 30, false);
   bench.session(second);
   const [change] = bench.snapshot().reloads;
@@ -553,7 +559,7 @@ async function checkBenchmark() {
   bench.paint({ naturalWidth: 536, naturalHeight: 778 });
   assert.equal(bench.snapshot().startup.command_to_app_ms, 89989);
   bench.session(mock.info);
-  bench.click();
+  tap();
   bench.announce(1, {});
   draw(1050000, 18, 30, false, true);
   const mixed = bench.snapshot();
@@ -569,6 +575,57 @@ async function checkBenchmark() {
   bench.paint({ naturalWidth: 536, naturalHeight: 778 }, undefined, "png");
   assert.equal(bench.snapshot().startup.first_app_format, "png");
   assert.equal(bench.snapshot().frames.painted, 0);
+
+  function reset() {
+    vm.runInContext(source, mock);
+    bench = window.swiftBridgeBenchmark;
+    mock.info = { startup: { started_at_ms: saved() - 1500 } };
+    bench.session(mock.info);
+    draw(1, 18, 30, false);
+  }
+  reset();
+  tap();
+  draw(2, 18, 30, false, "blue");
+  assert.equal(bench.snapshot().responses[0].kind, "drag");
+  assert.equal(bench.snapshot().startup.under_90s, undefined);
+  reset();
+  tap(false);
+  draw(2, 18, 30, false, true);
+  assert.equal(bench.snapshot().inputs[0].outcome, "drag");
+  assert.equal(bench.snapshot().responses.length, 0);
+  reset();
+  bench.click();
+  draw(2, 18, 30, false, true);
+  assert.equal(bench.snapshot().startup.under_90s, undefined, "response before release");
+  reset();
+  const firstTap = tap();
+  bench.ack(firstTap, true);
+  time += 15001;
+  draw(undefined, 18, 30, false, true);
+  assert.equal(bench.snapshot().startup.first_response_format, "jpeg");
+  assert.equal(bench.snapshot().startup.under_90s, true);
+  assert.equal(bench.snapshot().inputs[0].accepted, true);
+  assert.equal(bench.snapshot().frames.painted, 1);
+  // The format or connection can change without changing the demo's colour.
+  bench.announce(1, {});
+  draw(2, 18, 30, false, true);
+  tap();
+  draw(3, 34, 16, true, true);
+  assert(bench.snapshot().responses[1].same_socket);
+  bench.announce(1, {});
+  tap();
+  draw(4, 18, 30, false, true);
+  assert(!bench.snapshot().responses[2].same_socket);
+  reset();
+  bench.ack(tap(), false);
+  draw(2, 18, 30, false, true);
+  assert.equal(bench.snapshot().inputs[0].outcome, "refused");
+  assert.equal(bench.snapshot().startup.under_90s, undefined);
+  reset();
+  tap();
+  time += 30001;
+  assert.equal(bench.snapshot().inputs[0].outcome, "timeout");
+  assert.equal(bench.snapshot().responses.length, 0);
 }
 
 async function check() {

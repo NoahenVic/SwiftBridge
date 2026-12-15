@@ -15,8 +15,10 @@ set -eu
 export RUNNER_TEMP="$PWD"
 export GITHUB_ENV="$PWD/env"
 export GITHUB_OUTPUT="$PWD/output"
-export SIM_UDID=ABC SIM_NATIVE=true
-if [[ "$CASE" == sequential ]]; then
+export SIM_UDID=ABC SIM_NATIVE=true BUILD_PROJECT=Demo.xcodeproj
+if [[ "$CASE" == fast-small ]]; then
+  export SIM_FAST=true SIM_DISPLAY_READY=ABC
+elif [[ "$CASE" == sequential ]]; then
   export SIM_INITIAL_APP="build/Build/Products/Debug-iphonesimulator/Our Demo.app"
   export SIM_INITIAL_BUNDLE="be.example.Demo"
 elif [[ "$CASE" == small ]]; then
@@ -53,7 +55,7 @@ xcrun() {
       [[ -f ready ]] || return 83
       [[ "$3" == ABC && "$4" == "build/Build/Products/Debug-iphonesimulator/Our Demo.app" ]]
       : > installing
-      if [[ "$CASE" == overlap ]]; then wait_for_file opening; fi
+      if [[ "$CASE" == overlap || "$CASE" == fast-small ]]; then wait_for_file opening; fi
       if [[ "$CASE" == install-error ]]; then echo "install refused" >&2; return 41; fi
       : > installed ;;
     launch)
@@ -67,6 +69,11 @@ xcrun() {
   esac
 }
 python3() {
+  if [[ "$2" == product ]]; then
+    [[ "$3" == Debug && "$4" == iphonesimulator ]] || return 88
+    echo "build/Build/Products/Debug-iphonesimulator/Our Demo.app"
+    return
+  fi
   if [[ "$1" == .github/swiftbridge/sim_runtime.py && ("$2" == check-device || "$2" == session-boot) ]]; then
     echo check >> probes
     if [[ "$CASE" == gone || ("$CASE" == gone-window && -e launched) ]]; then
@@ -79,9 +86,9 @@ python3() {
   [[ "$1" == .github/swiftbridge/sim_runtime.py && "$3" == "$PWD/sim_screen" ]] || return 78
   case "$2" in
     preopen-window)
-      [[ -f ready && "${SIM_BOOTED:-}" == ABC ]] || return 84
+      [[ -f ready && "$SIM_READY_UDID" == ABC ]] || return 84
       : > opening
-      if [[ "$CASE" == overlap ]]; then wait_for_file installing; fi
+      if [[ "$CASE" == overlap || "$CASE" == fast-small ]]; then wait_for_file installing; fi
       if [[ "$CASE" == early-error ]]; then echo "helper unavailable"; return 2; fi
       echo SIM_WINDOW_REQUESTED=ABC >> "$GITHUB_ENV" ;;
     session-window)
@@ -132,6 +139,9 @@ def check_fast_selection(workflow, bash, env):
     setup = r"""
 set -eu
 export RUNNER_TEMP="$PWD" GITHUB_PATH="$PWD/paths" GITHUB_ENV="$PWD/env"
+export GITHUB_OUTPUT="$PWD/output" SESSION_CONFIGURED=true
+xcodebuild() { echo 'Xcode 26.6'; }
+sw_vers() { echo 26; }
 if [[ "$CASE" != existing ]]; then touch project.yml; fi
 await_file() {
   for i in {1..100}; do
@@ -143,7 +153,8 @@ await_file() {
 python3() {
   [[ "$1" == .github/swiftbridge/sim_runtime.py && "$2" == pick ]] || return 80
   echo selecting >> selections
-  if [[ "$CASE" != existing ]]; then await_file generated; fi
+  [[ "$SIM_XCODE" == "Xcode-26.6" && "$GITHUB_ENV" == "$PWD/pick.env" ]] || return 86
+  if [[ "$CASE" != existing && "$CASE" != invalid ]]; then await_file generated; fi
   if [[ "$CASE" == missing ]]; then return 82; fi
   echo "SIM_RUNTIME=iOS 26.5" >> "$GITHUB_ENV"
 }
@@ -157,7 +168,7 @@ xcodegen() {
   touch generated
 }
 """
-    script = setup + step(workflow, "Generate Xcode project")
+    script = setup + step(workflow, "Look up the runner") + '\n' + step(workflow, "Generate Xcode project")
     for case, status in (("normal", 0), ("fast", 0), ("existing", 0), ("missing", 82), ("invalid", 83)):
         with tempfile.TemporaryDirectory(prefix="sim generation ") as name:
             result = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
@@ -170,8 +181,44 @@ xcodegen() {
             else:
                 assert (folder / "selections").read_text().splitlines() == ["selecting"]
                 if status == 0:
-                    assert (folder / "env").read_text().strip() == "SIM_RUNTIME=iOS 26.5"
+                    fields = dict(line.split("=", 1) for line in (folder / "env").read_text().splitlines())
+                    assert fields["SIM_RUNTIME"] == "iOS 26.5"
+                    for phase in ("PICK", "PICK_WAIT", "PROJECT"):
+                        assert int(fields[f"SIM_{phase}_S"]) >= 0
             assert (folder / "generated").exists() == (case not in ("invalid", "existing"))
+
+
+def check_ipa(build, bash, env):
+    # Older, hand-maintained workflows may copy only this step. They have
+    # neither BUILD_PROJECT nor the Python product resolver.
+    commands = r"""
+set -eu
+export RUNNER_TEMP="$PWD" GITHUB_WORKSPACE="$PWD" SCHEME=Demo CONFIGURATION=Release
+mkdir "Our Demo.xcodeproj" out
+products="build/Build/Products/Release-iphoneos"
+if [[ "$CASE" == multiple ]]; then
+  export BUILD_PROJECT="./Our Demo.xcodeproj"
+  mkdir -p "$products/Another.app" Another.xcodeproj
+fi
+xcodebuild() {
+  [[ "$1" == -project && "$2" == "./Our Demo.xcodeproj" ]] || return 24
+  mkdir -p "$products/Our Demo.app"
+}
+python3() {
+  [[ "$CASE" == multiple && "$2" == product && "$3" == Release &&
+     "$4" == iphoneos && "$5" == "./Our Demo.xcodeproj" ]] || return 25
+  echo "$products/Our Demo.app"
+}
+zip() {
+  [[ "$2" == "$GITHUB_WORKSPACE/out/Our Demo.ipa" && -d "Payload/Our Demo.app" ]] || return 26
+  : > "$2"
+}
+""" + step(build, "Package for iPhone")
+    for case in ("legacy", "multiple"):
+        with tempfile.TemporaryDirectory(prefix="ipa test ") as name:
+            result = subprocess.run([bash, "--noprofile", "--norc", "-c", commands],
+                                    cwd=name, env=dict(env, CASE=case), text=True, capture_output=True, timeout=15)
+            assert not result.returncode and (Path(name) / "out/Our Demo.ipa").is_file(), (case, result)
 
 
 def main():
@@ -182,13 +229,24 @@ def main():
     bash = shutil.which("bash")
     env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "TEMP", "TMP", "WINDIR") if k in os.environ}
     check_fast_selection(workflow, bash, env)
-    for case in ("small", "sequential", "stale", "overlap", "early-error", "denied", "missing", "install-error", "launch-error",
+    # A branch that moved between push and dispatch must stop before any tools run.
+    build = Path(sys.argv[1]).with_name("workflow.yml").read_text(encoding="utf-8")
+    check_ipa(build, bash, env)
+    for template, phase in [(workflow, "Look up the runner"), (build, "Generate Xcode project")]:
+        for request, ok in [("manual", True), ("sb-deadbeef", True), ("sb-abc-" + "a" * 40, True),
+                            ("sb-abc-" + "b" * 40, False)]:
+            check = step(template, phase).partition("\nfi\n")[0] + "\nfi\n"
+            result = subprocess.run([bash, "--noprofile", "--norc", "-euc", check],
+                                    env=dict(env, REQUEST=request, GITHUB_SHA="a" * 40),
+                                    text=True, capture_output=True, timeout=5)
+            assert (result.returncode == 0) == ok, (phase, request, result)
+            assert ok or "branch changed" in result.stdout
+    for case in ("small", "fast-small", "sequential", "stale", "overlap", "early-error", "denied", "missing", "install-error", "launch-error",
                  "gone", "gone-window", "gone-build", "gone-session"):
         commands = script
         if case == "gone-session":
             commands = STUBS + '\nCASE=gone\nMINUTES=5\n' + step(workflow, "Open session")
         if case == "gone-build":
-            build = Path(sys.argv[1]).with_name("workflow.yml").read_text(encoding="utf-8")
             commands = STUBS + '\nCASE=gone\nCONFIGURATION=Debug\n' + step(
                 build, "Install and launch").replace("/usr/libexec/PlistBuddy", "read_bundle")
         with tempfile.TemporaryDirectory(prefix="sim startup ") as name:
@@ -235,7 +293,7 @@ def main():
             assert result.returncode == int(lost), result
             assert ("error: Simulator on the Mac:" in result.stdout) == lost
     check_native_start(workflow, bash, env)
-    print("ok: 5 project preparation, 13 startup, 3 first picture and 2 shutdown scenarios")
+    print("ok: 5 project preparation, 2 IPA, 14 startup, 3 first picture and 2 shutdown scenarios")
 
 
 if __name__ == "__main__":

@@ -362,14 +362,15 @@ func bringForward() {
     usleep(150_000)
 }
 
-func mouse(_ type: CGEventType, _ at: CGPoint) {
+func mouse(_ type: CGEventType, _ at: CGPoint) -> Bool {
     guard let event = CGEvent(
         mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: .left
-    ) else { return }
+    ) else { return false }
     if type == .leftMouseDown || type == .leftMouseUp {
         event.setIntegerValueField(.mouseEventClickState, value: 1)
     }
     event.post(tap: .cghidEventTap)
+    return true
 }
 
 func key(_ code: CGKeyCode, _ flags: CGEventFlags) -> Bool {
@@ -473,13 +474,13 @@ func perform(_ line: String) -> Bool {
         let at = CGPoint(x: x, y: y)
         if verb == "down" {
             bringForward()
-            mouse(.mouseMoved, at)
+            guard mouse(.mouseMoved, at) else { return false }
             usleep(20_000)
-            mouse(.leftMouseDown, at)
+            return mouse(.leftMouseDown, at)
         } else if verb == "move" {
-            mouse(.leftMouseDragged, at)
+            return mouse(.leftMouseDragged, at)
         } else {
-            mouse(.leftMouseUp, at)
+            return mouse(.leftMouseUp, at)
         }
     case "key":
         guard let code = number(1), code >= 0, code < 128 else { return false }

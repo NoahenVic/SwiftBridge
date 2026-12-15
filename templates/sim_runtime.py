@@ -257,6 +257,58 @@ def finish_helper():
         print(f"Waited {waited} s for the window helper before boot.", flush=True)
 
 
+def scheme_product(apps, settings, previous=None):
+    """Resolve ambiguous bundles by target and verify the actual built plist."""
+    import plistlib
+    from xml.parsers.expat import ExpatError
+
+    try:
+        products = [t["buildSettings"] for t in json.loads(settings)]
+        products = [s for s in products if s.get("PRODUCT_TYPE") == "com.apple.product-type.application"]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise SimulatorError("Could not read the app target from Xcode's build settings.") from None
+    if len(products) > 1 and previous:
+        products = [s for s in products if s.get("PRODUCT_BUNDLE_IDENTIFIER") == previous]
+    if len(products) != 1:
+        raise SimulatorError("Check that the selected scheme builds exactly one iOS app.")
+    expected = products[0].get("PRODUCT_BUNDLE_IDENTIFIER")
+    name = products[0].get("WRAPPER_NAME")
+    matches = [app for app in apps if Path(app).name == name]
+    if len(matches) != 1 or not isinstance(expected, str) or not expected or not expected.isprintable():
+        raise SimulatorError("The app produced by the selected scheme is missing. Check its product name.")
+    try:
+        with (Path(matches[0]) / "Info.plist").open("rb") as file:
+            bundle = plistlib.load(file)["CFBundleIdentifier"]
+    except (OSError, ValueError, TypeError, KeyError, plistlib.InvalidFileException, ExpatError):
+        raise SimulatorError("Could not read the app's bundle identifier.") from None
+    if bundle != expected:
+        raise SimulatorError("The built app does not match the selected scheme's bundle identifier.")
+    return matches[0], bundle
+
+
+def product_path(configuration, sdk, project=None):
+    folder = Path("build/Build/Products") / f"{configuration}-{sdk}"
+    apps = [app for app in folder.glob("*.app") if app.is_dir()]
+    if not apps:
+        raise SimulatorError("the build produced no .app bundle")
+    if len(apps) == 1:
+        return apps[0]
+    if not project:
+        projects = sorted(Path(".").glob("*.xcodeproj"))
+        if not projects:
+            raise SimulatorError("no Xcode project found in the repository root")
+        project = str(projects[0])
+    target = "generic/platform=iOS" if sdk == "iphoneos" else "id=" + os.environ["SIM_UDID"]
+    query = ["xcodebuild", "-project", project, "-scheme", os.environ["SCHEME"],
+             "-configuration", configuration, "-destination", target,
+             "-derivedDataPath", "build", "-showBuildSettings", "-json"]
+    try:
+        settings = command(query, 120)
+    except SimulatorError:
+        raise SimulatorError("Xcode could not list the products of the selected scheme.") from None
+    return scheme_product(apps, settings)[0]
+
+
 def initial_product():
     """Read an unambiguous product while Python and the build files are warm."""
     import plistlib
@@ -393,13 +445,17 @@ def prepare_before_boot(udid):
 
 def preopen_window(helper, udid):
     """Request the window during installation. Check it after the app launches."""
-    if os.environ.get("SIM_BOOTED") != udid or (os.cpu_count() or 0) < 5:
+    fast = os.environ.get("SIM_FAST") == "true"
+    ready = (fast and os.environ.get("SIM_READY_UDID") == udid
+             and os.environ.get("SIM_DISPLAY_READY") == udid)
+    if not ready and (os.environ.get("SIM_BOOTED") != udid or (os.cpu_count() or 0) < 5):
         return
     began = time.monotonic()
     kind, launch = selected_host(udid)
-    if kind != "hub" and os.environ.get("SIM_FAST") != "true":
+    if kind != "hub" and not fast:
         return
-    prepare_display(helper)
+    if not ready:
+        prepare_display(helper)
     command(launch, 15)
     elapsed = round((time.monotonic() - began) * 1000)
     export(SIM_WINDOW_REQUESTED=udid, SIM_WINDOW_PREP_MS=str(elapsed))
@@ -547,6 +603,11 @@ def screenshot(helper, udid, folder):
 def main(action):
     if action == "pick":
         pick()
+    elif action == "product":
+        path = product_path(*sys.argv[2:])
+        if not path.as_posix().isprintable():
+            raise SimulatorError("invalid app product path")
+        print(path.as_posix())
     elif action == "boot":
         boot(os.environ["SIM_UDID"])
     elif action == "check-device":

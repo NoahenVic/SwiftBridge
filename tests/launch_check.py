@@ -47,7 +47,13 @@ def github(args):
         token = sys.stdin.read()
         assert len(token) == 64 and token not in " ".join(args)
         return
-    if call in ("secret delete", "run cancel"):
+    if call == "run cancel":
+        assert args[2] == label, "cancelled another run"
+        if label == "36":
+            sys.exit("cannot reach GitHub")
+        (base / f"cancel-{label}").touch()
+        return
+    if call == "secret delete":
         return
     if call == "workflow run":
         stream_options = [arg for arg in args if arg.startswith("low_bandwidth=")]
@@ -61,9 +67,25 @@ def github(args):
         if label == "reject":
             (base / "dispatching").touch()
             wait_for(base / "reject-now")
-            sys.exit("dispatch rejected by stand-in")
+            sys.exit("HTTP 422: dispatch rejected by stand-in")
         title = next(a.split("=", 1)[1] for a in args if a.startswith("request_id="))
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=base / "app", text=True).strip()
+        assert title.endswith("-" + head), title
         (base / label).write_text(title)
+        if label in ("34", "36"):
+            print(f"https://github.com/test/demo/actions/runs/{label}")
+        if label == "35":
+            sys.exit("connection reset after POST to workflow_dispatch")
+    elif args[0] == "api" and args[-1] == ".created_at":
+        print("2026-12-15T00:00:00Z")
+    elif args[0] == "api" and "/workflows/swiftbridge-sim.yml/runs?" in args[1]:
+        if label == "reject":
+            print(json.dumps(dict(workflow_runs=[])))
+            return
+        title = (base / label).read_text()
+        print(json.dumps(dict(workflow_runs=[
+            dict(id=555, display_title=f"session [{title}a]", event="workflow_dispatch"),
+            dict(id=int(label), display_title=f"session [{title}]", event="workflow_dispatch")])))
     elif call == "run list":
         print(json.dumps([dict(displayTitle=(base / label).read_text(),
                                number=2 if label == "43" else 1, databaseId=int(label),
@@ -190,6 +212,14 @@ def check(base, sb, upgrades=False):
     shim = bin_dir / ("gh.exe" if os.name == "nt" else "gh")
     subprocess.run(["rustc", "-o", str(shim), "-"], check=True, text=True, input="""
         fn main() {
+            if std::env::current_exe().unwrap().file_stem().unwrap() == "git" {
+                let mut git = std::process::Command::new(std::env::var_os("MOCK_GIT").unwrap());
+                if std::env::args_os().any(|arg| arg == "push") {
+                    git.args(["-c", "url..git/destination.git.insteadOf=https://github.com/test/demo.git"]);
+                }
+                let code = git.args(std::env::args_os().skip(1)).status().unwrap().code();
+                std::process::exit(code.unwrap_or(1));
+            }
             let code = std::process::Command::new(std::env::var_os("MOCK_PYTHON").unwrap())
                 .arg(std::env::var_os("MOCK_SCRIPT").unwrap()).arg("--mock")
                 .args(std::env::args_os().skip(1)).status().unwrap().code();
@@ -201,7 +231,7 @@ def check(base, sb, upgrades=False):
     (app / "swiftbridge.toml").write_text("[app]\nname = 'Demo'\n")
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("GIT_", "GH_", "GITHUB_"))}
-    env.update(MOCK_PYTHON=sys.executable, MOCK_SCRIPT=str(Path(__file__).resolve()),
+    env.update(MOCK_PYTHON=sys.executable, MOCK_SCRIPT=str(Path(__file__).resolve()), MOCK_GIT=shutil.which("git"),
                MOCK_HOME=str(base), SWIFTBRIDGE_HOME=str(base / "settings"),
                GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, NO_COLOR="1")
@@ -209,6 +239,10 @@ def check(base, sb, upgrades=False):
     assert Path(shutil.which("gh", path=env["PATH"])).samefile(shim)
     if upgrades:
         return check_upgrades(base, sb, env)
+
+    # Keep both URLs identical during validation. Redirect only the actual
+    # transport to the bare test repo and forbid all network protocols.
+    shutil.copy2(shim, bin_dir / ("git.exe" if os.name == "nt" else "git"))
 
     def git(*args):
         subprocess.run(["git", *args], cwd=app, env=env, check=True)
@@ -218,7 +252,6 @@ def check(base, sb, upgrades=False):
     git("config", "user.email", "test@example.invalid")
     git("init", "-q", "--bare", ".git/destination.git")
     git("remote", "add", "origin", "https://github.com/test/demo.git")
-    git("remote", "set-url", "--push", "origin", ".git/destination.git")
 
     def start(label, *args):
         return subprocess.Popen([sb, "sim", *args], cwd=app, env=dict(env, MOCK_RUN=label),
@@ -229,6 +262,10 @@ def check(base, sb, upgrades=False):
         output = process.communicate(timeout=40)[0]
         assert (process.returncode == 0) == success and expected in output, output
 
+    git("remote", "set-url", "--push", "origin", "https://github.com/other/demo.git")
+    finish(start("mismatch", "--no-open"), "same GitHub repository")
+    assert not (app / ".git/index").exists(), "mismatched push target staged files"
+    git("config", "--unset", "remote.origin.pushurl")
     first = start("reject", "--no-open")
     wait_for(base / "dispatching", first)
     finish(start("reopen", "--resume"), "already starting", True)
@@ -278,6 +315,16 @@ def check(base, sb, upgrades=False):
     assert [line for line in after if line.endswith("secret delete")] == ["32 secret delete", "33 secret delete"], after
     config.write_bytes(original)
     print("Fast start used one job and preserved the default runner and device.")
+
+    for label, notice in [("34", "simulated cancellation"), ("35", "connection reset after POST"),
+                          ("36", "Could not confirm cancellation")]:
+        (base / f"finish-{label}").touch()
+        finish(start(label, "--no-open"), notice)
+        own = [line for line in (base / "calls").read_text().splitlines() if line.startswith(label + " ")]
+        assert own.count(label + " workflow run") == 1 and label + " run list" not in own, own
+        assert own.count(label + " run cancel") == own.count(label + " secret delete") == 1, own
+        assert (base / f"cancel-{label}").exists() == (label != "36"), own
+    print("Direct run URLs, a lost dispatch reply and unconfirmed cancellation passed.")
 
     workflow = Path(__file__).resolve().parents[1] / "templates/workflow.yml"
     shutil.copyfile(workflow, app / ".github/workflows/swiftbridge.yml")

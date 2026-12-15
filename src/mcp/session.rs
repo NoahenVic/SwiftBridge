@@ -343,7 +343,7 @@ impl Session {
                     indented(&lines[from..])
                 )
             }
-            Phase::Ended => "The session has ended and the Mac has been released.".to_string(),
+            Phase::Ended => "The local session has ended.".to_string(),
         }
     }
 
@@ -418,26 +418,33 @@ impl Session {
         // The command ends the session cleanly when its viewer asks it to.
         if let Some(screen) = self.screen.get() {
             let _ = screen.post("stop", b"{}");
-            if self.job.wait(STOP_LIMIT).is_some() {
-                return "The session has ended and the Mac has been released.".to_string();
+            if let Some(ok) = self.job.wait(STOP_LIMIT) {
+                return if ok {
+                    "The local session ended and the stop request was accepted.".to_string()
+                } else {
+                    self.describe()
+                };
             }
         }
         // Still starting, or not answering: it is stopped from here.
         self.job.kill();
         let _ = self.job.wait(Duration::from_secs(5));
-        self.clean_up();
-        "The session was stopped and its run on GitHub cancelled.".to_string()
+        match self.clean_up() {
+            Ok(()) => "The local session stopped. Any identified GitHub run was already finished or cancellation was requested.".to_string(),
+            Err(error) => format!("The local session stopped. {error}"),
+        }
     }
 
     /// Does what `swiftbridge sim` does when it ends: cancels the run and
     /// removes the session's secret from the repository.
-    fn clean_up(&self) {
+    fn clean_up(&self) -> Result<()> {
         // A retry can have a different run ID. Cancel the last one shown.
         if let Some((slug, id)) = self
             .job
             .lines()
             .iter()
             .rev()
+            .filter(|line| line.contains("Session") && line.contains(" started  "))
             .find_map(|line| build::run_in(line))
         {
             return sim::release(&self.dir, &slug, Some(&id), self.job.pid);
@@ -449,8 +456,10 @@ impl Session {
             .filter(|out| out.ok)
             .and_then(|out| build::parse_slug(&out.stdout))
         {
-            sim::release(&self.dir, &slug, None, self.job.pid);
+            sim::release(&self.dir, &slug, None, self.job.pid)?;
+            bail!("No run ID was printed. Check https://github.com/{slug}/actions if startup was interrupted.");
         }
+        bail!("Could not verify the GitHub run status.")
     }
 }
 

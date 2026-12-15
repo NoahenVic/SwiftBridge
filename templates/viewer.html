@@ -494,6 +494,9 @@
     }
     if (Number.isFinite(mac.helper_s)) lines.push("Window helper build " + mac.helper_s + " s (background)");
     if (Number.isFinite(mac.helper_wait_s)) lines.push("Wait for helper before boot " + mac.helper_wait_s + " s");
+    if (Number.isFinite(mac.pick_s)) lines.push("Device selection " + mac.pick_s + " s (background)");
+    if (Number.isFinite(mac.project_s)) lines.push("Project generation " + mac.project_s + " s");
+    if (Number.isFinite(mac.pick_wait_s)) lines.push("Remaining wait for device " + mac.pick_wait_s + " s");
     if (Number.isFinite(mac.tunnel_s)) lines.push("Tunnel tool setup " + mac.tunnel_s + " s (background)");
     if (Number.isFinite(mac.compile_ms)) lines.push("Compilation " + mac.compile_ms + " ms");
     if (Number.isFinite(mac.display_prep_ms)) lines.push("Display setup before boot " + mac.display_prep_ms + " ms");
@@ -878,6 +881,7 @@
   let pingAt = null;
   let sentAt = 0;
   function resetInput() {
+    if (press) window.swiftBridgeBenchmark?.cancel();
     press = pendingMove = finger = null;
     wheel = 0;
     clearTimeout(wheelTimer);
@@ -905,6 +909,9 @@
       if (data === "pong") {
         if (pingAt !== null) inputTrip = Math.round(lastContact - pingAt);
         pingAt = null;
+      } else if (/^touch \d+ (ok|refused)$/.test(data)) {
+        const [, id, result] = data.split(" ");
+        window.swiftBridgeBenchmark?.ack(Number(id), result === "ok");
       } else if (pendingInput === socket) finishInput(data === "typed");
     };
     function stop() {
@@ -983,6 +990,19 @@
 
   let press = null;
   let pendingMove = null;
+  function liftAt(pos, id) {
+    // Only instrument measured taps when the agent advertises support.
+    // Never replay an unacknowledged gesture on a second connection.
+    const sent = sendLive("u " + pos + (id && info?.touch_ack ? " " + id : ""));
+    if (id) {
+      if (sent) window.swiftBridgeBenchmark?.sent(id, "socket");
+      else window.swiftBridgeBenchmark?.cancel();
+    }
+    return sent;
+  }
+  function isTap(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y) < (windowMode ? 0.01 : 8);
+  }
   function flushMove() {
     if (pendingMove && canAct()) sendLive("m " + places(pendingMove.x) + " " + places(pendingMove.y));
     pendingMove = null;
@@ -993,18 +1013,19 @@
     liftFinger();
     keyboard.focus({ preventScroll: true });
     if (!flushTyped()) return;
-    window.swiftBridgeBenchmark?.click();
+    const id = window.swiftBridgeBenchmark?.click();
     surface.setPointerCapture(event.pointerId);
     const at = point(event);
     showTouch(spot(event));
     // With live input the touch goes down now and follows the mouse.
     const deferred = mustWaitForInput();
     const sent = windowMode && !deferred && sendLive("d " + places(at.x) + " " + places(at.y));
-    press = { at, time: performance.now(), live: sent, pointer: event.pointerId, deferred };
+    press = { at, time: performance.now(), live: sent, pointer: event.pointerId, deferred, id, moved: false };
   });
   surface.addEventListener("pointermove", (event) => {
     if (!press || press.pointer !== event.pointerId) return;
     showTouch(spot(event));
+    if (press.id && !isTap(press.at, point(event))) press.moved = true;
     if (!press.live) return;
     const first = pendingMove === null;
     pendingMove = point(event);
@@ -1017,15 +1038,17 @@
     const to = point(event);
     const seconds = (performance.now() - press.time) / 1000;
     const wasLive = press.live;
+    const small = isTap(from, to);
+    const id = press.id;
+    if (id) window.swiftBridgeBenchmark?.release(id, small && !press.moved);
     press = null;
     if (wasLive) {
       flushMove();
-      sendLive("u " + places(to.x) + " " + places(to.y));
+      liftAt(places(to.x) + " " + places(to.y), id);
       return;
     }
-    const small = windowMode ? 0.01 : 8;
-    if (Math.hypot(to.x - from.x, to.y - from.y) < small) {
-      queueAction("tap", from);
+    if (small) {
+      queueAction("tap", from, id);
     } else {
       queueAction("swipe", {
         x1: from.x, y1: from.y, x2: to.x, y2: to.y,
@@ -1110,8 +1133,8 @@
   function mustWaitForInput() {
     return !!pendingInput && (pendingInput !== live || inputQueue.length > 0);
   }
-  function queueAction(path, body) {
-    inputQueue.push({ path, body });
+  function queueAction(path, body, id) {
+    inputQueue.push({ path, body, id });
     drainInput();
   }
   function finishInput(ok) {
@@ -1135,7 +1158,7 @@
   }
   function drainInput() {
     while (canAct() && !pendingInput && inputQueue.length) {
-      const { text, key, path, body } = inputQueue.shift();
+      const { text, key, path, body, id } = inputQueue.shift();
       if (key) {
         if (!sendLive(key)) return finishInput(false);
         continue;
@@ -1143,7 +1166,7 @@
       if (path && document.hidden) return finishInput(false);
       if (path === "tap" && live && live.readyState === WebSocket.OPEN) {
         const pos = places(body.x) + " " + places(body.y);
-        if (!sendLive("d " + pos) || !sendLive("u " + pos)) return finishInput(false);
+        if (!sendLive("d " + pos) || !liftAt(pos, id)) return finishInput(false);
         continue;
       }
       if (path === "home" && sendLive("h")) continue;
@@ -1153,6 +1176,10 @@
       } else {
         if (path === "swipe" || !path) pictureActivity();
         const request = path ? post(path, body) : post("type", { text });
+        if (id) {
+          window.swiftBridgeBenchmark?.sent(id, "http");
+          request.then(ok => window.swiftBridgeBenchmark?.ack(id, ok));
+        }
         pendingInput = request;
         request.then(ok => { if (pendingInput === request) finishInput(ok); });
       }

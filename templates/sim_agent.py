@@ -101,6 +101,7 @@ STARTUP = {
     "parallel": bool(SIM_UDID and os.environ.get("SIM_BOOTED") == SIM_UDID),
 }
 for key in ("compile_ms", "boot_ms", "helper_s", "helper_wait_s", "tunnel_s",
+            "pick_s", "project_s", "pick_wait_s",
             "product_s", "boot_check_s", "device_check_ms", "install_cmd_s",
             "launch_cmd_s", "display_prep_ms", "window_prep_ms", "window_wait_s", "app_script_s"):
     value = os.environ.get("SIM_" + key.upper(), "")
@@ -974,6 +975,10 @@ class Window:
         right, bottom = min(x + width, across), min(y + height, down)
         if right - left < 64 or bottom - top < 64:
             raise RuntimeError("the Simulator's window is off the screen")
+        # Native JPEG and ScreenCaptureKit both capture by window ID.
+        # Use the same coordinates before and after the first video header.
+        if self.native:
+            return number, x, y, width, height
         return number, left, top, (right - left) // 2 * 2, (bottom - top) // 2 * 2
 
     def look(self):
@@ -1465,7 +1470,7 @@ class Window:
                     if self.touch:
                         self.lift(self.touch[0])
                 elif not self.touch or self.touch[0] is not owner:
-                    return
+                    return False
                 self.touch = None if verb == "u" else (owner, x, y)
                 self.mouse(name, x, y)
         elif verb == "t":
@@ -1974,36 +1979,23 @@ class Rebuild:
                                       "Debug-iphonesimulator", "*.app"))
         if not apps:
             raise BuildFailed(["the build produced no .app bundle"])
-        expected = None
         if len(apps) > 1:
             query = ["xcodebuild", "-project", project, "-scheme", SCHEME, "-configuration", "Debug",
                      "-destination", f"id={SIM_UDID}", "-derivedDataPath", "build", "-showBuildSettings", "-json"]
             try:
-                targets = json.loads(self.step("Choosing the app", query, 120))
-                products = [target["buildSettings"] for target in targets]
-                products = [s for s in products if s.get("PRODUCT_TYPE") == "com.apple.product-type.application"]
+                settings = self.step("Choosing the app", query, 120)
+                return sim_runtime.scheme_product(apps, settings, APP.bundle)
             except BuildFailed as failure:
                 # Keep the timeout diagnostic, but never forward a dump
                 # of the project's build settings to the viewer.
                 if failure.mac:
                     raise
                 raise BuildFailed(["Xcode could not list the products of the selected scheme."]) from None
-            except (ValueError, TypeError, KeyError, AttributeError):
-                raise BuildFailed(["Could not read the app target from Xcode's build settings."]) from None
-            if len(products) > 1 and APP.bundle:
-                products = [s for s in products if s.get("PRODUCT_BUNDLE_IDENTIFIER") == APP.bundle]
-            if len(products) != 1:
-                raise BuildFailed(["Several apps were found. Check that the selected scheme builds one iOS app."])
-            expected = products[0].get("PRODUCT_BUNDLE_IDENTIFIER")
-            name = products[0].get("WRAPPER_NAME")
-            apps = [app for app in apps if os.path.basename(app) == name]
-            if not apps or not expected:
-                raise BuildFailed(["The app produced by the selected scheme is missing. Check its product name."])
+            except sim_runtime.SimulatorError as error:
+                raise BuildFailed([str(error)]) from None
         app = apps[0]
         with open(os.path.join(app, "Info.plist"), "rb") as file:
             bundle = plistlib.load(file)["CFBundleIdentifier"]
-        if expected is not None and bundle != expected:
-            raise BuildFailed(["The built app does not match the selected scheme's bundle identifier."])
         return app, bundle
 
     def compile(self, project):
@@ -2352,6 +2344,7 @@ class Handler(BaseHTTPRequestHandler):
                     "video_frames": VIDEO.number,
                     "video_us": VIDEO.latest_us,
                     "input_ping": DEVICE.mode == "window",
+                    "touch_ack": DEVICE.mode == "window",
                     "pictures_per_second": PICTURES.per_second(),
                     "video_frames_per_second": ENCODED.per_second(),
                     "capture": DEVICE.capture,
@@ -2471,6 +2464,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         owner = object()
         self.connection.settimeout(40)
+        pressed = False
         try:
             for message in read_websocket(self.rfile):
                 if DEVICE_LOST.is_set():
@@ -2481,13 +2475,21 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 accepted = True
                 try:
-                    DEVICE.live(message, owner)
+                    accepted = DEVICE.live(message, owner) is not False
                 except Exception:
                     # Exceptions from decoders or subprocesses can include text.
                     accepted = False
                     log("input refused")
                 if message.startswith("t "):
                     self.wfile.write(websocket_frame(1, b"typed" if accepted else b"refused"))
+                elif message.startswith("d "):
+                    pressed = accepted
+                elif message.startswith("u "):
+                    parts = message.split(" ")
+                    if len(parts) == 4 and re.fullmatch(r"[0-9]{1,9}", parts[3]):
+                        status = "ok" if pressed and accepted else "refused"
+                        self.wfile.write(websocket_frame(1, f"touch {parts[3]} {status}".encode()))
+                    pressed = False
         except OSError:
             pass
         finally:

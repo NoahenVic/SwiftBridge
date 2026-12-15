@@ -11,7 +11,7 @@ window.swiftBridgeBenchmark = (() => {
   const network = navigator.connection;
   const report = {
     network: { type: network?.effectiveType, estimated_downlink_mbps: network?.downlink },
-    startup: {}, responses: [], reloads: [], interruptions: [], video: [],
+    startup: {}, inputs: [], responses: [], reloads: [], interruptions: [], video: [],
     frames: { received: 0, decoded: 0, painted: 0, missed_before_browser: 0,
       decoded_history: 0, replaced_before_paint: 0 },
   };
@@ -19,6 +19,17 @@ window.swiftBridgeBenchmark = (() => {
   let source = null, stream = 0, sequence = 0, highest = 0, lastSample = 0, lastCounts = { ...frames };
   let lastView = null, touch = null, outage = null, build = null;
   let lastPress = 0;
+  let nextInput = 0;
+  const responseLimit = 30000;
+  function finishTouch(outcome) {
+    if (!touch) return;
+    touch.input.outcome = outcome;
+    touch.input.elapsed_ms = clock() - touch.at;
+    touch = null;
+  }
+  function expireTouch() {
+    if (touch && clock() - touch.at > responseLimit) finishTouch("timeout");
+  }
   let bytes = 0, lastBytes = 0, peakQueue = 0;
   const changes = [];
   const trace = new Map(), pending = new Set();
@@ -122,11 +133,11 @@ window.swiftBridgeBenchmark = (() => {
   }
 
   function paint(canvas, stamp, stillFormat = "jpeg") {
-    // Measure a tap on the initial JPEG even if its answer is the first
-    // video frame. JPEGs have no encoder timestamp or video frame number.
+    // Sample whichever image is displayed, including JPEG fallback after
+    // video. Only actual video contributes to decoder and frame statistics.
     const video = Number.isFinite(stamp);
     if (video) frames.painted++;
-    else if (frames.painted || report.startup.command_to_response_ms !== undefined) return;
+    expireTouch();
     const now = clock(), at = Date.now();
     const current = view(canvas);
     if (!current) return;
@@ -135,17 +146,22 @@ window.swiftBridgeBenchmark = (() => {
       outage.after_reconnection_ms = now - outage.connected_ms;
       outage = null;
     }
-    if (lastView?.pose === current.pose && lastView.color === current.color) return;
+    // A JPEG and the first video packet can show the same image. Remember
+    // the transport of the last painted frame even when nothing moved.
+    const unchanged = lastView?.pose === current.pose && lastView.color === current.color;
+    lastView = { ...current, stream, video };
+    if (unchanged) return;
     const format = video ? "h264" : stillFormat;
     changes.push({ ...current, at, stamp, lastPress, format });
     if (changes.length === 1 && info?.startup) recordFirstApp(info.startup);
     if (changes.length > 200) changes.splice(1, 1);
     checkBuild();
-    if (touch && now - touch.at <= 15000) {
+    if (touch?.input.released_ms !== undefined && touch.input.sent_ms !== undefined) {
       const rotation = touch.pose !== current.pose;
       const elapsed = now - touch.at;
       const same = video && touch.video && touch.stream === stream;
-      const action = { at_ms: touch.at, kind: rotation ? "rotation" : "tap",
+      const action = { at_ms: touch.at, input_id: touch.input.id,
+        kind: rotation ? "rotation" : current.color === "blue" ? "drag" : "tap",
         from: rotation ? touch.pose : touch.color, to: rotation ? current.pose : current.color,
         click_to_paint_ms: elapsed, same_socket: same, pass: rotation ? elapsed <= 500 && same : elapsed < 200 };
       const times = trace.get(stamp);
@@ -159,7 +175,9 @@ window.swiftBridgeBenchmark = (() => {
         details.finally(() => pending.delete(details));
       }
       report.responses.push(action);
-      if (!rotation && report.startup.command_to_response_ms === undefined) {
+      if (action.kind === "drag") action.pass = false;
+      if (!rotation && touch.input.id === 1 && touch.color === "red" && current.color === "green"
+          && touch.input.accepted !== false && report.startup.command_to_response_ms === undefined) {
         const times = info?.startup;
         if (times && at >= times.started_at_ms) {
           report.startup.command_to_response_ms = at - times.started_at_ms;
@@ -168,12 +186,13 @@ window.swiftBridgeBenchmark = (() => {
           if (at >= times.assigned_at_ms) report.startup.assignment_to_response_ms = at - times.assigned_at_ms;
         }
       }
+      finishTouch(action.kind === "drag" ? "unexpected_color" : "visible");
     }
-    lastView = current;
-    touch = null;
+    finishTouch("changed_before_release");
   }
 
   function tick(active, inputTrip, current) {
+    expireTouch();
     if (current) session(current);
     const now = clock(), elapsed = now - lastSample;
     if (elapsed < 100) return;
@@ -190,6 +209,7 @@ window.swiftBridgeBenchmark = (() => {
   }
 
   function snapshot() {
+    expireTouch();
     const active = report.video.filter(sample => sample.active);
     const duration = active.reduce((sum, item) => sum + item.duration_ms, 0);
     const drawn = active.reduce((sum, item) => sum + item.painted, 0);
@@ -235,18 +255,45 @@ window.swiftBridgeBenchmark = (() => {
     history() { frames.decoded_history++; },
     replaced() { frames.replaced_before_paint++; },
     pause() {
-      touch = null;
+      finishTouch("paused");
       // Frames never requested while deliberately paused aren't losses.
       sequence = highest = 0;
     },
     click() {
+      finishTouch("superseded");
       lastPress = Date.now();
-      touch = lastView && { ...lastView, stream, video: frames.painted > 0, at: clock() };
+      const input = { id: ++nextInput, at_ms: clock(), outcome: lastView ? "pressed" : "unrecognized" };
+      report.inputs.push(input);
+      if (report.inputs.length > 200) report.inputs.splice(1, 1);
+      touch = lastView && { ...lastView, at: input.at_ms, input };
+      return input.id;
     },
-    cancel() { touch = null; },
+    release(id, small) {
+      if (!touch || touch.input.id !== id) return;
+      if (!small) return finishTouch("drag");
+      touch.input.released_ms = clock();
+      touch.input.outcome = "queued";
+    },
+    sent(id, via) {
+      if (!touch || touch.input.id !== id) return;
+      Object.assign(touch.input, { via, sent_ms: clock(), outcome: "waiting_for_picture" });
+    },
+    ack(id, accepted) {
+      const input = report.inputs.find(item => item.id === id);
+      if (!input) return;
+      Object.assign(input, { accepted, ack_ms: clock() });
+      if (accepted) return;
+      if (touch?.input.id === id) finishTouch("refused");
+      if (id === 1 && report.startup.command_to_response_ms !== undefined) {
+        input.outcome = "refused";
+        for (const key of ["command_to_response_ms", "assignment_to_response_ms", "under_90s",
+                            "first_response_format"]) delete report.startup[key];
+      }
+    },
+    cancel() { finishTouch("cancelled"); },
     connection(lost) {
       if (lost) {
-        touch = null;
+        finishTouch("disconnected");
         outage = { lost_ms: clock() };
         report.interruptions.push(outage);
       } else if (outage) outage.connected_ms = clock();

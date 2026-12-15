@@ -37,7 +37,8 @@ device and connection information. It excludes images, text input, pointer
 coordinates and session addresses. Ordinary sessions skip the pixel check.
 
 1. **Startup.** Tap the center once as soon as the demo appears. Check
-   that red turns green. Record `command_to_response_ms` and
+   that red turns green. A press without a release, a drag or a blue
+   result cannot pass the startup test. Record `command_to_response_ms` and
    `assignment_to_response_ms`. The first includes repository setup and
    your reaction time. The second uses GitHub's clock with whole-second
    precision. Compare cold and cached runs on the same device, Xcode
@@ -99,13 +100,27 @@ requests one macos-26 job with an iPhone 17 Pro on iOS 26.5. The app must
 build with Xcode 26. The report marks this profile with `startup.fast`.
 Use the same first tap and the same 90-second target as for a regular
 session. Record the job duration including cleanup separately to compare
-Mac usage. A hosted measurement is still needed to evaluate this profile.
+Mac usage. On 15 December 2026 the earlier Fast implementation at
+`cf92ef6` displayed the first JPEG in 375.2 seconds on a three-core
+Mac with Xcode 26.6. The tap was unconfirmed. Boot took 109.9 seconds,
+installation 78 seconds and launch 8 seconds. These are historical
+measurements. The revised scheduling still needs a hosted measurement.
 
-Device selection overlaps project generation. On Macs with at least five
-cores, simulator boot can overlap compilation and Simulator.app can start
-during installation. Use `runner.parallel` and `runner.window_prep_ms` to
-check what actually overlapped. Compare only like devices and toolchains.
-Switching from the default Xcode 27 image changes both.
+Device selection now starts before the cache restores. Compare
+`runner.pick_s` with `runner.project_s` and the remaining wait in
+`runner.pick_wait_s`. Only the remaining wait is added to generation time.
+`runner.parallel` describes boot alongside compilation on five or more
+cores. `runner.window_prep_ms` covers the early window request, which
+can also occur during installation on a small Fast Mac after successful
+display preparation. The workflow still checks the window after launch.
+
+The `inputs` array tracks press, release, send and acknowledgement times
+relative to the viewer. `via` distinguishes the socket from HTTP.
+`accepted` indicates that the input handler accepted the gesture. The
+separate visible color transition remains essential. Older agents may
+omit acknowledgement information. The viewer records a timeout after
+30 seconds and samples visible still frames even after video fallback.
+No coordinates, text, session addresses or keys are saved.
 
 ## Proposed Xcode 27.3 compatibility check
 

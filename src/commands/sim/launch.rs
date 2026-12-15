@@ -3,8 +3,9 @@
 //! released, so --fresh can replace a queued run. A late cleanup or retry
 //! must still check which CLI last stored the secret.
 
-use super::{proc, ui, SECRET};
-use anyhow::{Context, Result};
+use super::{build, proc, ui, SECRET, WORKFLOW};
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
@@ -20,7 +21,8 @@ fn path(home: &Path, dir: &Path, slug: &str) -> Option<PathBuf> {
 }
 
 pub(super) struct Launch {
-    // The file holds only a process ID. Keep the same file across launches
+    // The file holds a process ID and, only during dispatch, a request ID.
+    // It never holds the secret. Keep the same file across launches
     // so two processes cannot hold locks on different copies of it.
     file: Option<File>,
 }
@@ -58,6 +60,13 @@ impl Launch {
     /// Send only through stdin. Keep the previous owner's record intact
     /// when GitHub refuses the replacement.
     pub(super) fn store(&mut self, slug: &str, token: &str) -> Result<()> {
+        // A killed CLI may never have seen the run URL. The repository lock
+        // means no other dispatch from these settings can still be in flight.
+        if let Some(request) = self.request()? {
+            if let Err(error) = cancel_request(slug, &request) {
+                ui::warn(error);
+            }
+        }
         let out = proc::exec_with_input("gh", &["secret", "set", SECRET, "--repo", slug], token)?;
         if !out.ok {
             return Err(ui::hinted(
@@ -81,6 +90,36 @@ impl Launch {
         Ok(())
     }
 
+    pub(super) fn track(&mut self, request: &str) -> Result<()> {
+        if let Some(file) = &mut self.file {
+            file.seek(std::io::SeekFrom::Start(4))?;
+            file.write_all(request.as_bytes())?;
+            file.set_len(4 + request.len() as u64)?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    fn request(&mut self) -> Result<Option<String>> {
+        let Some(file) = &mut self.file else {
+            return Ok(None);
+        };
+        file.seek(std::io::SeekFrom::Start(4))?;
+        let mut id = String::new();
+        file.take(96).read_to_string(&mut id)?;
+        Ok(id
+            .strip_prefix("sb-")
+            .is_some_and(|s| {
+                let (nonce, commit) = s.split_once('-').unwrap_or((s, ""));
+                !nonce.is_empty()
+                    && nonce.len() <= 16
+                    && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                    && matches!(commit.len(), 0 | 40 | 64)
+                    && commit.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .then_some(id))
+    }
+
     pub(super) fn belongs_to(&mut self, pid: u32) -> bool {
         let Some(file) = &mut self.file else {
             return true;
@@ -95,7 +134,20 @@ impl Launch {
     pub(super) fn remove(&mut self, slug: &str) {
         if delete_secret(slug) {
             self.clear();
+        } else {
+            ui::warn(secret_warning(slug));
         }
+    }
+
+    pub(super) fn abandon(&mut self, slug: &str, request: &str) -> Result<()> {
+        let result = cancel_request(slug, request);
+        if result.is_ok() {
+            self.remove(slug);
+        } else if !delete_secret(slug) {
+            ui::warn(secret_warning(slug));
+        }
+        // On an outage, leave the ID in place for recovery at the next start.
+        result
     }
 
     fn clear(&mut self) {
@@ -110,22 +162,99 @@ pub(super) fn delete_secret(slug: &str) -> bool {
     proc::exec("gh", &["secret", "delete", SECRET, "--repo", slug], None).is_ok_and(|out| out.ok)
 }
 
+pub(super) fn secret_warning(slug: &str) -> String {
+    format!("Could not confirm removal of {SECRET}. Check https://github.com/{slug}/settings/secrets/actions")
+}
+
+fn cancel(slug: &str, id: &str) -> Result<()> {
+    if proc::exec("gh", &["run", "cancel", id, "--repo", slug], None).is_ok_and(|out| out.ok) {
+        return Ok(());
+    }
+    // A job that has already finished rejects cancellation.
+    let path = format!("repos/{slug}/actions/runs/{id}");
+    if proc::exec("gh", &["api", &path, "--jq", ".status"], None)
+        .is_ok_and(|out| out.ok && out.stdout == "completed")
+    {
+        return Ok(());
+    }
+    bail!("Could not confirm cancellation. Check https://github.com/{slug}/actions/runs/{id}")
+}
+
+fn matching_run(data: &Value, request: &str) -> Option<(u64, bool)> {
+    let mut matched = data["workflow_runs"].as_array()?.iter().filter(|run| {
+        run["event"] == "workflow_dispatch"
+            && run["display_title"]
+                .as_str()
+                .is_some_and(|s| build::matches_request(s, request))
+    });
+    let run = matched.next()?;
+    let id = run["id"].as_u64()?;
+    (id != 0 && matched.next().is_none()).then_some((id, run["status"] == "completed"))
+}
+
+/// This also works if gh's list view is stale or a POST reply was lost.
+/// Never pick a run by age or by branch, and never redispatch on a lost reply.
+pub(super) fn cancel_request(slug: &str, request: &str) -> Result<()> {
+    let path = format!(
+        "repos/{slug}/actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&per_page=100"
+    );
+    for delay in [0, 1, 2] {
+        std::thread::sleep(std::time::Duration::from_secs(delay));
+        let Some((id, completed)) = proc::exec("gh", &["api", &path], None)
+            .ok()
+            .filter(|out| out.ok)
+            .and_then(|out| serde_json::from_str::<Value>(&out.stdout).ok())
+            .and_then(|data| matching_run(&data, request))
+        else {
+            continue;
+        };
+        return if completed {
+            Ok(())
+        } else {
+            cancel(slug, &id.to_string())
+        };
+    }
+    bail!("Run status unknown. Check request {request} at https://github.com/{slug}/actions/workflows/{WORKFLOW}")
+}
+
 /// Cancellation always targets a specific run, even if --fresh has since
 /// replaced its secret. Only the current owner may delete that secret.
-pub(crate) fn release(dir: &Path, slug: &str, cancel: Option<&str>, pid: u32) {
-    if let Some(id) = cancel {
-        let _ = proc::exec("gh", &["run", "cancel", id, "--repo", slug], None);
-    }
-    if let Ok(mut launch) = Launch::acquire(dir, slug) {
-        if launch.belongs_to(pid) {
-            launch.remove(slug);
+pub(crate) fn release(dir: &Path, slug: &str, run: Option<&str>, pid: u32) -> Result<()> {
+    let result = run.map_or(Ok(()), |id| cancel(slug, id));
+    let mut launch = Launch::acquire(dir, slug)?;
+    if launch.belongs_to(pid) {
+        if run.is_none() {
+            if let Some(request) = launch.request()? {
+                return launch.abandon(slug, &request);
+            }
         }
+        if !delete_secret(slug) {
+            result?;
+            bail!("{}", secret_warning(slug));
+        }
+        launch.clear();
     }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_never_cancels_the_latest_or_a_similar_request() {
+        let mut data = serde_json::json!({"workflow_runs": [
+            {"event":"workflow_dispatch","display_title":"session [sb-1234]","id":9},
+            {"event":"push","display_title":"session [sb-123]","id":8},
+            {"event":"workflow_dispatch","display_title":"session [sb-123]","id":7}
+        ]});
+        assert_eq!(matching_run(&data, "sb-123"), Some((7, false)));
+        assert_eq!(matching_run(&data, "sb-12"), None);
+        data["workflow_runs"][2]["status"] = "completed".into();
+        assert_eq!(matching_run(&data, "sb-123"), Some((7, true)));
+        data["workflow_runs"][0]["display_title"] = "session [sb-123]".into();
+        assert_eq!(matching_run(&data, "sb-123"), None);
+    }
 
     #[test]
     fn checkouts_share_a_launch_lock_and_only_the_latest_owner_can_clean_up_or_retry() {
@@ -145,11 +274,15 @@ mod tests {
         let mut first = lock().unwrap();
         assert!(!first.belongs_to(1));
         first.claim(1).unwrap();
+        let id = build::new_request_id(&"a".repeat(40));
+        first.track(&id).unwrap();
         assert!(lock().is_err());
         drop(first);
         let mut next = lock().unwrap();
         assert!(next.belongs_to(1));
+        assert_eq!(next.request().unwrap().as_ref(), Some(&id));
         next.claim(2).unwrap();
+        assert!(next.request().unwrap().is_none());
         drop(next);
         let mut late = lock().unwrap();
         assert!(!late.belongs_to(1));

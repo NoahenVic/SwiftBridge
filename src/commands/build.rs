@@ -31,6 +31,7 @@ pub(super) const RUNTIME: &str = include_str!("../../templates/sim_runtime.py");
 // Only upgrade exact copies of generated workflows, normalized to LF.
 // The older templates also matched simulator names case-sensitively.
 const PREVIOUS_WORKFLOWS: &[&str] = &[
+    "a1f821e6aaba93188c3c067d8d68850fef7f94a4c69fcac48af321d2fb37b866",
     "503c5b65b26407deb34adfd0868b6bf2f6cd74a82a392549ee4f9ef6608748e1",
     // v0.2.0, v0.3.0–v0.6.0 and v0.7.0–v0.8.0, respectively.
     "a952886403b7ffbc767733dc6eeb53b44f065f9162a0abe4bc40fb22a5b3cb37",
@@ -41,6 +42,7 @@ const PREVIOUS_WORKFLOWS: &[&str] = &[
     "7229647538be49016df9f9fe923209ac86ccda8b99fee78cf23c80bf7f9b0c03",
 ];
 const PREVIEW_RUNTIMES: &[&str] = &[
+    "819876820e3fc1deaeb7e752d556faa467ac61f7e4941c5135eac9ab833a0d88",
     "b8f87843d7acc4f231142dae4c47bfa5d384c8e4a4e59af3d7b54fcad00bfa8d",
     "114f1c30271ed5b19d848ebd8801023951dc0283e77d0c6419f870dd680c3019",
     "5b3a0472085d6d74a750ec96a5e4cfc132e680c114abd0e0e586ed6ff8485150",
@@ -123,7 +125,8 @@ pub fn run(args: BuildArgs) -> Result<()> {
     ensure_workflow(&dir, args.ipa, args.both_displays)?;
 
     let slug = ensure_repository(&dir, &cfg, args.yes)?;
-    let branch = sync_source(&dir)?;
+    let (source, commit) = sync_source(&dir, &slug)?;
+    let branch = source.branch;
 
     let started = Instant::now();
     let mut fields = vec![
@@ -143,7 +146,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
     }
     let mut attempt = 1;
     let (run, live, conclusion) = loop {
-        let run = dispatch(&slug, &branch, WORKFLOW, &fields, "build", "Build")?;
+        let run = dispatch(&slug, &branch, WORKFLOW, &fields, "build", "Build", &commit)?;
 
         // From here the mascot keeps the user company: amber while the build
         // waits in GitHub's queue, blue once a Mac has picked it up.
@@ -435,11 +438,32 @@ fn choose_visibility(yes: bool) -> Result<Visibility> {
 pub(crate) fn parse_slug(url: &str) -> Option<String> {
     let url = url.trim().trim_end_matches('/');
     let url = url.strip_suffix(".git").unwrap_or(url);
-    let host_end = url.find("github.com")? + "github.com".len();
-    let rest = url[host_end..].trim_start_matches([':', '/']);
+    let rest = if let Some((scheme, address)) = url.split_once("://") {
+        let (authority, path) = address.split_once('/')?;
+        let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+        match (scheme.to_ascii_lowercase().as_str(), host.as_str()) {
+            ("https", "github.com" | "github.com:443")
+            | ("ssh", "github.com" | "github.com:22" | "ssh.github.com:443")
+            | ("git" | "http", "github.com") => path,
+            _ => return None,
+        }
+    } else {
+        let (host, rest) = url.split_once(':')?;
+        if !host.rsplit('@').next()?.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        rest.trim_start_matches('/')
+    };
     let mut parts = rest.split('/');
     let (owner, name) = (parts.next()?, parts.next()?);
-    if owner.is_empty() || name.is_empty() || parts.next().is_some() {
+    if parts.next().is_some()
+        || [owner, name].iter().any(|part| {
+            matches!(*part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+    {
         return None;
     }
     Some(format!("{owner}/{name}"))
@@ -459,10 +483,27 @@ pub(crate) fn run_in(line: &str) -> Option<(String, String)> {
     Some((slug.to_string(), id))
 }
 
-/// Commits any local changes and pushes them. Returns the branch name.
-pub(crate) fn sync_source(dir: &Path) -> Result<String> {
+/// Validate before staging and retain the exact push destination for live edits.
+pub(crate) fn sync_source(dir: &Path, slug: &str) -> Result<(LiveSource, String)> {
+    let branch = proc::run("git", &["symbolic-ref", "--short", "HEAD"], Some(dir))?;
+    let urls = proc::run(
+        "git",
+        &["remote", "get-url", "--push", "--all", "origin"],
+        Some(dir),
+    )?;
+    if urls.is_empty()
+        || !urls
+            .lines()
+            .all(|url| parse_slug(url).is_some_and(|push| push.eq_ignore_ascii_case(slug)))
+    {
+        bail!("Git fetch and every push destination must point to the same GitHub repository. Check the push URLs of origin before syncing.");
+    }
+    let source = LiveSource {
+        branch,
+        destination: LiveSource::digest(&urls),
+    };
     let bar = ui::spinner("Syncing source");
-    let result = commit_and_push(dir);
+    let result = sync_checked(dir, Some(&source), |_| false);
     bar.finish_and_clear();
     let (branch, sha, changed) = result?;
 
@@ -473,9 +514,9 @@ pub(crate) fn sync_source(dir: &Path) -> Result<String> {
     };
     ui::ok(format!(
         "Source synced  {}",
-        style(format!("{what} · {branch}@{sha}")).dim()
+        style(format!("{what} · {branch}@{sha:.8}")).dim()
     ));
-    Ok(branch)
+    Ok((source, sha))
 }
 
 /// Commits whatever changed and pushes it. Returns the branch, the short
@@ -502,13 +543,17 @@ impl LiveSource {
     }
 
     fn destination(dir: &Path) -> Result<[u8; 32]> {
-        use sha2::{Digest, Sha256};
         let urls = proc::run(
             "git",
             &["remote", "get-url", "--push", "--all", "origin"],
             Some(dir),
         )?;
-        Ok(Sha256::digest(urls).into())
+        Ok(Self::digest(&urls))
+    }
+
+    fn digest(urls: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(urls).into()
     }
 
     fn check(&self, dir: &Path, branch: &str) -> Result<()> {
@@ -525,6 +570,16 @@ impl LiveSource {
 /// During a live session only sync the branch the Mac is fetching. If a
 /// connection fails, retry the same checked object rather than staging again.
 pub(super) fn sync_on_branch(
+    dir: &Path,
+    expected: Option<&LiveSource>,
+    retry: impl FnMut(&str) -> bool,
+) -> Result<(String, String, usize)> {
+    let (branch, commit, changed) = sync_checked(dir, expected, retry)?;
+    let short = proc::run("git", &["rev-parse", "--short", &commit], Some(dir))?;
+    Ok((branch, short, changed))
+}
+
+fn sync_checked(
     dir: &Path,
     expected: Option<&LiveSource>,
     mut retry: impl FnMut(&str) -> bool,
@@ -569,7 +624,6 @@ pub(super) fn sync_on_branch(
     if !head.ok {
         bail!("there is nothing to build yet: the project has no files");
     }
-    let sha = proc::run("git", &["rev-parse", "--short", &head.stdout], Some(dir))?;
     signing_files::check_history(dir, &head.stdout, &branch)?;
 
     // Send only the commit we checked, even if an editor commits during sync.
@@ -627,7 +681,7 @@ pub(super) fn sync_on_branch(
             Some(dir),
         );
     }
-    Ok((branch, sha, changed))
+    Ok((branch, head.stdout, changed))
 }
 
 /// True when GitHub turned a push down because a commit in it carries an
@@ -685,9 +739,17 @@ pub(crate) fn dispatch(
     fields: &[String],
     what: &str,
     label: &str,
+    commit: &str,
 ) -> Result<Run> {
     let bar = ui::spinner(format!("Starting the {what} on GitHub Actions"));
-    let result = start_run(slug, branch, workflow, fields);
+    let result = start_run(
+        slug,
+        branch,
+        workflow,
+        fields,
+        &new_request_id(commit),
+        false,
+    );
     bar.finish_and_clear();
     let run = result?;
     ui::ok(format!(
@@ -698,9 +760,35 @@ pub(crate) fn dispatch(
     Ok(run)
 }
 
-fn start_run(slug: &str, branch: &str, workflow: &str, fields: &[String]) -> Result<Run> {
-    // The run's title carries this id, which is how we find the run we started.
-    let request_id = new_request_id();
+// Newer gh versions print the created run URL. Accept only the repository we
+// dispatched to. Build artifacts still need the workflow's build number.
+fn dispatched_id(slug: &str, output: &str) -> Option<String> {
+    output.split_whitespace().find_map(|word| {
+        let (repo, id) = run_in(word)?;
+        (repo.eq_ignore_ascii_case(slug)
+            && word == format!("https://github.com/{repo}/actions/runs/{id}")
+            && id.parse::<u64>().is_ok_and(|n| n > 0))
+        .then_some(id)
+    })
+}
+
+#[derive(Debug)]
+pub(super) struct DispatchUnconfirmed;
+
+impl std::fmt::Display for DispatchUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub may have started the run, but its ID was not confirmed")
+    }
+}
+
+pub(super) fn start_run(
+    slug: &str,
+    branch: &str,
+    workflow: &str,
+    fields: &[String],
+    request_id: &str,
+    session: bool,
+) -> Result<Run> {
     let request_field = format!("request_id={request_id}");
     let mut cmd = vec!["workflow", "run", workflow, "--repo", slug, "--ref", branch];
     for field in std::iter::once(&request_field).chain(fields) {
@@ -713,14 +801,35 @@ fn start_run(slug: &str, branch: &str, workflow: &str, fields: &[String]) -> Res
     loop {
         let out = proc::exec("gh", &cmd, None)?;
         if out.ok {
+            if session {
+                if let Some(id) =
+                    dispatched_id(slug, &out.stdout).or_else(|| dispatched_id(slug, &out.stderr))
+                {
+                    return Ok(Run {
+                        url: format!("https://github.com/{slug}/actions/runs/{id}"),
+                        number: 0,
+                        id,
+                        created_at: None,
+                    });
+                }
+            }
             break;
         }
         attempts += 1;
         let error = out.stderr.to_lowercase();
-        let not_ready = error.contains("404")
-            || error.contains("not found")
-            || error.contains("workflow_dispatch");
+        // Only retry a rejection that says the workflow is not registered.
+        // A transport error can include the endpoint or workflow name too.
+        let not_ready = error.contains("http 404")
+            || error.contains("could not find any workflows named")
+            || error.contains("does not have 'workflow_dispatch' trigger");
         if !not_ready || attempts >= 10 {
+            if !not_ready
+                && !["http 400", "http 401", "http 403", "http 422"]
+                    .iter()
+                    .any(|status| error.contains(status))
+            {
+                return Err(anyhow!("{}", out.stderr).context(DispatchUnconfirmed));
+            }
             return Err(ui::hinted(
                 "GitHub did not accept the request",
                 format!(
@@ -736,56 +845,80 @@ fn start_run(slug: &str, branch: &str, workflow: &str, fields: &[String]) -> Res
         if attempt > 0 {
             sleep(Duration::from_secs(2));
         }
-        let out = proc::exec(
-            "gh",
-            &[
-                "run",
-                "list",
-                "--repo",
-                slug,
-                "--workflow",
-                workflow,
-                "--event",
-                "workflow_dispatch",
-                "--limit",
-                "10",
-                "--json",
-                "databaseId,displayTitle,number,url,createdAt",
-            ],
-            None,
-        )?;
-        if !out.ok {
-            continue;
-        }
-        let runs: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
-        let found = runs.as_array().and_then(|list| {
-            list.iter().find(|run| {
-                run["displayTitle"]
-                    .as_str()
-                    .is_some_and(|title| title.contains(&request_id))
-            })
-        });
-        if let Some(run) = found {
-            let id = run["databaseId"]
-                .as_u64()
-                .context("GitHub returned a run without an id")?;
-            return Ok(Run {
-                id: id.to_string(),
-                number: run["number"].as_u64().unwrap_or(0),
-                url: run["url"].as_str().unwrap_or_default().to_string(),
-                created_at: run["createdAt"].as_str().map(str::to_owned),
-            });
+        if let Some(run) = find_request(
+            slug,
+            workflow,
+            request_id,
+            if attempt < 3 { "10" } else { "100" },
+        ) {
+            return Ok(run);
         }
     }
-    bail!("the run was requested, but it did not show up on GitHub within 80 seconds")
+    Err(
+        anyhow!("the run was requested, but it did not show up on GitHub within 80 seconds")
+            .context(DispatchUnconfirmed),
+    )
 }
 
-fn new_request_id() -> String {
+pub(super) fn matches_request(title: &str, request_id: &str) -> bool {
+    title == request_id || title.ends_with(&format!("[{request_id}]"))
+}
+
+fn find_request(slug: &str, workflow: &str, request_id: &str, limit: &str) -> Option<Run> {
+    let out = proc::exec(
+        "gh",
+        &[
+            "run",
+            "list",
+            "--repo",
+            slug,
+            "--workflow",
+            workflow,
+            "--event",
+            "workflow_dispatch",
+            "--limit",
+            limit,
+            "--json",
+            "databaseId,displayTitle,number,url,createdAt",
+        ],
+        None,
+    )
+    .ok()?;
+    if !out.ok {
+        return None;
+    }
+    let runs: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
+    let mut matched = runs.as_array()?.iter().filter(|run| {
+        run["displayTitle"]
+            .as_str()
+            .is_some_and(|title| matches_request(title, request_id))
+    });
+    if let Some(run) = matched.next() {
+        if matched.next().is_some() {
+            return None;
+        }
+        let id = run["databaseId"].as_u64().filter(|id| *id != 0)?;
+        return Some(Run {
+            id: id.to_string(),
+            number: run["number"].as_u64().unwrap_or(0),
+            url: run["url"].as_str().unwrap_or_default().to_string(),
+            created_at: run["createdAt"].as_str().map(str::to_owned),
+        });
+    }
+    None
+}
+
+// Carry the checked commit in the existing workflow input so older default
+// branches keep accepting dispatches without a new required input.
+pub(super) fn new_request_id(commit: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos() as u64)
         .unwrap_or(0);
-    format!("sb-{:x}", nanos ^ ((std::process::id() as u64) << 40))
+    format!(
+        "sb-{:x}-{commit}",
+        nanos ^ ((std::process::id() as u64) << 40)
+    )
 }
 
 fn api(path: &str) -> Result<Value> {
@@ -1435,6 +1568,37 @@ mod tests {
         assert_eq!(parse_slug("git@github.com:octo/MyApp.git"), expected);
         assert_eq!(parse_slug("https://github.com/octo/MyApp/"), expected);
         assert_eq!(parse_slug("https://gitlab.com/octo/MyApp.git"), None);
+        assert_eq!(parse_slug("ssh://git@github.com/octo/MyApp.git"), expected);
+        assert_eq!(
+            parse_slug("https://user@github.com/octo/MyApp.git"),
+            expected
+        );
+        assert_eq!(
+            parse_slug("https://example.com/github.com/octo/MyApp.git"),
+            None
+        );
+        assert_eq!(
+            parse_slug("https://github.com.invalid/octo/MyApp.git"),
+            None
+        );
+    }
+
+    #[test]
+    fn dispatched_url_must_identify_the_requested_repository_and_run() {
+        let output = "https://github.com/other/demo/actions/runs/8\nhttps://github.com/Octo/demo/actions/runs/123\n";
+        assert_eq!(dispatched_id("octo/demo", output).as_deref(), Some("123"));
+        assert_eq!(
+            dispatched_id(
+                "octo/demo",
+                "https://github.com/octo/demo/actions/runs/123/job/9"
+            ),
+            None
+        );
+        assert_eq!(
+            dispatched_id("octo/demo", "https://github.com/octo/demo/actions/runs/0"),
+            None
+        );
+        assert_eq!(dispatched_id("owner/other", output), None);
     }
 
     #[test]

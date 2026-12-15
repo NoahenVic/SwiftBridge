@@ -418,6 +418,7 @@ pub(super) fn upload(
         &inputs,
         "TestFlight upload",
         "Upload",
+        &head,
     )?;
     ui::set_interrupt_note(Some(format!(
         "The upload may still be running. Check {} before retrying.",

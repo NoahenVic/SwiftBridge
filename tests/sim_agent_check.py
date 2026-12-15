@@ -34,6 +34,25 @@ assert [agent.STARTUP[k] for k in ("product_s", "boot_check_s", "device_check_ms
                                   "window_wait_s", "app_script_s")] == [1, 2, 43, 0, 16]
 
 
+def check_window_origin():
+    window = agent.Window()
+    result = Mock(returncode=0, stdout="37 -120 81 456 972 1600 1200")
+    with patch.object(agent.subprocess, "run", return_value=result):
+        window.native = False
+        assert window.find() == (37, 0, 81, 336, 972)
+        window.native = True
+        assert window.look() == (37, -120, 81, 456, 972)
+    with patch.object(window, "send") as send:
+        window.mouse("move", .5, .5)
+        initial = send.call_args
+        window.read_frame(io.BytesIO(b"-120 81 456 972 0\n"))
+        window.mouse("move", .5, .5)
+        assert initial == send.call_args
+
+
+check_window_origin()
+
+
 def check_typing():
     window = agent.Window()
     strings = ["café", "België", "naïef", "👋🏽", "Ça va? Azerty! €@# ~", "e\u0301", "👩‍💻"]

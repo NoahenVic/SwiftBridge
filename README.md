@@ -75,6 +75,9 @@ The script downloads the newest published version and checks it against
 the release's SHA-256 list. Like Setup, it puts `swiftbridge.exe` and
 `sb.exe` in `%LOCALAPPDATA%\Programs\SwiftBridge` and adds that folder to
 your PATH. Open a new terminal afterwards and run `sb doctor`.
+The PowerShell installer checks that both executables start and report
+the same version. It keeps both backups until those checks pass. If a
+check fails, the installer restores the previous files.
 
 To see what it does first, or to install somewhere else, save
 [install.ps1](install.ps1) and run it with `-To`, `-NoPath` or `-Beta`. The
@@ -661,6 +664,14 @@ Fast start requests one Mac job, with no warm-up job or automatic retry.
 If the exact simulator is missing, the session stops. Normal Actions usage
 applies for the time the job runs. Startup speed varies with runner load.
 You can combine `--fast` with `--low-bandwidth`, `--minutes` or `--benchmark`.
+The `--minutes` timer starts when the session opens. Setup and cleanup also
+use runner time. If your terminal does not recognize `--fast`, check
+`Get-Command sb -All` and `sb sim --help` for an older installation.
+
+The CLI records a local request ID while locating the GitHub run. It uses
+the run URL when available and can recover a lost dispatch reply using the
+exact request ID. If cancellation cannot be verified, check the Actions
+link in the warning. A network outage can prevent cleanup.
 
 **Closed the tab?** Leave the original terminal running and run
 `sb sim --resume` from a second terminal in the same folder and branch.
@@ -736,11 +747,13 @@ SwiftBridge stops waiting for the other. The runner reuses the window
 helper when its source, Xcode, runner image and architecture match and
 the helper passes its permission check. Boot and installation share a
 workflow step. A small GitHub-hosted Mac with a ready helper can prepare
-the display before boot. It opens the device window after launch.
+the display before boot. In regular mode it opens the window after launch.
 Macs with five or more cores can request Device Hub during installation.
-With `--fast`, SwiftBridge selects the device while generating the project
-and can open Simulator.app during installation on those larger Macs.
-It checks the window after launch before using it for input or capture.
+With `--fast`, device selection starts as soon as the runner identifies
+Xcode. It overlaps cache restore, helper compilation and project generation.
+Once the simulator has booted, a small Fast runner with a prepared display
+can also open Simulator.app during installation. The workflow rechecks
+the window after launch before using it for input or capture.
 
 On macOS 14 and later the workflow prepares the tunnel and window helper
 in the background. The normal window route can start without Homebrew.

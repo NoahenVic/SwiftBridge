@@ -213,6 +213,8 @@
       for (const phase of ["sync_ms", "detection_ms", "delivery_wait_ms", "fetch_ms", "compile_ms", "install_ms", "launch_ms"])
         assert(Number.isFinite(edit[phase]), "missing edit timing: " + phase);
     const rotations = report.responses.filter(action => action.kind === "rotation");
+    assert(report.inputs[0].via === "socket" && report.inputs[0].accepted === true &&
+           report.inputs[0].outcome === "visible", "the first socket tap has no helper acknowledgement");
     assert(status.taps === 11 && report.responses.length === 11, "lost or duplicated a tap");
     assert(status.turns.join() === directions.join(), "wrong rotation sequence");
     assert(rotations.length === 4 && rotations.every(action => action.same_socket),

@@ -54,6 +54,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/workflows/swiftbridge-sim.yml",
         include_str!("../../templates/sim.yml"),
         &[
+            "0298bc36be314a5297314a9b2ceb5f57b29aced9f9b64f61b08c4b49a2b0d59d",
             "6f8aa6dfac19a2690278fc024874fd5e0d181ece87dd18ff391723dec6c58dfd",
             "b0b26bdf13945d4505fbd98813aad5a8dc6145c2fb38df5eb66a6beab4c86d95",
             "9cca796ca7619c61d0165b9d5da3ced988aceacf97c999dd174b2f260c540638",
@@ -73,6 +74,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_agent.py",
         include_str!("../../templates/sim_agent.py"),
         &[
+            "ac30add88374ca3f85b3f561f144a53e3cf01d7124a13505e45b75c8c7f02f5b",
             "cc004806bea972b91211a0500fe5ecddda803a17a9a77852cf075fed79f01ea0",
             "2b72a33756f200c16d574ea398bea615e563af1a2069ae34ee7bad9202f077bc",
             "3008372b7fe75e8c8eb4f13e731c923064581a3a77e94285ad70243a731f2a21",
@@ -105,6 +107,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
         ".github/swiftbridge/sim_screen.swift",
         include_str!("../../templates/sim_screen.swift"),
         &[
+            "46b9fcbb51a43d271b0d1140f9f34c945e9d5ceb660e0436da884b03541404e6",
             "11fbec599632808aa43f17a5fc18690d9a16f76ca0acc8025b6c96e079cb3b17",
             "1fa6b94e664acfe53596abc4130fbfb11fbc796fb5a51d8a4ca73fb8c0f04b9b",
             "aba6192f60db5916de8e5a402020a3b556bc2870088589cf951e4e2eb59ab0c4",
@@ -218,12 +221,9 @@ pub fn run(args: SimArgs) -> Result<()> {
     if automatic && resume::reopen(&dir, &cfg, &args)? {
         return Ok(());
     }
-    let branch = build::sync_source(&dir)?;
-    let source = if args.no_watch {
-        None
-    } else {
-        Some(LiveSource::new(&dir, branch.clone())?)
-    };
+    let (source, commit) = build::sync_source(&dir, &slug)?;
+    let branch = source.branch.clone();
+    let source = (!args.no_watch).then_some(source);
 
     let token = random_hex(32)?;
     launch.store(&slug, &token)?;
@@ -251,28 +251,38 @@ pub fn run(args: SimArgs) -> Result<()> {
     }
     let mut attempt = 1;
     let launched = loop {
+        let request = build::new_request_id(&commit);
+        if let Err(error) = launch.track(&request) {
+            launch.remove(&slug);
+            break Err(error.context("could not register the simulator request"));
+        }
         // Even when GitHub rejects the dispatch or never returns its ID, a
         // session secret was already stored. The launch lock is still held.
         {
-            let (slug, slot) = (slug.clone(), slot.clone());
+            let (slug, slot, request) = (slug.clone(), slot.clone(), request.clone());
             ui::set_interrupt_hook(Some(Box::new(move || {
                 if let Some(slot) = &slot {
                     slot.clear();
                 }
-                launch::delete_secret(&slug);
+                if let Err(error) = launch::cancel_request(&slug, &request) {
+                    eprintln!("{error}");
+                }
+                if !launch::delete_secret(&slug) {
+                    eprintln!("{}", launch::secret_warning(&slug));
+                }
             })));
         }
-        let run = match build::dispatch(
-            &slug,
-            &branch,
-            WORKFLOW,
-            &fields,
-            "simulator session",
-            "Session",
-        ) {
+        let bar = ui::spinner("Starting the simulator session on GitHub Actions".to_string());
+        let dispatched = build::start_run(&slug, &branch, WORKFLOW, &fields, &request, true);
+        bar.finish_and_clear();
+        let mut run = match dispatched {
             Ok(run) => run,
             Err(error) => {
-                launch.remove(&slug);
+                if !error.is::<build::DispatchUnconfirmed>() {
+                    launch.remove(&slug);
+                } else if let Err(cleanup) = launch.abandon(&slug, &request) {
+                    ui::warn(cleanup);
+                }
                 break Err(error);
             }
         };
@@ -283,10 +293,39 @@ pub fn run(args: SimArgs) -> Result<()> {
                 if let Some(slot) = &slot {
                     slot.clear();
                 }
-                release(&dir, &slug, Some(&id), pid)
+                if let Err(error) = release(&dir, &slug, Some(&id), pid) {
+                    eprintln!("{error}");
+                }
             })));
         }
+        let label = if run.number == 0 {
+            "Session".to_string()
+        } else {
+            format!("Session #{}", run.number)
+        };
+        ui::ok(format!("{label} started  {}", style(&run.url).dim()));
+        // The MCP parent can now recover the ID from the line above.
+        if let Err(error) = launch.track("") {
+            ui::warn(format!(
+                "Could not update the simulator launch record. {error}"
+            ));
+        }
         drop(launch);
+        if run.number == 0 {
+            run.created_at = proc::exec(
+                "gh",
+                &[
+                    "api",
+                    &format!("repos/{slug}/actions/runs/{}", run.id),
+                    "--jq",
+                    ".created_at",
+                ],
+                None,
+            )
+            .ok()
+            .filter(|out| out.ok)
+            .map(|out| out.stdout);
+        }
         let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
         let may_retry = !args.fast && attempt < build::RUNNER_ATTEMPTS;
         let result = session(
@@ -330,7 +369,12 @@ pub fn run(args: SimArgs) -> Result<()> {
         Err(err) if err.is::<DeviceLost>() => None,
         _ => Some(run.id.as_str()),
     };
-    release(&dir, &slug, cancel, pid);
+    if let Err(error) = release(&dir, &slug, cancel, pid) {
+        if result.is_ok() {
+            return Err(error);
+        }
+        ui::warn(error);
+    }
     result.map(|_| ())
 }
 
@@ -603,7 +647,15 @@ fn session(
         live.clear();
         return Err(DeviceLost.into());
     }
-    live.finish(Mood::Calm, "Session ended", "The Mac has been released");
+    live.finish(
+        Mood::Calm,
+        "Viewer closed",
+        if stopped {
+            "The Mac accepted the stop request"
+        } else {
+            "Requesting cancellation on GitHub"
+        },
+    );
     println!();
     Ok(stopped)
 }
@@ -1904,7 +1956,9 @@ fn relay_input(request: Request, viewer: &Viewer) {
                 if command.len() > MAX_INPUT {
                     break;
                 }
-                let needs_reply = command.starts_with("t ") || command == "ping";
+                let needs_reply = command.starts_with("t ")
+                    || command == "ping"
+                    || (command.starts_with("u ") && command.split(' ').count() == 4);
                 if agent.send(tungstenite::Message::Text(command)).is_err() {
                     break;
                 }
@@ -1936,12 +1990,25 @@ fn input_reply<S: std::io::Read + std::io::Write>(
     loop {
         match agent.read().ok()? {
             Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Text(answer) if matches!(answer.as_str(), "typed" | "refused" | "pong") => {
+            Message::Text(answer)
+                if matches!(answer.as_str(), "typed" | "refused" | "pong")
+                    || valid_touch_reply(&answer) =>
+            {
                 return Some(Message::Text(answer));
             }
             _ => return None,
         }
     }
+}
+
+fn valid_touch_reply(text: &str) -> bool {
+    let mut parts = text.split(' ');
+    parts.next() == Some("touch")
+        && parts
+            .next()
+            .is_some_and(|id| (1..=9).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+        && matches!(parts.next(), Some("ok" | "refused"))
+        && parts.next().is_none()
 }
 
 type PageSocket = tungstenite::WebSocket<Box<dyn tiny_http::ReadWrite + Send>>;

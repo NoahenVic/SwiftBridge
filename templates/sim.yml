@@ -71,13 +71,37 @@ jobs:
       # itself. Leave Homebrew off the normal path on these runners.
       - name: Look up the runner
         id: runner
+        env:
+          SESSION_CONFIGURED: ${{ secrets.SWIFTBRIDGE_SESSION_TOKEN != '' }}
+          REQUEST: ${{ inputs.request_id }}
         run: |
+          if [[ "${REQUEST:-}" =~ ^sb-[0-9a-f]+-([0-9a-f]{40}|[0-9a-f]{64})$ && "$GITHUB_SHA" != "${BASH_REMATCH[1]}" ]]; then
+            echo "error: The branch changed after sync. Start the session again from the intended commit."
+            exit 1
+          fi
+          if [ "$SESSION_CONFIGURED" != true ]; then
+            echo "error: No simulator session was configured. Start the session with sb sim."
+            exit 1
+          fi
           echo "image=${ImageOS:-own}-${ImageVersion:-0}" >> "$GITHUB_OUTPUT"
           VERSION=$(xcodebuild -version)
           echo "$VERSION"
           XCODE=$(echo "$VERSION" | tr -s ' \n' '-' | sed 's/-$//')
           echo "xcode=$XCODE" >> "$GITHUB_OUTPUT"
           echo "SIM_XCODE=$XCODE" >> "$GITHUB_ENV"
+          # Start CoreSimulator once, before cache restore, helper compilation
+          # and project generation. Step-local env files expire with the step.
+          if [ "$SIM_FAST" = true ]; then
+            (
+              STATUS=0
+              BEGIN=$SECONDS
+              SIM_XCODE="$XCODE" GITHUB_ENV="$RUNNER_TEMP/pick.env" \
+                python3 .github/swiftbridge/sim_runtime.py pick || STATUS=$?
+              echo "SIM_PICK_S=$(( SECONDS - BEGIN ))" >> "$RUNNER_TEMP/pick.env"
+              echo "$STATUS" > "$RUNNER_TEMP/pick.status.tmp"
+              mv "$RUNNER_TEMP/pick.status.tmp" "$RUNNER_TEMP/pick.status"
+            ) < /dev/null > "$RUNNER_TEMP/pick.log" 2>&1 &
+          fi
           if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then
             echo "SIM_NATIVE=true" >> "$GITHUB_ENV"
           fi
@@ -180,7 +204,7 @@ jobs:
             ) > "$RUNNER_TEMP/helper.log" 2>&1 &
           fi
 
-          # Fast sessions run selection alongside project generation below.
+          # In fast sessions selection is already running.
           if [ "$SIM_FAST" != true ]; then
             python3 .github/swiftbridge/sim_runtime.py pick
           fi
@@ -259,11 +283,7 @@ jobs:
 
       - name: Generate Xcode project
         run: |
-          if [ "${SIM_FAST:-}" = true ]; then
-            python3 .github/swiftbridge/sim_runtime.py pick &
-            PICK=$!
-            trap 'kill "$PICK" 2>/dev/null || true' EXIT
-          fi
+          BEGIN=$SECONDS
           if [ -f project.yml ]; then
             # Pin the generator and verify it before running any code from the archive.
             version=2.49.1
@@ -291,8 +311,20 @@ jobs:
             fi
           fi
           if [ "${SIM_FAST:-}" = true ]; then
-            wait "$PICK"
-            trap - EXIT
+            echo "SIM_PROJECT_S=$(( SECONDS - BEGIN ))" >> "$GITHUB_ENV"
+            BEGIN=$SECONDS
+            while [ ! -f "$RUNNER_TEMP/pick.status" ]; do
+              if (( SECONDS - BEGIN >= 65 )); then
+                echo "error: Timed out waiting for the selected simulator."
+                exit 1
+              fi
+              sleep 0.25
+            done
+            cat "$RUNNER_TEMP/pick.log"
+            STATUS=$(cat "$RUNNER_TEMP/pick.status")
+            if [ "$STATUS" != 0 ]; then exit "$STATUS"; fi
+            cat "$RUNNER_TEMP/pick.env" >> "$GITHUB_ENV"
+            echo "SIM_PICK_WAIT_S=$(( SECONDS - BEGIN ))" >> "$GITHUB_ENV"
           fi
 
       - name: Compile
@@ -313,22 +345,19 @@ jobs:
           APP="${SIM_INITIAL_APP:-}"
           BUNDLE_ID="${SIM_INITIAL_BUNDLE:-}"
           if [ -z "$APP" ] || [ -z "$BUNDLE_ID" ] || [ ! -f "$APP/Info.plist" ]; then
-            APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
-            if [ -z "$APP" ]; then
-              echo "error: the build produced no .app bundle"
-              exit 1
-            fi
+            APP=$(python3 .github/swiftbridge/sim_runtime.py product Debug iphonesimulator)
             BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
           fi
           PRODUCT_S=$(( SECONDS - BEGIN ))
           START=$SECONDS
           python3 .github/swiftbridge/sim_runtime.py session-boot
           BOOT_CHECK_S=$(( SECONDS - START ))
-          # Only overlap window setup with installation on a Mac large
-          # enough to boot the selected device during compilation.
+          # A small Fast runner has already prepared its display. Only
+          # request the window after the boot and device checks succeeded.
           EARLY=
-          if [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] && [ -f "$RUNNER_TEMP/helper.done" ] && [ -x "$RUNNER_TEMP/sim_screen" ]; then
-            python3 .github/swiftbridge/sim_runtime.py preopen-window "$RUNNER_TEMP/sim_screen" > "$RUNNER_TEMP/preopen.log" 2>&1 &
+          if { [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] || { [ "${SIM_FAST:-}" = true ] && [ "${SIM_DISPLAY_READY:-}" = "$SIM_UDID" ]; }; } && \
+              [ -f "$RUNNER_TEMP/helper.done" ] && [ -x "$RUNNER_TEMP/sim_screen" ]; then
+            SIM_READY_UDID="$SIM_UDID" python3 .github/swiftbridge/sim_runtime.py preopen-window "$RUNNER_TEMP/sim_screen" > "$RUNNER_TEMP/preopen.log" 2>&1 &
             EARLY=$!
             trap 'kill "$EARLY" 2>/dev/null || true' EXIT
           fi

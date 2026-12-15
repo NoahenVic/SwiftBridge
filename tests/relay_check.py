@@ -91,6 +91,7 @@ class Demo(agent.Window):
         self.color = "red"
         self.input = []
         self.taps = 0
+        self.ordered = 0
         self.clips = {}
         self.offline = False
         self.motion = threading.Event()
@@ -127,6 +128,9 @@ class Demo(agent.Window):
         super().mouse(verb, x, y)
         if verb == "up":
             self.taps += 1
+            if self.input[-2:] == ["b" * 200, "👋🏽"]:
+                self.ordered += 1
+                del self.input[-2:]
             if y < 0.1:
                 self.turns.append("left" if x < .5 else "right")
                 self.landscape = not self.landscape
@@ -306,7 +310,7 @@ class Handler(agent.Handler):
             demo.show()
         if "pulse" in command:
             demo.show()
-        self.reply(200, {"taps": demo.taps, "typed": demo.typed(),
+        self.reply(200, {"taps": demo.taps, "typed": demo.typed(), "ordered": demo.ordered,
                          "streams": self.server.streams, "pictures": self.server.pictures, "jpeg": self.server.jpeg,
                          "fixed": demo.fixed, "turns": demo.turns, "delta_turns": demo.delta_turns,
                          "frames": demo.frames, "resume": self.server.resume,

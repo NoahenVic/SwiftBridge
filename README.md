@@ -824,8 +824,9 @@ How it works on the runner:
   the characters produced by your keyboard layout. Return, Tab, Backspace
   and navigation keys remain key events. The viewer in modern browsers and
   `sim_type` keep accents and emoji together when splitting long pastes into
-  200-code-point messages. If input fails, check the field
-  before retrying. The viewer never automatically resends unconfirmed text.
+  200-code-point messages. A click on the next field waits behind any
+  unsent parts of the paste. If input fails, check the field before
+  retrying. The viewer never automatically resends unconfirmed text.
 - On the window route, text containing accents or emoji goes through the
   simulator clipboard. SwiftBridge checks its contents before sending Paste.
   Device Hub may mirror the runner's clipboard, in which case SwiftBridge

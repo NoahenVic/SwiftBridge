@@ -90,6 +90,10 @@ async function checkTyping() {
   const paste = text => handlers.paste({ clipboardData: { getData: () => text }, preventDefault: noop });
   const decoded = message => Buffer.from(message.slice(2), "base64").toString("utf8");
   const ack = (data = "typed") => socket.onmessage({ data });
+  const pointer = (type, clientY = 400) => handlers["surface.pointer" + type]({
+    clientX: 200, clientY, pointerId: 7, button: 0, preventDefault: noop,
+  });
+  const click = () => { pointer("down"); pointer("up"); };
   for (const invalid of ["\u0000", "\u009f", "\ud800", "\udfff", "e" + "\u0301".repeat(200)]) {
     paste("private ".repeat(30) + invalid);
     assert.equal(sent.length, 0, "part of a rejected paste reached the Mac");
@@ -126,9 +130,58 @@ async function checkTyping() {
   assert.equal(decoded(sent[1]), "👋🏽" + "🚀".repeat(198));
   assert.equal(sent[1].length, 1070);
   ack();
+  sent.length = 0;
+  // Changing fields must never split a paste between the two controls.
+  paste("a".repeat(200) + "België");
+  click();
+  assert.equal(sent.length, 1, "a tap overtook the rest of the paste");
+  assert.equal(posts.length, 0);
+  ack();
+  assert.equal(decoded(sent[1]), "België");
+  ack();
+  assert.deepEqual(sent.slice(2), ["d 0.50000 0.50000", "u 0.50000 0.50000"]);
+  assert.equal(posts.length, 0);
+  sent.length = 0;
+  paste("a".repeat(201));
+  handlers["home.click"]({ currentTarget: { blur: noop } });
+  ack();
+  assert.equal(sent.length, 2);
+  ack();
+  assert.equal(sent[2], "h");
+  sent.length = 0;
+  paste("a".repeat(201));
+  pointer("down");
+  pointer("up", 600);
+  ack();
+  assert.equal(posts.length, 0);
+  ack();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(posts.splice(0), [["/swipe", { x1: .5, y1: .5, x2: .5, y2: .75, seconds: .08 }]]);
+  sent.length = 0;
+  paste("a".repeat(201));
+  click();
+  ack();
+  context.document.hidden = true;
+  ack();
+  context.document.hidden = false;
+  assert.equal(sent.length, 2, "a queued tap reached the simulator in the background");
+  assert.equal(posts.length, 0);
+  sent.length = 0;
+  paste("é".repeat(201));
+  click();
+  ack("refused");
+  assert.equal(sent.length, 1);
+  assert.equal(posts.length, 0, "a rejected paste advanced the input focus");
+  paste("a".repeat(201));
+  pointer("down");
+  ack("refused");
+  pointer("up");
+  assert.equal(sent.length, 2);
+  assert.equal(posts.length, 0, "a late release changed fields after a paste failed");
+  sent.length = 0;
   paste("é".repeat(401));
   ack("refused");
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 1);
   assert.equal(element("input-error").hidden, false);
   paste("test");
   socket.onclose();
@@ -137,14 +190,24 @@ async function checkTyping() {
 
   // HTTP fallback keeps parts in order too.
   paste("café ".repeat(41));
+  click();
+  key("z"); context.flushTyped();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(posts.map(([path]) => path), ["/type", "/type"]);
-  assert.equal(posts.map(([, body]) => body.text).join(""), "café ".repeat(41));
+  assert.deepEqual(posts.map(([path]) => path), ["/type", "/type", "/tap", "/type"]);
+  assert.equal(posts.slice(0, 2).map(([, body]) => body.text).join(""), "café ".repeat(41));
+  assert.equal(posts.at(-1)[1].text, "z");
   posts.length = 0;
   const normal = context.fetch;
+  context.fetch = (path, req) => path === "/tap" ? Promise.resolve({ ok: false }) : normal(path, req);
+  click();
+  paste("next field");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(posts.length, 0, "a rejected tap sent text to the previous field");
+  assert.equal(element("input-error").hidden, false);
   let release;
   context.fetch = () => new Promise(resolve => { release = resolve; });
   paste("a".repeat(220));
+  click();
   now += 30001;
   context.checkInput();
   assert.equal(element("input-error").hidden, false, "HTTP input was stuck waiting for a lost reply");

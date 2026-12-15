@@ -285,7 +285,7 @@
 </main>
 <pre class="errors" id="errors" hidden></pre>
 <textarea id="keyboard" aria-label="Type into the simulator" autocapitalize="off" autocomplete="off" spellcheck="false" tabindex="-1"></textarea>
-<div id="input-error" role="alert" hidden>Text input could not be confirmed. Check the field before trying again.</div>
+<div id="input-error" role="alert" hidden>Input could not be confirmed. Check the simulator before trying again.</div>
 <footer id="hint">Click to tap, drag to swipe, scroll to scroll, and type to use the keyboard. This is a remote simulator, so expect a short delay.</footer>
 
 <script>
@@ -819,7 +819,7 @@
     clearTimeout(wheelTimer);
     clearTimeout(typeTimer);
     hideTouch();
-    if (pendingKey || typed || keyQueue.length) finishKey(false);
+    if (pendingInput || typed || inputQueue.length) finishInput(false);
     keyboard.value = "";
     pingAt = null;
   }
@@ -841,7 +841,7 @@
       if (data === "pong") {
         if (pingAt !== null) inputTrip = Math.round(lastContact - pingAt);
         pingAt = null;
-      } else if (pendingKey === socket) finishKey(data === "typed");
+      } else if (pendingInput === socket) finishInput(data === "typed");
     };
     function stop() {
       if (inputStop !== stop) return;
@@ -866,13 +866,13 @@
   }
   function checkInput() {
     const now = performance.now();
-    if (pendingKey) {
+    if (pendingInput) {
       // The relay normally gives up after 25 seconds. If the reply also
       // goes missing, drop the rest of the paste. A late acknowledgement
       // must never advance a subsequent paste on that same socket.
       if (now - pendingAt >= 30000) {
-        if (pendingKey === live) inputStop?.();
-        else finishKey(false);
+        if (pendingInput === live) inputStop?.();
+        else finishInput(false);
       }
       return;
     }
@@ -924,17 +924,18 @@
   }
   surface.addEventListener("pointerdown", (event) => {
     if (!canAct() || press || event.button !== 0) return;
-    window.swiftBridgeBenchmark?.click();
     event.preventDefault();
     liftFinger();
     keyboard.focus({ preventScroll: true });
-    flushTyped();
+    if (!flushTyped()) return;
+    window.swiftBridgeBenchmark?.click();
     surface.setPointerCapture(event.pointerId);
     const at = point(event);
     showTouch(spot(event));
     // With live input the touch goes down now and follows the mouse.
-    const sent = windowMode && sendLive("d " + places(at.x) + " " + places(at.y));
-    press = { at, time: performance.now(), live: sent, pointer: event.pointerId };
+    const deferred = mustWaitForInput();
+    const sent = windowMode && !deferred && sendLive("d " + places(at.x) + " " + places(at.y));
+    press = { at, time: performance.now(), live: sent, pointer: event.pointerId, deferred };
   });
   surface.addEventListener("pointermove", (event) => {
     if (!press || press.pointer !== event.pointerId) return;
@@ -959,9 +960,9 @@
     }
     const small = windowMode ? 0.01 : 8;
     if (Math.hypot(to.x - from.x, to.y - from.y) < small) {
-      post("tap", from);
+      queueAction("tap", from);
     } else {
-      post("swipe", {
+      queueAction("swipe", {
         x1: from.x, y1: from.y, x2: to.x, y2: to.y,
         seconds: Math.min(Math.max(seconds, 0.08), 1.5),
       });
@@ -987,8 +988,9 @@
   surface.addEventListener("wheel", (event) => {
     if (!canAct() || press) return;
     event.preventDefault();
+    if (!flushTyped()) return;
     clearTimeout(wheelTimer);
-    if (windowMode && live && !press) {
+    if (windowMode && live && !wheel && (finger || !mustWaitForInput())) {
       const box = surface.getBoundingClientRect();
       if (!finger) {
         finger = spot(event);
@@ -1017,7 +1019,7 @@
       wheel = 0;
       const x = width / 2;
       const y = height / 2;
-      post("swipe", { x1: x, y1: y + distance / 2, x2: x, y2: y - distance / 2, seconds: 0.25 });
+      queueAction("swipe", { x1: x, y1: y + distance / 2, x2: x, y2: y - distance / 2, seconds: 0.25 });
     }, 120);
   }, { passive: false });
 
@@ -1033,36 +1035,59 @@
   const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null;
   let typed = "";
   let typeTimer = null;
-  const keyQueue = [];
-  let pendingKey = null;
+  const inputQueue = [];
+  let pendingInput = null;
   let pendingAt = 0;
 
-  // Keep the text, navigation and editing keys in order, even if a paste
-  // needs several requests. A missing reply is never a reason to type twice.
-  function finishKey(ok) {
-    pendingKey = null;
+  // The socket orders a single text command before a following touch.
+  // With unsent pieces or a separate HTTP request, keep the complete
+  // gesture behind the paste so its tail cannot land in a different field.
+  function mustWaitForInput() {
+    return !!pendingInput && (pendingInput !== live || inputQueue.length > 0);
+  }
+  function queueAction(path, body) {
+    inputQueue.push({ path, body });
+    drainInput();
+  }
+  function finishInput(ok) {
+    pendingInput = null;
     if (!ok) {
       inputError.hidden = false;
-      keyQueue.length = 0;
+      inputQueue.length = 0;
       typed = "";
+      if (press?.deferred) {
+        press = null;
+        hideTouch();
+      }
+      if (!finger) {
+        clearTimeout(wheelTimer);
+        wheel = 0;
+      }
       return;
     }
-    drainKeys();
+    drainInput();
   }
-  function drainKeys() {
-    while (canAct() && !pendingKey && keyQueue.length) {
-      const { text, key } = keyQueue.shift();
+  function drainInput() {
+    while (canAct() && !pendingInput && inputQueue.length) {
+      const { text, key, path, body } = inputQueue.shift();
       if (key) {
-        if (!sendLive(key)) return finishKey(false);
+        if (!sendLive(key)) return finishInput(false);
         continue;
       }
+      if (path && document.hidden) return finishInput(false);
+      if (path === "tap" && live && live.readyState === WebSocket.OPEN) {
+        const pos = places(body.x) + " " + places(body.y);
+        if (!sendLive("d " + pos) || !sendLive("u " + pos)) return finishInput(false);
+        continue;
+      }
+      if (path === "home" && sendLive("h")) continue;
       pendingAt = performance.now();
-      if (windowMode && sendLive("t " + encodeText(text))) {
-        pendingKey = live;
+      if (!path && windowMode && sendLive("t " + encodeText(text))) {
+        pendingInput = live;
       } else {
-        const request = post("type", { text });
-        pendingKey = request;
-        request.then(ok => { if (pendingKey === request) finishKey(ok); });
+        const request = path ? post(path, body) : post("type", { text });
+        pendingInput = request;
+        request.then(ok => { if (pendingInput === request) finishInput(ok); });
       }
     }
   }
@@ -1094,8 +1119,8 @@
       length += size;
     }
     if (part) pieces.push({ text: part });
-    for (const piece of pieces) keyQueue.push(piece);
-    drainKeys();
+    for (const piece of pieces) inputQueue.push(piece);
+    drainInput();
     return true;
   }
   function collectText(text) {
@@ -1133,8 +1158,8 @@
     if (windowMode && live && event.key in KEY_CODES) {
       event.preventDefault();
       if (!flushTyped()) return;
-      keyQueue.push({ key: "k " + KEY_CODES[event.key] + (event.shiftKey ? " shift" : "") });
-      drainKeys();
+      inputQueue.push({ key: "k " + KEY_CODES[event.key] + (event.shiftKey ? " shift" : "") });
+      drainInput();
       return;
     }
     const character = { Enter: "\n", Backspace: "\b" }[event.key];
@@ -1145,8 +1170,8 @@
 
   element("home").addEventListener("click", (event) => {
     event.currentTarget.blur();
-    if (!canAct()) return;
-    if (!sendLive("h")) post("home");
+    if (!canAct() || !flushTyped()) return;
+    queueAction("home");
   });
   element("end").addEventListener("click", async () => {
     await post("stop");
@@ -1194,7 +1219,7 @@
   // The CLI's watcher and the original session deadline stay in effect.
   function pauseMedia() {
     if (!document.hidden || ended || paused) return;
-    if (pendingKey || typed || keyQueue.length) {
+    if (pendingInput || typed || inputQueue.length) {
       pauseTimer = setTimeout(pauseMedia, 500);
       return;
     }

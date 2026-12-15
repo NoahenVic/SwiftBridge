@@ -143,7 +143,7 @@
     field.dispatchEvent(new InputEvent("input", { bubbles: true }));
     for (const letter of " Azerty!? €") key(letter);
     key("@", { ctrlKey: true, altKey: true });
-    await until(() => !typed && !pendingKey, "input method did not finish");
+    await until(() => !typed && !pendingInput, "input method did not finish");
     const clipboardData = new DataTransfer();
     clipboardData.setData("text/plain", "a".repeat(199) + "👋🏽" + "🚀".repeat(198));
     field.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
@@ -274,6 +274,16 @@
     await until(() => sees(0), "tap after catching up missed");
     assert((await fixture()).taps === 12, "duplicated tap after catching up");
     const lastTap = snapshot().responses.at(-1).click_to_paint_ms;
+    function pasteThenTap() {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", "b".repeat(200) + "👋🏽");
+      field.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+      click();
+    }
+    assert(live?.readyState === WebSocket.OPEN, "live input did not reconnect");
+    pasteThenTap();
+    await until(() => sees(1), "tap after live paste missed");
+    assert((await fixture()).ordered === 1, "live tap overtook the paste");
     // Drop both sockets and use the real single-picture and HTTP control
     // paths. Compare payloads on a still screen, after a tap and on return.
     const tile = document.createElement("canvas");
@@ -295,23 +305,24 @@
       ctx.drawImage(img, 0, 0);
       return ctx.getImageData(10, 10, 1, 1).data[channel] > 170;
     };
-    await until(() => visible(0), "no JPEG after video stopped");
+    await until(() => visible(1), "no JPEG after video stopped");
     await until(async () => (await fixture()).jpeg.requests >= 12, "JPEG checks stalled");
     const { jpeg } = await fixture();
     assert(jpeg.sent === 1, "identical JPEGs crossed the tunnel " + JSON.stringify(jpeg));
     const speed = document.getElementById("speed");
     await until(() => speed.textContent === "still" && speed.title.includes("Single pictures 0 kbit/s"),
       "unchanged pictures were reported as stalled or downloading");
-    click();
-    await until(() => visible(1), "changed JPEG was suppressed");
-    assert((await fixture()).taps === 13, "fallback tap was lost or replayed");
+    pasteThenTap();
+    await until(() => visible(0), "changed JPEG was suppressed");
+    const fallback = await fixture();
+    assert(fallback.taps === 14 && fallback.ordered === 2, "HTTP tap missed, replayed or overtook the paste");
     hide(true);
     await until(() => !canAct(), "JPEG viewer did not pause");
     hide(false);
-    await until(() => visible(1), "returning viewer did not receive a fresh JPEG");
+    await until(() => visible(0), "returning viewer did not receive a fresh JPEG");
     await fixture({ stills: {} });
     await fixture({ result: { ok: true, stall_s: stall, inputs: status.taps, unicode: status.typed,
-      jpeg, backlog: { buffered, current_ms: catchUp, taps: 1, tap_ms: lastTap },
+      jpeg, ordered_pastes: fallback.ordered, backlog: { buffered, current_ms: catchUp, taps: 1, tap_ms: lastTap },
       window: fixed ? "fixed" : "resizing", turns: status.turns, delta_turns: status.delta_turns,
       background_streams: sleeping.streams, pause_to_release_ms: releaseDelay,
       tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),

@@ -11,15 +11,6 @@ fn serve_loopback_viewer() -> Result<()> {
     let port: u16 = std::env::var("SWIFTBRIDGE_TEST_AGENT_PORT")?.parse()?;
     let token = std::env::var("SWIFTBRIDGE_TEST_TOKEN")?;
     let server = Server::http("127.0.0.1:0").map_err(|error| anyhow!(error))?;
-    let viewer = Arc::new(Viewer {
-        remote: Remote::new(&format!("http://127.0.0.1:{port}"), &token),
-        startup: Default::default(),
-        key: random_hex(12)?,
-        resume: None,
-        host: server.server_addr().to_string(),
-        ended: Default::default(),
-        silence: Default::default(),
-    });
     // The test runner creates two disposable checkouts and a bare remote.
     // Never start a real watcher on a user-supplied project or network URL.
     let dir = PathBuf::from(std::env::var_os("SWIFTBRIDGE_VIEWER").context("test page missing")?)
@@ -31,9 +22,26 @@ fn serve_loopback_viewer() -> Result<()> {
             Some(&dir),
         )? != "../origin.git"
         || !dir.join(".git/relay-fixture").is_file()
+        || std::env::var_os("SWIFTBRIDGE_HOME").map(PathBuf::from)
+            != Some(dir.with_file_name("settings"))
     {
         bail!("invalid local watch fixture");
     }
+    let slot = resume::Slot::new(&dir, &Config::load(&dir)?, "test/demo", "main")
+        .context("could not register the test viewer")?;
+    let local = server
+        .server_addr()
+        .to_ip()
+        .context("missing viewer address")?;
+    let viewer = Arc::new(Viewer {
+        remote: Remote::new(&format!("http://127.0.0.1:{port}"), &token),
+        startup: Default::default(),
+        key: random_hex(12)?,
+        resume: Some(slot.publish(local.port(), 600, true)?),
+        host: local.to_string(),
+        ended: Default::default(),
+        silence: Default::default(),
+    });
     let watching = Arc::new(AtomicBool::new(true));
     let worker = {
         let source = LiveSource::new(&dir, "main".into())?;
@@ -44,7 +52,7 @@ fn serve_loopback_viewer() -> Result<()> {
     };
     println!("TEST_VIEWER=http://{}/{}/", viewer.host, viewer.key);
     std::io::stdout().flush()?;
-    let limit = Instant::now() + Duration::from_secs(240);
+    let limit = Instant::now() + Duration::from_secs(300);
     while !viewer.ended.load(Ordering::Relaxed) && Instant::now() < limit {
         let Some(mut req) = server.recv_timeout(Duration::from_millis(100))? else {
             continue;
@@ -68,9 +76,14 @@ fn serve_loopback_viewer() -> Result<()> {
                 }
                 return send(req, 502, "text/plain", vec![], None);
             }
-            handle(req, &viewer);
+            // The driver starts an isolated browser after the second CLI
+            // returns. Never launch the user's default browser from a test.
+            handle_with_opener(req, &viewer, |url| {
+                url == format!("http://{}/{}/", viewer.host, viewer.key)
+            });
         });
     }
+    slot.clear();
     watching.store(false, Ordering::Relaxed);
     worker.join().expect("file watcher stopped unexpectedly");
     if !viewer.ended.load(Ordering::Relaxed) {

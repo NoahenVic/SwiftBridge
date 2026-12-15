@@ -164,6 +164,17 @@ profile. The Rust fixture is compiled only into the test binary. It sets
 up two temporary checkouts and a bare Git repository. The test only allows
 Git's local file transport.
 
+To measure reopening a live session, build the debug CLI with
+`cargo build --offline --locked --bin sb -j 2`. Then add `--resume 3` to
+the relay check. After the first browser closes, a separate `sb sim --resume`
+process asks the original viewer to open its own address. The test substitutes
+a fresh headless browser profile for the system browser. Each measurement
+starts before launching the second CLI. `cli_ms` ends when it exits, `app_ms`
+when the page accepts input and shows the current color, and `response_ms`
+when a single tap visibly changes that color. These checks use the same
+running app and watcher every time. Add `--info-delay-ms 400` to delay
+each status reply during reopening and inspect `info_requests`.
+
 Chrome encodes short H.264 clips before the measurement. The Python agent
 plays the clips, receives browser input through the CLI, and switches clips
 when the test app changes color or turns. The test checks input counts,

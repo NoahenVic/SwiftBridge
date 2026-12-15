@@ -1,6 +1,6 @@
 """Local Chrome -> Rust viewer -> Python agent -> synthetic H.264 demo.
 
-Run python -B tests/relay_check.py [--stall 108] [--fixed] [--motion 30].
+Run python -B tests/relay_check.py [--stall 108] [--fixed] [--motion 30] [--resume 3].
 Needs an offline Cargo build and Chrome or Edge. It never dispatches a
 workflow or starts Xcode.
 """
@@ -52,9 +52,14 @@ def project(folder):
         git(cwd, "init", "-q", "-b", "main")
         git(cwd, "remote", "add", "origin", "../origin.git")
     (source / ".git/relay-fixture").touch()
+    # Give the resume lookup a project identity. Only local Git transport
+    # is allowed, and all pushes continue going to the disposable bare repo.
+    git(source, "remote", "set-url", "--push", "origin", "../origin.git")
+    git(source, "remote", "set-url", "origin", "https://github.com/test/demo.git")
     git(source, "config", "user.name", "SwiftBridge test")
     git(source, "config", "user.email", "test@example.invalid")
     (source / ".gitignore").write_text(".swiftbridge/\n")
+    (source / "swiftbridge.toml").write_text("[app]\nname = 'Demo'\n")
     (source / "Demo.swift").write_text(EDITS["red"])
     git(source, "add", "-A")
     git(source, "commit", "-q", "-m", "Initial color")
@@ -204,6 +209,10 @@ class Handler(agent.Handler):
     def do_GET(self):
         if self.path.startswith("/frame?"):
             self.server.pictures += 1
+        if self.path == "/info" and self.server.resume:
+            with self.server.lock:
+                self.server.probes += 1
+            time.sleep(self.server.delay_ms / 1000)
         if agent.DEVICE.offline:
             if self.allowed():
                 self.reply(504, b"", "text/plain")
@@ -239,7 +248,7 @@ class Handler(agent.Handler):
         self.reply(200, {"taps": demo.taps, "typed": demo.typed(),
                          "streams": self.server.streams, "pictures": self.server.pictures,
                          "fixed": demo.fixed, "turns": demo.turns, "delta_turns": demo.delta_turns,
-                         "frames": demo.frames,
+                         "frames": demo.frames, "resume": self.server.resume,
                          "blocked": len(self.server.blocked), "launches": agent.REBUILD.launches,
                          "compiling": agent.REBUILD.compiling.is_set(),
                          "finished": demo.motion.is_set(), "stall": self.server.stall})
@@ -247,8 +256,33 @@ class Handler(agent.Handler):
             self.server.result.put(command["result"])
 
 
-def check(folder, stall, fixed, motion):
+def reopen(cli, server, settings, address):
+    """Reopen the original watcher from a separate CLI with no test token."""
+    before = agent.DEVICE.taps
+    env = dict(os.environ, SWIFTBRIDGE_HOME=str(settings), GH_CONFIG_DIR=str(settings / "gh"))
+    env.pop("SWIFTBRIDGE_TEST_TOKEN", None)
+    env.pop("SWIFTBRIDGE_VIEWER", None)
+    server.probes = 0
+    server.resume = {"color": agent.DEVICE.color, "started": time.time_ns() // 1_000_000}
+    began = time.monotonic()
+    result = subprocess.run([cli, "sim", "--resume"], cwd=server.source.parent, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+    cli_ms = round((time.monotonic() - began) * 1000)
+    assert result.returncode == 0 and b"Reopened the active simulator" in result.stdout, "resume failed"
+    assert all(value.encode() not in result.stdout for value in (agent.TOKEN, address, address.split("/")[-2]))
+    report = run_browser(address, server.result, timeout=15, emit=False)
+    assert agent.DEVICE.taps == before + 1, "resume missed or duplicated a tap"
+    return {"cli_ms": cli_ms, "app_ms": report["app_ms"], "response_ms": report["response_ms"],
+            "info_delay_ms": server.delay_ms, "info_requests": server.probes}
+
+
+def check(folder, stall, fixed, motion, resumes, delay_ms):
     source, runner = project(folder)
+    settings = folder / "settings"
+    settings.mkdir()
+    binary = ROOT / "target/debug" / ("sb.exe" if os.name == "nt" else "sb")
+    if resumes and not binary.is_file():
+        raise RuntimeError("Run cargo build --locked --offline --bin sb before --resume")
     agent.TOKEN = secrets.token_hex(32)
     agent.STOP_FILE = str(folder / "stop")
     agent.WORKSPACE = str(runner)
@@ -271,8 +305,11 @@ def check(folder, stall, fixed, motion):
         server.source = source
         server.blocked = set()
         server.stall = stall
+        server.resume = None
+        server.delay_ms = delay_ms
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = dict(os.environ, SWIFTBRIDGE_VIEWER=str(viewer), SWIFTBRIDGE_TEST_TOKEN=agent.TOKEN,
+        env = dict(os.environ, SWIFTBRIDGE_HOME=str(settings),
+                   SWIFTBRIDGE_VIEWER=str(viewer), SWIFTBRIDGE_TEST_TOKEN=agent.TOKEN,
                    SWIFTBRIDGE_TEST_AGENT_PORT=str(server.server_port))
         command = ["cargo", "test", "--offline", "--locked", "-j", "2", "--quiet", "--lib",
                    "relay_test::serve_loopback_viewer", "--", "--ignored", "--nocapture"]
@@ -285,7 +322,11 @@ def check(folder, stall, fixed, motion):
                 raise RuntimeError("Rust viewer did not start")
             address = match.group(1)
             try:
-                run_browser(address + "#benchmark", server.result, timeout=85 + stall + motion)
+                report = run_browser(address + "#benchmark", server.result, timeout=85 + stall + motion,
+                                     emit=False)
+                if resumes:
+                    report["resume"] = [reopen(binary, server, settings, address) for _ in range(resumes)]
+                print(json.dumps(report, indent=2))
             finally:
                 local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with local.open(urllib.request.Request(address + "stop", data=b"{}"), timeout=5) as reply:
@@ -300,10 +341,16 @@ if __name__ == "__main__":
     parser.add_argument("--stall", type=float, default=1.5)
     parser.add_argument("--fixed", action="store_true", help="turn inside a fixed-size window")
     parser.add_argument("--motion", type=int, default=6, help="seconds of moving video, from 2 to 30")
+    parser.add_argument("--resume", nargs="?", type=int, default=0, const=1, choices=range(1, 6),
+                        help="reopen the same session with target/debug/sb and a fresh browser")
+    parser.add_argument("--info-delay-ms", type=int, default=0,
+                        help="simulate extra latency for each Mac status request during --resume")
     options = parser.parse_args()
     if not 0.1 <= options.stall <= 120:
         parser.error("--stall must be between 0.1 and 120 seconds")
     if not 2 <= options.motion <= 30:
         parser.error("--motion must be between 2 and 30 seconds")
+    if not 0 <= options.info_delay_ms <= 2000 or (options.info_delay_ms and not options.resume):
+        parser.error("--info-delay-ms requires --resume and a delay between 0 and 2000 ms")
     with tempfile.TemporaryDirectory() as work:
-        check(Path(work), options.stall, options.fixed, options.motion)
+        check(Path(work), options.stall, options.fixed, options.motion, options.resume, options.info_delay_ms)

@@ -63,13 +63,7 @@
   }
 
   async function check() {
-    const clips = {};
-    const { fixed, frames: sent } = await fixture();
-    for (const name of ["red", "green", "blue", "red-wide", "green-wide"])
-      clips[name] = await clip(Array(name === "red" ? 40 : 1).fill(name), fixed);
-    if (fixed) clips.turns = await clip(["green", "green-wide", "red-wide", "red", "green",
-      "green-wide", "red-wide", "red", "green", "red"], true);
-    const { stall } = await fixture({ clips });
+    const { fixed, frames: sent, resume } = await fixture();
     const video = document.getElementById("video");
     const surface = document.getElementById("surface");
     surface.setPointerCapture = () => {}; // No physical mouse in the test.
@@ -83,6 +77,24 @@
         clientY: box.top + box.height * y,
       }));
     }
+    if (resume) {
+      // The app was already running when the other CLI opened this page.
+      // Count the first usable frame and require a visible response.
+      const channel = resume.color === "red" ? 0 : 1;
+      await until(() => sees(channel), "resume missed the current app color");
+      const app_ms = Date.now() - resume.started;
+      click();
+      await until(() => sees(1 - channel), "first tap after resume did not change the app");
+      const response_ms = Date.now() - resume.started;
+      return fixture({ result: { ok: true, app_ms, response_ms } });
+    }
+
+    const clips = {};
+    for (const name of ["red", "green", "blue", "red-wide", "green-wide"])
+      clips[name] = await clip(Array(name === "red" ? 40 : 1).fill(name), fixed);
+    if (fixed) clips.turns = await clip(["green", "green-wide", "red-wide", "red", "green",
+      "green-wide", "red-wide", "red", "green", "red"], true);
+    const { stall } = await fixture({ clips });
     await until(() => sees(0), "initial red frame missing");
     click();
     await until(() => sees(1), "tap did not turn the demo green");

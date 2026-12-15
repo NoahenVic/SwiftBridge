@@ -1557,7 +1557,11 @@ fn send_with(request: Request, status: u16, kind: &str, body: Vec<u8>, extra: Ve
 
 /// Serves one request from the viewer page: the page itself, or a call that
 /// is passed on to the agent with the session's token added.
-fn handle(mut request: Request, viewer: &Viewer) {
+fn handle(request: Request, viewer: &Viewer) {
+    handle_with_opener(request, viewer, |url| build::try_open(url.as_ref()).is_ok());
+}
+
+fn handle_with_opener(mut request: Request, viewer: &Viewer, open: impl FnOnce(&str) -> bool) {
     let not_found =
         |request: Request| send(request, 404, "text/plain", b"not found".to_vec(), None);
 
@@ -1568,7 +1572,7 @@ fn handle(mut request: Request, viewer: &Viewer) {
         .iter()
         .any(|h| h.field.equiv("Host") && h.value.as_str() == viewer.host);
     if right_host && resume::accepts(&request, viewer.resume.as_deref()) {
-        return resume::answer(request, viewer, |url| build::try_open(url.as_ref()).is_ok());
+        return resume::answer(request, viewer, open);
     }
     let url = request.url().to_string();
     let prefix = format!("/{}/", viewer.key);

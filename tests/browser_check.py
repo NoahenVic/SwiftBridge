@@ -75,7 +75,7 @@ def check():
             server.shutdown()
 
 
-def run_browser(address, result, timeout=45):
+def run_browser(address, result, timeout=45, *, emit=True):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
         command = [browser(), "--headless=new", "--no-first-run", "--no-default-browser-check",
                    "--disable-extensions", "--disable-background-networking", "--disable-sync",
@@ -93,7 +93,8 @@ def run_browser(address, result, timeout=45):
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
-        print(json.dumps(report, indent=2))
+        if emit:
+            print(json.dumps(report, indent=2))
         assert report.get("ok"), report
         return report
 

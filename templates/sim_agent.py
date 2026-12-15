@@ -1925,24 +1925,58 @@ class Rebuild:
             raise
         if self.superseded():
             return
-        apps = sorted(glob.glob(os.path.join(
-            WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
-        if not apps:
-            raise BuildFailed(["the build produced no .app bundle"])
-        with open(os.path.join(apps[0], "Info.plist"), "rb") as file:
-            bundle = plistlib.load(file)["CFBundleIdentifier"]
+        app, bundle = self.product(projects[0])
         if self.superseded():
             return
         # Once installation has begun, always finish the launch. A failed
         # launch leaves no known-good installed commit to skip on a retry.
         self.built = ""
-        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 150)
+        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, app], 150)
         with self.lock:
             self.timings["launch_started_us"] = VIDEO.clock_us()
         APP.launched(bundle, self.step("Launching", APP.launching(bundle), 90))
         with self.lock:
             self.timings["launched_us"] = VIDEO.clock_us()
         self.built, self.did = commit, "built"
+
+    def product(self, project):
+        """A renamed product can leave an earlier .app in DerivedData,
+        even with the same bundle ID. Ask Xcode only on ambiguous builds."""
+        apps = glob.glob(os.path.join(WORKSPACE, "build", "Build", "Products",
+                                      "Debug-iphonesimulator", "*.app"))
+        if not apps:
+            raise BuildFailed(["the build produced no .app bundle"])
+        expected = None
+        if len(apps) > 1:
+            query = ["xcodebuild", "-project", project, "-scheme", SCHEME, "-configuration", "Debug",
+                     "-destination", f"id={SIM_UDID}", "-derivedDataPath", "build", "-showBuildSettings", "-json"]
+            try:
+                targets = json.loads(self.step("Choosing the app", query, 120))
+                products = [target["buildSettings"] for target in targets]
+                products = [s for s in products if s.get("PRODUCT_TYPE") == "com.apple.product-type.application"]
+            except BuildFailed as failure:
+                # Keep the timeout diagnostic, but never forward a dump
+                # of the project's build settings to the viewer.
+                if failure.mac:
+                    raise
+                raise BuildFailed(["Xcode could not list the products of the selected scheme."]) from None
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise BuildFailed(["Could not read the app target from Xcode's build settings."]) from None
+            if len(products) > 1 and APP.bundle:
+                products = [s for s in products if s.get("PRODUCT_BUNDLE_IDENTIFIER") == APP.bundle]
+            if len(products) != 1:
+                raise BuildFailed(["Several apps were found. Check that the selected scheme builds one iOS app."])
+            expected = products[0].get("PRODUCT_BUNDLE_IDENTIFIER")
+            name = products[0].get("WRAPPER_NAME")
+            apps = [app for app in apps if os.path.basename(app) == name]
+            if not apps or not expected:
+                raise BuildFailed(["The app produced by the selected scheme is missing. Check its product name."])
+        app = apps[0]
+        with open(os.path.join(app, "Info.plist"), "rb") as file:
+            bundle = plistlib.load(file)["CFBundleIdentifier"]
+        if expected is not None and bundle != expected:
+            raise BuildFailed(["The built app does not match the selected scheme's bundle identifier."])
+        return app, bundle
 
     def compile(self, project):
         """Builds the app for the session's simulator.

@@ -1186,11 +1186,17 @@ def check_live_saves(folder):
     rebuild.commit = Mock(side_effect=["first", "latest", "bad", "recovered", "installing",
                                        "newer", "retry", "retry"])
     commands = []
+    settings = None
 
     def run(command, **options):
         assert command[:3] == ["nice", "-n", "15"]
         commands.append(command[3:])
         if command[3] == "xcodebuild":
+            if "-showBuildSettings" in command:
+                assert "-json" in command and command[command.index("-scheme") + 1] == "Demo"
+                assert "Debug" in command and "id=test" in command
+                assert settings is not None, "the only app needs no extra Xcode query"
+                return settings
             assert command[command.index("-jobs") + 1] == "2"
             assert "COMPILER_INDEX_STORE_ENABLE=NO" in command
             if rebuild.covering == 1:
@@ -1260,6 +1266,39 @@ def check_live_saves(folder):
         assert [c[2] for c in commands if c[0] == "xcrun"] == ["install", "launch"]
         assert rebuild.report()["state"] == "ok" and rebuild.built == "retry"
         assert running.launched.call_count == 5
+
+        # A product rename can leave the old bundle first alphabetically.
+        # Both products can have the same identifier. Only the scheme says
+        # which one the user just built.
+        renamed = app.with_name("Zomer Demo.app")
+        renamed.mkdir()
+        (renamed / "Info.plist").write_bytes((app / "Info.plist").read_bytes())
+        def products(*targets):
+            return Ran(0, json.dumps([{"buildSettings": item} for item in targets]))
+
+        rebuild.commit = Mock(side_effect=["rename", "uncertain", "missing", "conflict", "multiple", "invalid"])
+        running.bundle = "example.demo"
+        target = {"PRODUCT_TYPE": "com.apple.product-type.application", "WRAPPER_NAME": renamed.name,
+                  "PRODUCT_BUNDLE_IDENTIFIER": "example.demo"}
+        settings = products(target, {"PRODUCT_TYPE": "com.apple.product-type.framework",
+                                     "WRAPPER_NAME": "Lib.framework"})
+        commands.clear()
+        rebuild.ask()
+        rebuild.work()
+        installs = [c[-1] for c in commands if c[:3] == ["xcrun", "simctl", "install"]]
+        assert installs == [str(renamed)], installs
+        assert rebuild.built == "rename"
+        for settings in (Ran(1, "private build setting"),
+                         products(dict(target, WRAPPER_NAME="Gone.app")),
+                         products(dict(target, PRODUCT_BUNDLE_IDENTIFIER="other")),
+                         products(target, dict(target, WRAPPER_NAME=app.name)),
+                         Ran(0, "private build setting")):
+            commands.clear()
+            rebuild.ask()
+            rebuild.work()
+            assert rebuild.report()["state"] == "failed" and rebuild.built == "rename"
+            assert "private build setting" not in str(rebuild.report())
+            assert not any(c[0] == "xcrun" for c in commands), commands
         for value in (42, "", "refs/heads/main", ["a" * 24]):
             try:
                 rebuild.ask({"id": value})

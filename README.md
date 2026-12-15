@@ -803,6 +803,12 @@ If installation has already started, the Mac finishes launching that
 version before building the latest change. After a compiler error the
 running app stays available while you fix it.
 
+If a product rename leaves multiple `.app` folders after a rebuild,
+SwiftBridge asks Xcode for the selected scheme's
+[bundle filename](https://developer.apple.com/library/archive/documentation/DeveloperTools/Reference/XcodeBuildSettingRef/1-Build_Setting_Reference/build_setting_ref.html)
+and checks its identifier before installation. If the choice is unclear,
+the running app stays in place. A single product needs no extra query.
+
 Hover over the build status in the viewer for timings, including detection,
 Git sync, compilation and relaunch. The time on the status itself covers
 the Mac's work. When an edit has a recent file timestamp and video was

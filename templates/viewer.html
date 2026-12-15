@@ -508,7 +508,7 @@
     } else setAway(true);
   }
 
-  async function loadInfo() {
+  async function loadInfo(opening = false) {
     if (ended || infoBusy) return;
     infoBusy = true;
     const began = performance.now();
@@ -516,7 +516,8 @@
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), 10000);
     try {
-      const reply = await fetch(base + "info", { cache: "no-store", signal: deadline.signal });
+      const headers = opening ? { "X-SwiftBridge-Initial": "1" } : {};
+      const reply = await fetch(base + "info", { cache: "no-store", signal: deadline.signal, headers });
       if (ended) return;
       connectionLostAt = null;
       if (!reply.ok) {
@@ -526,7 +527,8 @@
       const update = await reply.json();
       if (ended) return;
       info = update;
-      window.swiftBridgeBenchmark?.session(info, performance.now() - began);
+      const local = reply.headers?.get("X-SwiftBridge-Initial") === "1";
+      window.swiftBridgeBenchmark?.session(info, local ? null : performance.now() - began);
       lastContact = performance.now();
       setAway(false);
       // Silence is expected on a still screen. If the Mac has advanced
@@ -1165,11 +1167,11 @@
     }
   });
 
-  // The proxy already contacted the agent. Start opening video while the
-  // metadata travels through the tunnel instead of paying a full extra trip.
+  // The CLI just checked the agent. Ask for that reply once, in parallel
+  // with the first picture. Recovery and periodic checks always go live.
   watchVideo();
   watchScreen();
-  loadInfo();
+  loadInfo(true);
 </script>
 </body>
 </html>

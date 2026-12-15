@@ -175,6 +175,19 @@ when a single tap visibly changes that color. These checks use the same
 running app and watcher every time. Add `--info-delay-ms 400` to delay
 each status reply during reopening and inspect `info_requests`.
 
+On 15 December 2026 a Windows debug build and headless Chrome reopened the
+same local demo with a 1,200 ms delay on each agent status request. Before
+reusing the CLI's opening check, all three trials made two requests. The
+median command-to-response time was 2.95 s (2.95–2.98 s). After the change
+all six trials made one request. The median was 2.63 s (2.60–3.53 s), with
+the slowest trial spending 2.04 s in the CLI itself. These are warm session
+results with an artificial delay. They exclude GitHub and simulator startup.
+
+The window viewer can use the CLI's opening status once if it is less than
+two seconds old. It still waits for a current picture before accepting
+input. This local reply does not contribute to `info_round_trip_ms`.
+Periodic checks, reconnects and WebDriverAgent sessions query the Mac.
+
 Chrome encodes short H.264 clips before the measurement. The Python agent
 plays the clips, receives browser input through the CLI, and switches clips
 when the test app changes color or turns. The test checks input counts,

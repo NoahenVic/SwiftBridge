@@ -267,15 +267,16 @@ pub(super) fn accepts(request: &Request, nonce: Option<&str>) -> bool {
 }
 
 pub(super) fn answer(request: Request, viewer: &Viewer, open: impl FnOnce(&str) -> bool) {
-    let remaining = viewer
+    let current = viewer
         .remote
         .get("/info")
         .ok()
         .filter(|reply| reply.status == 200)
         .and_then(|reply| serde_json::from_slice::<serde_json::Value>(&reply.body).ok())
-        .and_then(|info| info["seconds_left"].as_u64())
-        .filter(|seconds| *seconds > 0 && !viewer.ended.load(Ordering::Relaxed));
-    if let Some(seconds) = remaining {
+        .and_then(|info| Some((info["seconds_left"].as_u64()?, info)))
+        .filter(|(seconds, _)| *seconds > 0 && !viewer.ended.load(Ordering::Relaxed));
+    if let Some((seconds, info)) = current {
+        viewer.prepare_open(info, std::time::Instant::now());
         if open(&format!("http://{}/{}/", viewer.host, viewer.key)) {
             let left = super::header("X-SwiftBridge-Seconds", &seconds.to_string());
             return super::send(request, 200, "text/plain", vec![], Some(left));
@@ -386,6 +387,7 @@ mod tests {
             key: "private-viewer-key".into(),
             resume: Some(nonce.clone()),
             startup: Default::default(),
+            initial: Default::default(),
             silence: Default::default(),
             ended: Default::default(),
         };

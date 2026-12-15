@@ -373,7 +373,24 @@ async function checkBenchmark() {
 
 async function check() {
   await checkBenchmark();
+  const normal = context.fetch;
+  const trips = [];
+  context.window.swiftBridgeBenchmark = { session: (_, trip) => trips.push(trip) };
+  context.fetch = async (path, request) => {
+    const reply = await normal(path, request);
+    if (path === "/info") {
+      const initial = request.headers?.["X-SwiftBridge-Initial"];
+      reply.headers = { get: key => key === "X-SwiftBridge-Initial" && initial };
+    }
+    return reply;
+  };
   await vm.runInContext(script, context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert(!context.canAct(), "opening status alone must not enable input");
+  await context.loadInfo();
+  assert.deepEqual(trips, [null, 0], "only initial status is local and excluded from tunnel timings");
+  delete context.window.swiftBridgeBenchmark;
+  context.fetch = normal;
   context.firstPicture();
   const setup = context.startupDetails({ cores: 5, startup: {
     started_at_ms: 1000, assigned_at_ms: 13000, queue_s: 9, install_s: 4, connect_ms: 1123 },

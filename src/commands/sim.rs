@@ -103,6 +103,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
     ),
 ];
 const VIEWER: &str = include_str!("../../templates/viewer.html");
+const INITIAL_INFO: &str = "X-SwiftBridge-Initial";
 
 /// The largest reply accepted from the agent; a frame is far smaller.
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
@@ -383,6 +384,7 @@ fn session(
         live.clear();
         bail!("cannot find the local viewer's port");
     };
+    let ready_at = Instant::now();
     let mut startup = startup_times(run, &job, started);
     startup["connect_ms"] = (connecting.elapsed().as_millis() as u64).into();
     let seconds = info["seconds_left"].as_u64().unwrap_or(600);
@@ -391,6 +393,7 @@ fn session(
     let viewer = Arc::new(Viewer {
         remote: remote.clone(),
         startup,
+        initial: Default::default(),
         key: random_hex(12)?,
         resume: slot.and_then(|slot| match slot.publish(port, seconds, automatic) {
             Ok(nonce) => Some(nonce),
@@ -455,6 +458,7 @@ fn session(
         style("End it from the viewer, or press Ctrl+C here.").dim()
     ));
     if !args.no_open {
+        viewer.prepare_open(info, ready_at);
         build::open(address.as_ref());
     }
 
@@ -1458,6 +1462,9 @@ fn from_tunnel(status: u16, kind: &str) -> bool {
 struct Viewer {
     remote: Remote,
     startup: Value,
+    /// One status reply already fetched by startup or resume. Only a
+    /// newly opened page can use it, never a recovery probe or MCP call.
+    initial: Mutex<Option<(Instant, Value)>>,
     /// Random part of the viewer's address.
     key: String,
     /// A separate ticket can only ask this process to reopen its viewer.
@@ -1470,6 +1477,31 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn prepare_open(&self, info: Value, received: Instant) {
+        if let Ok(mut initial) = self.initial.lock() {
+            *initial = Some((received, info));
+        }
+    }
+
+    fn initial_info(&self) -> Option<Vec<u8>> {
+        let (received, mut info) = self.initial.lock().ok()?.take()?;
+        let age = received.elapsed();
+        let seconds = info["seconds_left"].as_u64()?;
+        // A normal page asks every two seconds. If the browser took that
+        // long to launch, the session is ending, or input depends on the
+        // device's current size in points, ask the agent again.
+        if age >= Duration::from_secs(2)
+            || seconds <= 2
+            || self.ended.load(Ordering::Relaxed)
+            || info["mode"] != "window"
+        {
+            return None;
+        }
+        info["seconds_left"] = (seconds - age.as_secs()).into();
+        info["startup"] = self.startup.clone();
+        serde_json::to_vec(&info).ok()
+    }
+
     fn info(&self) -> Result<Reply> {
         let mut reply = self.remote.get("/info")?;
         if reply.status == 200 {
@@ -1603,7 +1635,26 @@ fn handle_with_opener(mut request: Request, viewer: &Viewer, open: impl FnOnce(&
             );
         }
         (Method::Get, "input") => return relay_input(request, viewer),
-        (Method::Get, "info") => viewer.info(),
+        (Method::Get, "info") => {
+            if request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv(INITIAL_INFO) && h.value.as_str() == "1")
+            {
+                if let Some(body) = viewer.initial_info() {
+                    // This is a local answer, not evidence that the tunnel
+                    // has recovered or a pending rebuild should be retried.
+                    return send(
+                        request,
+                        200,
+                        "application/json",
+                        body,
+                        Some(header(INITIAL_INFO, "1")),
+                    );
+                }
+            }
+            viewer.info()
+        }
         (Method::Get, "frame-time") => {
             let Some(stamp) = query
                 .strip_prefix("us=")
@@ -2076,6 +2127,7 @@ mod tests {
                 let viewer = Viewer {
                     remote: Remote::new(&format!("ws://{mac}"), "test"),
                     startup: Value::Null,
+                    initial: Default::default(),
                     key: "test".into(),
                     resume: None,
                     host: local.to_string(),
@@ -2098,8 +2150,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_new_window_page_can_use_the_recent_status_once() {
+        let viewer = Viewer {
+            remote: Remote::new("http://127.0.0.1:1", "test"),
+            startup: serde_json::json!({"queue_s": 15}),
+            initial: Default::default(),
+            key: "test".into(),
+            resume: None,
+            host: "127.0.0.1:1".into(),
+            ended: Default::default(),
+            silence: Default::default(),
+        };
+        let status = |mode: &str, seconds| serde_json::json!({"mode":mode, "seconds_left":seconds});
+        let now = Instant::now();
+        viewer.prepare_open(status("window", 45), now - Duration::from_secs(1));
+        let first: Value = serde_json::from_slice(&viewer.initial_info().unwrap()).unwrap();
+        assert_eq!(first["seconds_left"], 44);
+        assert_eq!(first["startup"]["queue_s"], 15);
+        assert!(viewer.initial_info().is_none());
+        for (mode, left, age) in [("window", 40, 2), ("webdriver", 40, 0), ("window", 2, 0)] {
+            viewer.prepare_open(status(mode, left), now - Duration::from_secs(age));
+            assert!(viewer.initial_info().is_none());
+        }
+        viewer.prepare_open(status("window", 45), now);
+        viewer.ended.store(true, Ordering::Relaxed);
+        assert!(viewer.initial_info().is_none());
+    }
+
+    #[test]
     fn the_viewer_knows_the_status_for_a_mac_out_of_reach() {
         assert!(VIEWER.contains(&format!("const AWAY = {AWAY};")));
+        assert!(VIEWER.contains(INITIAL_INFO));
     }
 
     #[test]

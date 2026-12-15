@@ -36,6 +36,7 @@ fn serve_loopback_viewer() -> Result<()> {
     let viewer = Arc::new(Viewer {
         remote: Remote::new(&format!("http://127.0.0.1:{port}"), &token),
         startup: Default::default(),
+        initial: Default::default(),
         key: random_hex(12)?,
         resume: Some(slot.publish(local.port(), 600, true)?),
         host: local.to_string(),

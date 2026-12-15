@@ -230,11 +230,12 @@ SwiftBridge keeps partial downloads out of the numbered folders. If a
 successful download reuses a run number, the CLI prints the folder where
 it kept the previous results.
 
-Which simulators exist depends on the Xcode on the Mac, so the list comes from
-there: every build and session reports it, and the CLI keeps the latest. The
-choice is saved as `device` in the app's `swiftbridge.toml`. If the requested
-model is missing, the Mac usually picks an available iPhone Pro and tells you.
-For `sb build --device "iPhone Duo"` it stops if the Duo is unavailable.
+Each build or live session reports the simulators available in that Mac's
+Xcode. The CLI keeps the latest list. Both `sb build` and `sb sim` match
+model names regardless of case and show Apple's spelling. Set a default
+with `sb device` to save `device` in the app's `swiftbridge.toml`.
+If the requested model is missing, the Mac usually picks an available
+iPhone Pro and tells you. A request for an unavailable iPhone Duo stops.
 That way a screenshot for the store always comes from the requested model.
 The default Duo build captures the outer display in `screenshot.png`. For
 both panels in one build, use an Xcode 27.1 or later runner with Device Hub
@@ -250,11 +251,11 @@ dimensions reverse in landscape. The original `screenshot.png` and JPEG
 preview still show the outer screen. SwiftBridge switches panels, brings
 the app forward and checks the size and brightness of each capture. If
 the simulator reports a process ID, the Mac also checks that the app
-has not exited.
-For `--both-displays`, the CLI also checks the PNG dimensions and end
-markers after downloading. Check the app content in both files before
-uploading them. The optional capture needs macOS Accessibility access for
-Device Hub's pose buttons.
+is still running. With `--both-displays`, the CLI verifies the dimensions
+and [PNG chunk checksums](https://www.w3.org/TR/png-3/#5Chunk-layout)
+of all three downloads before replacing previous results. Check the app
+content in both captures before uploading them. The optional capture
+needs macOS Accessibility access for Device Hub's pose buttons.
 
 What the CLI remembers between runs (your apps, where new ones go, the
 simulator list, publishing settings and whether you agreed to the sideload
@@ -652,9 +653,8 @@ It asks the original process to open its viewer again. It never pushes
 files or starts a GitHub run. If startup is still in progress, it points
 you to the original terminal. If the Mac is briefly unreachable, leave that
 terminal open and retry `sb sim --resume` once the connection recovers.
-The original watcher and time limit stay
-in effect. After **End session**, Ctrl+C, expiry or three idle minutes,
-you need a new session.
+The original watcher and time limit stay in effect. After **End session**,
+Ctrl+C, expiry or three idle minutes, you need a new session.
 
 In an interactive terminal, plain `sb sim` also checks for an existing
 session. The checkout, repository, branch, scheme, runner and configured
@@ -773,8 +773,8 @@ To check input and frame delivery locally, run `node tests/viewer_check.js`
 and optionally `python tests/browser_check.py` from the SwiftBridge checkout.
 The second check uses a temporary Chrome or Edge profile and real H.264
 decoding with synthetic frames. `python -B tests/relay_check.py` also runs
-the Rust relay and the Python agent locally. For measurements through the tunnel, see
-[Measuring a live session](docs/live-benchmarks.md).
+the Rust relay and the Python agent locally. For measurements through
+the tunnel, see [Measuring a live session](docs/live-benchmarks.md).
 
 While a session is open, SwiftBridge watches your project. Save a file and the
 change is pushed, the app is rebuilt on the same Mac and launched again in the
@@ -793,11 +793,12 @@ Save again during the outage and the next sync includes the newer edit.
 If the Mac loses its connection to GitHub while fetching a successful
 push, it can retry twice within the original two-minute fetch limit.
 Authentication and branch errors go straight to the viewer.
+
 The Mac compiles one revision at a time. A newer save skips any pending
 retry for the previous version and prevents it from being installed.
 If installation has already started, the Mac finishes launching that
-version before building the latest change.
-After a compiler error the running app stays available while you fix it.
+version before building the latest change. After a compiler error the
+running app stays available while you fix it.
 
 Hover over the build status in the viewer for timings, including detection,
 Git sync, compilation and relaunch. The time on the status itself covers

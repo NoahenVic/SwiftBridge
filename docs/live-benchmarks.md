@@ -120,6 +120,20 @@ The tunnel tool took 2 seconds and the cold window helper build took
 the second run. Neither trial used a cached helper. GitHub step durations
 include overhead outside the commands. The 90-second target remains open.
 
+The browser report covered 6.2 seconds on one video connection. It
+received 108 frames, decoded 106 and painted 19. The active one-second
+samples spanned 5.0 seconds and averaged 3.6 fps. Of the 108 arrivals,
+89 had no separate paint by the time the report was saved. This count
+includes any dependencies at startup and work still in progress. The
+report saw no sequence gap before receipt. Chrome estimated 1.5 Mbit/s
+downlink and recorded 667 ms for the last status round trip.
+
+The 2,184 ms tap included 1,097 ms between the Mac's input timestamps.
+The matching packet was published 1,687 ms after the press, including
+107 ms of encoding. Browser decode took 308 ms and the wait for paint
+took 2 ms. The short sample missed the tap and motion goals. It cannot
+establish sustained performance or isolate the effects of the network.
+
 After these trials the helper build moved ahead of device selection.
 Small runners can spend up to 20 seconds of their existing helper wait
 before boot. Measure this scheduling change and a cache hit separately
@@ -174,8 +188,11 @@ a fresh headless browser profile for the system browser. Each measurement
 starts before launching the second CLI. `cli_ms` ends when it exits, `app_ms`
 when the page accepts input and shows the current color, and `response_ms`
 when a single tap visibly changes that color. These checks use the same
-running app and watcher every time. Add `--info-delay-ms 400` to delay
-each status reply during reopening and inspect `info_requests`.
+running app and watcher every time. Before the successful trials the
+test also tries reopening during a simulated outage. The command must
+fail without opening the browser or suggesting a replacement session.
+Add `--info-delay-ms 400` to delay each status reply during reopening
+and inspect `info_requests`.
 
 The device label in a reopened tab times the interval from the original
 CLI receiving the reopen request to the first picture. It includes the
@@ -222,8 +239,14 @@ reconnecting and limits repeated attempts on a slow, moving stream.
 The default window changes between 480 × 720 and 720 × 480. Repeat with
 `--fixed` to turn the colored area inside a 720 × 720 window, using one
 encoder across the turns. `delta_turns` counts rotations that arrived as
-dependent frames before another key frame was needed. These are models
-of two window behaviors, not measurements on an iPad or iPhone Duo.
+dependent frames before another key frame was needed. These models test
+window behavior. The two actual devices still need a hosted run each.
+
+The final check blocks both WebSockets and supplies identical JPEGs.
+`jpeg.requests` counts frame requests on a still screen, `sent` counts
+image bodies and `bytes` counts image payloads. The browser must show the
+image, receive a changed color after an HTTP tap and fetch the complete
+picture again after switching back to the tab.
 
 The test edits `Demo.swift` during the interruption. The real file watcher
 commits, pushes and requests a rebuild. The Python agent fetches the latest
@@ -243,3 +266,53 @@ These are local measurements. The fixture simulates the native helper,
 Xcode, installation, launch and the screen response. Hosted results also
 include the tunnel, simulator and the Mac's display capture. Record those
 separately.
+
+## Local results on 15 December 2026
+
+These two Windows tests used headless Chrome, the Rust debug relay,
+local Git and a synthetic display. Both used the same 40 fps source.
+The tests exercised the whole path from browser input to the Python
+agent and back to the canvas. They did not run iOS or Xcode. Reproduce
+them after building the debug CLI as described above.
+
+```powershell
+python -B tests/relay_check.py --motion 30 --resume 3
+python -B tests/relay_check.py --motion 30 --fixed --stall 108 --resume 2
+```
+
+| Measurement | Resizing window | Fixed window |
+| --- | ---: | ---: |
+| Simulated outage | 1.5 s | 108 s |
+| First tap before rotation | 161 ms | 159 ms |
+| Four turns, left, right, right, left | 44, 43, 47, 42 ms | 38, 40, 40, 43 ms |
+| Tap after each turn | 42, 39, 37, 41 ms | 42, 41, 42, 39 ms |
+| Tap before outage, tap after recovery | 42, 37 ms | 44, 39 ms |
+| Status restored to first demo picture | 17 ms | 23 ms |
+| Connection restored to newest edit | 361 ms | 368 ms |
+| Save during outage to newest edit | 1,843 ms | 107,344 ms |
+| Ordinary save to visible change | 1,248 ms | 1,236 ms |
+| Corrected code after a lost fetch | 2,669 ms | 2,574 ms |
+| Last save during a slow compile | 1,568 ms | 1,541 ms |
+| Motion, frames painted / sent | 1,200 / 1,200 | 1,200 / 1,200 |
+| Mean fps, lowest full sample | 40.0, 39.9 | 39.9, 40.0 |
+| Buffered video to current color | 1,776 ms | 1,733 ms |
+| Tap after video caught up | 41 ms | 42 ms |
+| Still JPEGs sent / requested | 1 / 12 | 1 / 12 |
+
+Each run received, decoded and painted all 1,200 motion frames. No
+complete one-second sample fell below 30 fps across 29 samples per run.
+The overall mean includes the last partial interval. All eight turns
+kept the video connection open. All eight off-center taps immediately
+after a turn reached the intended control.
+
+In the 108-second outage, two revisions reached the blocked connection.
+Only the newest launched. Its 107,344 ms from save to display included
+105,522 ms waiting for delivery. In the next ordinary save, detection
+took 256 ms, Git sync 696 ms and the runner checkout 243 ms. The stub
+compiler took 1 ms and the simulated install and launch each rounded to
+0 ms. Actual simulator builds still need measurement on both Mac sizes.
+
+Reopening the running session and seeing the first tap change color
+took 1.38–1.48 seconds across five trials without an added status delay.
+The separate CLI made one live status request per trial. These warm
+measurements exclude the queue, compilation and boot.

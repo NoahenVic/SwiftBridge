@@ -28,10 +28,17 @@ const ARTIFACT: &str = "swiftbridge-output";
 const CURRENT_WORKFLOW: &str = include_str!("../../templates/workflow.yml");
 pub(super) const RUNTIME_FILE: &str = ".github/swiftbridge/sim_runtime.py";
 pub(super) const RUNTIME: &str = include_str!("../../templates/sim_runtime.py");
-// Only upgrade exact copies of the previous release or the Xcode 27 preview.
-const V08_WORKFLOW: &str = "e03081063a0d847de24002761fad4c9bfa109ccb71080def45ae8bc4efe6cf95";
-const PREVIEW_WORKFLOW: &str = "3c1dfa65dcf44e8d56f15e0e92a3e839237645a7a71cd174d7018c5526cc9096";
-const OUTER_WORKFLOW: &str = "7229647538be49016df9f9fe923209ac86ccda8b99fee78cf23c80bf7f9b0c03";
+// Only upgrade exact copies of generated workflows, normalized to LF.
+// The older templates also matched simulator names case-sensitively.
+const PREVIOUS_WORKFLOWS: &[&str] = &[
+    // v0.2.0, v0.3.0–v0.6.0 and v0.7.0–v0.8.0, respectively.
+    "a952886403b7ffbc767733dc6eeb53b44f065f9162a0abe4bc40fb22a5b3cb37",
+    "782a9878ebced62fa55e5a9f23da17aa5e9c1c9fa89e7bf6e4fbf15fd0e3bd35",
+    "e03081063a0d847de24002761fad4c9bfa109ccb71080def45ae8bc4efe6cf95",
+    // Xcode 27 previews.
+    "3c1dfa65dcf44e8d56f15e0e92a3e839237645a7a71cd174d7018c5526cc9096",
+    "7229647538be49016df9f9fe923209ac86ccda8b99fee78cf23c80bf7f9b0c03",
+];
 const PREVIEW_RUNTIMES: &[&str] = &[
     "1d7559f07d4d180ba85d39882b4815ec015aaa2d675628addddd0e18b6f62181",
     "292639e1240aaa304b44aa9e7b2be613114d3d9c4ffb15bcfa57817f093c8fdf",
@@ -251,11 +258,7 @@ fn ensure_workflow(dir: &Path, ipa: bool, both_displays: bool) -> Result<()> {
         .context("cannot read the build workflow")?
         .replace("\r\n", "\n");
     let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-    let generated = text == CURRENT_WORKFLOW
-        || matches!(
-            digest.as_str(),
-            V08_WORKFLOW | PREVIEW_WORKFLOW | OUTER_WORKFLOW
-        );
+    let generated = text == CURRENT_WORKFLOW || PREVIOUS_WORKFLOWS.contains(&digest.as_str());
     if generated {
         check_generated_path(dir, &path)?;
     }

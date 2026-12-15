@@ -1,5 +1,6 @@
 """Exercise the actual CLI with two terminals, fake gh and file-only Git.
 Run after cargo build --bin sb with python tests/launch_check.py.
+Use --upgrades to test generated projects from the local v0.2.0–v0.8.0 tags.
 """
 import json
 import os
@@ -111,7 +112,69 @@ def github(args):
         sys.exit(f"unexpected gh command {call}")
 
 
-def check(base, sb):
+def check_upgrades(base, sb, env):
+    """Run through file installation and stop at an intentionally local origin."""
+    root = Path(__file__).resolve().parents[1]
+    names = {
+        "workflow.yml": "workflows/swiftbridge.yml",
+        "sim.yml": "workflows/swiftbridge-sim.yml",
+        "sim_agent.py": "swiftbridge/sim_agent.py",
+        "sim_screen.swift": "swiftbridge/sim_screen.swift",
+        "sim_runtime.py": "swiftbridge/sim_runtime.py",
+    }
+    current = {name: (root / "templates" / name).read_bytes() for name in names}
+    env = dict(env, GIT_NO_LAZY_FETCH="1", MOCK_RUN="upgrade")
+    config = b"[app]\nname = 'Demo'\n[build]\nrunner = 'macos-latest'\n"
+    failures = []
+    checked = 0
+    for minor in range(2, 9):
+        tag = f"v0.{minor}.0"
+        # These releases predate the shared Python runtime.
+        original = {name: subprocess.check_output(
+            ["git", "show", f"refs/tags/{tag}:templates/{name}"], cwd=root, env=env)
+            for name in names if name != "sim_runtime.py"}
+        old = {name: data.replace(b"\n", b"\r\n") if minor % 2 else data for name, data in original.items()}
+        for action in ("build", "sim", "duo", "custom-build", "custom-sim"):
+            app = base / f"{tag}-{action}"
+            app.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=app, env=env, check=True)
+            subprocess.run(["git", "remote", "add", "origin", "../local.git"], cwd=app, env=env, check=True)
+            (app / "swiftbridge.toml").write_bytes(config)
+            paths = {name: app / ".github" / relative for name, relative in names.items()}
+            before = old.copy()
+            if action == "custom-build":
+                before["workflow.yml"] += b"\n# my changes\n"
+            if action == "custom-sim":
+                before["sim_agent.py"] += b"\n# my changes\n"
+            for name, data in before.items():
+                paths[name].parent.mkdir(parents=True, exist_ok=True)
+                paths[name].write_bytes(data)
+            args = ["sim" if action.endswith("sim") else "build", "--no-open"]
+            if action == "duo":
+                args += ["--device", "iphone duo", "--both-displays"]
+            else:
+                args += ["--device", "ipad pro 13-inch (m5)"]
+            result = subprocess.run([sb, *args], cwd=app, env=env, capture_output=True, timeout=15)
+            expected = before.copy()
+            if action in ("build", "duo"):
+                expected.update({name: current[name] for name in ("workflow.yml", "sim_runtime.py")})
+                if action == "duo":
+                    expected["sim_screen.swift"] = current["sim_screen.swift"]
+            elif action == "sim":
+                expected.update({name: data for name, data in current.items() if name != "workflow.yml"})
+            reason = b"Found local changes" if action == "custom-sim" else b"not a GitHub repository"
+            changed = [name for name, path in paths.items()
+                       if (path.read_bytes() if path.exists() else None) != expected.get(name)]
+            if changed or not result.returncode or reason not in result.stdout + result.stderr:
+                failures.append((tag, action, changed))
+            assert (app / "swiftbridge.toml").read_bytes() == config
+            checked += 1
+    assert (base / "calls").read_text().splitlines() == ["upgrade auth status"] * checked
+    assert not failures, failures
+    print(f"{checked} offline upgrades and customized projects passed across seven releases.")
+
+
+def check(base, sb, upgrades=False):
     bin_dir = base / "bin"
     bin_dir.mkdir()
     # Windows Command::new needs a native executable. The shim just forwards
@@ -128,14 +191,16 @@ def check(base, sb):
     app = base / "app"
     app.mkdir()
     (app / "swiftbridge.toml").write_text("[app]\nname = 'Demo'\n")
-    env = dict(os.environ, MOCK_PYTHON=sys.executable, MOCK_SCRIPT=str(Path(__file__).resolve()),
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GIT_", "GH_", "GITHUB_"))}
+    env.update(MOCK_PYTHON=sys.executable, MOCK_SCRIPT=str(Path(__file__).resolve()),
                MOCK_HOME=str(base), SWIFTBRIDGE_HOME=str(base / "settings"),
                GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, NO_COLOR="1")
-    env.pop("GH_TOKEN", None)
-    env.pop("GITHUB_TOKEN", None)
     env["PATH"] = os.pathsep.join([str(bin_dir), str(Path(shutil.which("git")).parent)])
     assert Path(shutil.which("gh", path=env["PATH"])).samefile(shim)
+    if upgrades:
+        return check_upgrades(base, sb, env)
 
     def git(*args):
         subprocess.run(["git", *args], cwd=app, env=env, check=True)
@@ -221,8 +286,9 @@ if __name__ == "__main__":
         github(sys.argv[2:])
     else:
         default = Path(__file__).resolve().parents[1] / "target/debug/sb"
-        cli = Path(sys.argv[1]) if len(sys.argv) > 1 else default
+        args = [arg for arg in sys.argv[1:] if arg != "--upgrades"]
+        cli = Path(args[0]) if args else default
         if os.name == "nt":
             cli = cli.with_suffix(".exe")
         with tempfile.TemporaryDirectory() as work:
-            check(Path(work), cli.resolve(strict=True))
+            check(Path(work), cli.resolve(strict=True), "--upgrades" in sys.argv[1:])

@@ -458,12 +458,12 @@ The 7 days and the limits of a free Apple ID are Apple's and apply there too.
 
 ### The build's side
 
-`--ipa` goes with either configuration. Release is the one to keep on a phone;
-Debug is larger and slower. Some older projects have a build
-workflow that cannot package an `.ipa`. `swiftbridge build --ipa`
-says so and offers to replace `.github/workflows/swiftbridge.yml` with the
-current one; if you changed that file, copy the `ipa` input and the "Package
-for iPhone" step from [the template](templates/workflow.yml) instead.
+`--ipa` works with both configurations. Use Release on a phone for a
+smaller, faster app. The CLI upgrades recognized, unmodified workflows
+automatically. If a custom workflow cannot package an `.ipa`, the
+interactive CLI offers to replace `.github/workflows/swiftbridge.yml`.
+To keep your changes, copy the `ipa` input and the "Package for iPhone"
+step from [the template](templates/workflow.yml).
 
 ## How it works
 
@@ -482,9 +482,10 @@ under `[build]` in `swiftbridge.toml`. Change only the runner line if you
 already have that section. `sb doctor` warns about
 [retiring macOS 15 images](https://github.com/actions/runner-images/issues/15456).
 
-On the next `sb build`, SwiftBridge updates an unmodified v0.8.0 workflow
-and adds `.github/swiftbridge/sim_runtime.py`. If you edited the workflow,
-compare it with [the build template](templates/workflow.yml) and copy
+On the next `sb build`, SwiftBridge updates an unmodified workflow from
+v0.2.0 through v0.8.0 and adds `.github/swiftbridge/sim_runtime.py`.
+If you edited the workflow, compare it with
+[the build template](templates/workflow.yml) and copy
 [the runtime helper](templates/sim_runtime.py) with it. `sb sim` refreshes
 the generated session files. It checks all four files before writing or
 syncing. If it finds local edits, save the customized files outside the
@@ -1005,11 +1006,11 @@ How it behaves:
   says which of two things is the case: it "was not sent and nothing has
   changed", or it "may or may not have happened", with the advice to look
   before sending it again.
-- After a build the agent gets a small copy of the screenshot, which the build
-  workflow makes. A project created with an earlier version has no such step:
-  there the agent gets the full screenshot when it is under 1.5 MB, and
-  otherwise the file's place on disk. Copying the "Capture screenshot" step
-  from [the template](templates/workflow.yml) adds it.
+- The build workflow makes a small copy of the screenshot for the agent.
+  If a custom workflow skips this step, the agent gets the full screenshot
+  when it is under 1.5 MB, or the path to the file for larger images.
+  Copy the "Capture screenshot" step from [the template](templates/workflow.yml)
+  to add the smaller copy.
 - Everything the agent builds is committed and pushed to the project's
   repository first, exactly as `build` and `sim` do for you. On a private
   repository the runs use your GitHub Actions minutes.
@@ -1038,8 +1039,13 @@ than Linux minutes, so check GitHub's current pricing.
 cargo build --release
 ```
 
-The binary is `target\release\swiftbridge.exe`. A copy built this way is
-updated by building it again; `swiftbridge update` leaves it alone.
+The binary is `target\release\swiftbridge.exe`. Rebuild to update this copy.
+`swiftbridge update` leaves it alone.
+
+To check compatibility with generated projects from v0.2.0 through v0.8.0,
+run `python -B tests/launch_check.py --upgrades target\release\sb.exe`
+with those Git tags available locally. This test uses temporary project
+folders, a stand-in for the GitHub CLI and local Git only.
 
 To package the two Windows programs after the release build, run this from
 PowerShell at the repository root:

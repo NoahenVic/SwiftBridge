@@ -1,7 +1,8 @@
 """Local Chrome -> Rust viewer -> Python agent -> synthetic H.264 demo.
 
-Run python -B tests/relay_check.py [--stall 108]. Needs an offline Cargo
-build and Chrome or Edge. It never dispatches a workflow or starts Xcode.
+Run python -B tests/relay_check.py [--stall 108] [--fixed] [--motion 30].
+Needs an offline Cargo build and Chrome or Edge. It never dispatches a
+workflow or starts Xcode.
 """
 import argparse
 import base64
@@ -71,9 +72,16 @@ class Demo(agent.Window):
     """Replace the Swift helper, retaining live message parsing, input
     ownership and minimum press time in the real Window implementation."""
 
-    def __init__(self):
+    def __init__(self, fixed, motion):
         super().__init__()
-        self.width, self.height = 480, 720
+        self.fixed = fixed
+        self.width, self.height = (720 if fixed else 480), 720
+        self.landscape = False
+        self.turns = []
+        self.delta_turns = 0
+        self.after_turn = False
+        self.frames = 40 * motion
+        self.left, self.top = 117, 41
         self.capture = {"rate": 40}
         self.color = "red"
         self.text = ""
@@ -85,30 +93,49 @@ class Demo(agent.Window):
     def send(self, line):
         if line.startswith("text "):
             self.paste(base64.b64decode(line.split()[1]))
+        elif line.startswith("up "):
+            _, x, y = line.split()
+            self.point = float(x), float(y)
 
     def paste(self, value):
         self.text += value.decode("utf-8")
 
-    def show(self):
-        clip = self.color + ("-wide" if self.width > self.height else "")
-        agent.VIDEO.publish(self.clips[clip][0])
+    def show(self, interaction=False):
+        clip = self.color + ("-wide" if self.landscape else "")
+        # A Duo rotation can be a delta on the original video stream.
+        if self.fixed and interaction and self.taps <= len(self.clips["turns"]):
+            frame = self.clips["turns"][self.taps - 1]
+        else:
+            frame = self.clips[clip][0]
+        agent.VIDEO.publish(frame)
 
     def mouse(self, verb, x, y):
         super().mouse(verb, x, y)
         if verb == "up":
             self.taps += 1
             if y < 0.1:
-                self.width, self.height = self.height, self.width
-                agent.VIDEO.restart(resizing=True)
+                self.turns.append("left" if x < .5 else "right")
+                self.landscape = not self.landscape
+                self.after_turn = True
+                if not self.fixed:
+                    self.width, self.height = self.height, self.width
+                    agent.VIDEO.restart(resizing=True)
             else:
-                assert 0.45 < x < 0.55 and 0.45 < y < 0.55
+                # Check the final screen coordinates sent to the helper.
+                # A center-only tap can hide a stale scale or crop.
+                xx, yy = (.67, .7) if self.after_turn else (.5, .5)
+                self.after_turn = False
+                assert abs(self.point[0] - (117 + xx * (self.width - 1))) < 3, self.point
+                assert abs(self.point[1] - (41 + yy * (self.height - 1))) < 3, self.point
                 self.color = "green" if self.color == "red" else "red"
-            self.show()
+            self.show(interaction=True)
+            if y < 0.1 and agent.VIDEO.group[-1][0] == 0:
+                self.delta_turns += 1
 
     def play(self):
         clip = self.clips["red"]
         start = time.monotonic()
-        for i in range(240):
+        for i in range(self.frames):
             time.sleep(max(0, start + i / 40 - time.monotonic()))
             agent.VIDEO.publish(clip[i % len(clip)])
         self.motion.set()
@@ -202,6 +229,8 @@ class Handler(agent.Handler):
             demo.show()
         self.reply(200, {"taps": demo.taps, "typed": demo.text == "café België naïef 👋🏽",
                          "streams": self.server.streams, "pictures": self.server.pictures,
+                         "fixed": demo.fixed, "turns": demo.turns, "delta_turns": demo.delta_turns,
+                         "frames": demo.frames,
                          "blocked": len(self.server.blocked), "launches": agent.REBUILD.launches,
                          "compiling": agent.REBUILD.compiling.is_set(),
                          "finished": demo.motion.is_set(), "stall": self.server.stall})
@@ -209,7 +238,7 @@ class Handler(agent.Handler):
             self.server.result.put(command["result"])
 
 
-def check(folder, stall):
+def check(folder, stall, fixed, motion):
     source, runner = project(folder)
     agent.TOKEN = secrets.token_hex(32)
     agent.STOP_FILE = str(folder / "stop")
@@ -219,7 +248,7 @@ def check(folder, stall):
     agent.APP.running = lambda wait=False: True
     agent.SESSION_ENDS_FILE = str(folder / "end")
     Path(agent.SESSION_ENDS_FILE).write_text(str(time.time() + 600))
-    agent.DEVICE = Demo()
+    agent.DEVICE = Demo(fixed, motion)
     agent.REBUILD = Rebuild()
     os.environ["SIM_NAME"] = "Local demo"
     page = (ROOT / "templates/viewer.html").read_text(encoding="utf-8")
@@ -247,7 +276,7 @@ def check(folder, stall):
                 raise RuntimeError("Rust viewer did not start")
             address = match.group(1)
             try:
-                run_browser(address + "#benchmark", server.result, timeout=90 + stall)
+                run_browser(address + "#benchmark", server.result, timeout=85 + stall + motion)
             finally:
                 local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with local.open(urllib.request.Request(address + "stop", data=b"{}"), timeout=5) as reply:
@@ -260,8 +289,12 @@ def check(folder, stall):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stall", type=float, default=1.5)
+    parser.add_argument("--fixed", action="store_true", help="turn inside a fixed-size window")
+    parser.add_argument("--motion", type=int, default=6, help="seconds of moving video, from 2 to 30")
     options = parser.parse_args()
     if not 0.1 <= options.stall <= 120:
         parser.error("--stall must be between 0.1 and 120 seconds")
+    if not 2 <= options.motion <= 30:
+        parser.error("--motion must be between 2 and 30 seconds")
     with tempfile.TemporaryDirectory() as work:
-        check(Path(work), options.stall)
+        check(Path(work), options.stall, options.fixed, options.motion)

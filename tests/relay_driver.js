@@ -23,11 +23,11 @@
 
   // Generate independently decodable clips once. Play back on the agent's
   // clock so the browser is not also encoding during the motion measurement.
-  async function clip(name, count) {
-    const wide = name.endsWith("-wide");
+  async function clip(names, fixed) {
+    const wide = names[0].endsWith("-wide");
     const canvas = document.createElement("canvas");
-    canvas.width = wide ? 720 : 480;
-    canvas.height = wide ? 480 : 720;
+    canvas.width = fixed || wide ? 720 : 480;
+    canvas.height = fixed || !wide ? 720 : 480;
     const { width, height } = canvas;
     const ctx = canvas.getContext("2d");
     const output = [];
@@ -38,13 +38,19 @@
     } });
     encoder.configure({ codec: "avc1.42001f", width, height, bitrate: 1000000, framerate: 40,
       latencyMode: "realtime", avc: { format: "annexb" } });
-    for (let i = 0; i < count; i++) {
-      ctx.fillStyle = name.startsWith("green") ? "lime" : name.split("-")[0];
+    for (const [i, name] of names.entries()) {
+      const landscape = name.endsWith("-wide");
+      const w = landscape ? 720 : 480, h = landscape ? 480 : 720;
+      const x = (width - w) / 2, y = (height - h) / 2;
+      ctx.fillStyle = "#232323";
       ctx.fillRect(0, 0, width, height);
-      ctx.fillStyle = wide ? "cyan" : "yellow";
-      ctx.fillRect(width * .36, height * .21, width * .28, height * .08);
+      ctx.fillStyle = name.startsWith("green") ? "lime" : name.split("-")[0];
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = landscape ? "cyan" : "yellow";
+      ctx.fillRect(x + w * .36, y + h * .21, w * .28, h * .08);
       ctx.fillStyle = "white";
-      ctx.fillRect(i * 11 % (width - 30), height * .8, 24, 24);
+      ctx.fillRect(x + i * 11 % (w - 30), y + h * .8, 24, 24);
+      ctx.fillRect(width * .67 - 12, height * .70 - 12, 24, 24);
       const frame = new VideoFrame(canvas, { timestamp: i * 25000 });
       encoder.encode(frame, { keyFrame: i === 0 });
       frame.close();
@@ -52,14 +58,17 @@
     }
     await encoder.flush();
     encoder.close();
-    assert(output.length === count, "incomplete synthetic clip");
+    assert(output.length === names.length, "incomplete synthetic clip");
     return output;
   }
 
   async function check() {
     const clips = {};
+    const { fixed, frames: sent } = await fixture();
     for (const name of ["red", "green", "blue", "red-wide", "green-wide"])
-      clips[name] = await clip(name, name === "red" ? 40 : 1);
+      clips[name] = await clip(Array(name === "red" ? 40 : 1).fill(name), fixed);
+    if (fixed) clips.turns = await clip(["green", "green-wide", "red-wide", "red", "green",
+      "green-wide", "red-wide", "red", "green", "red"], true);
     const { stall } = await fixture({ clips });
     const video = document.getElementById("video");
     const surface = document.getElementById("surface");
@@ -67,22 +76,31 @@
     const snapshot = () => window.swiftBridgeBenchmark.snapshot();
     const sees = channel => canAct() && !video.hidden && video.getContext("2d")
       .getImageData(video.width / 2, video.height / 2, 1, 1).data[channel] > 170;
-    function click(top = false) {
+    function click(x = .5, y = .5) {
       const box = surface.getBoundingClientRect();
       for (const type of ["pointerdown", "pointerup"]) surface.dispatchEvent(new PointerEvent(type, {
-        pointerId: 7, button: 0, clientX: box.left + box.width / 2,
-        clientY: box.top + box.height * (top ? .05 : .5),
+        pointerId: 7, button: 0, clientX: box.left + box.width * x,
+        clientY: box.top + box.height * y,
       }));
     }
     await until(() => sees(0), "initial red frame missing");
     click();
     await until(() => sees(1), "tap did not turn the demo green");
-    click(true);
-    await until(() => sees(1) && video.width > video.height, "landscape frame missing");
+    const directions = ["left", "right", "right", "left"];
+    for (const [i, direction] of directions.entries()) {
+      const pose = i % 2 ? "portrait" : "landscape";
+      click(direction === "left" ? .3 : .7, .05);
+      await until(() => {
+        const response = snapshot().responses.at(-1);
+        return response?.kind === "rotation" && response.to === pose && sees(1 - i % 2);
+      }, direction + " rotation did not show " + pose);
+      assert(fixed ? video.width === video.height : (video.width > video.height) === (pose === "landscape"),
+        "unexpected video geometry");
+      click(.67, .70);
+      await until(() => sees(i % 2), "tap after rotation missed its control");
+    }
     click();
-    await until(() => sees(0), "landscape tap did not turn the demo red");
-    click(true);
-    await until(() => sees(0) && video.height > video.width, "portrait frame missing");
+    await until(() => sees(0), "tap did not restore red");
     const keyboard = document.getElementById("keyboard");
     keyboard.value = "café België naïef 👋🏽";
     keyboard.dispatchEvent(new InputEvent("input", { bubbles: true }));
@@ -147,8 +165,9 @@
       for (const phase of ["sync_ms", "detection_ms", "delivery_wait_ms", "fetch_ms", "compile_ms", "install_ms", "launch_ms"])
         assert(Number.isFinite(edit[phase]), "missing edit timing: " + phase);
     const rotations = report.responses.filter(action => action.kind === "rotation");
-    assert(status.taps === 5 && report.responses.length === 5, "lost or duplicated a tap");
-    assert(rotations.length === 2 && rotations.every(action => action.same_socket),
+    assert(status.taps === 11 && report.responses.length === 11, "lost or duplicated a tap");
+    assert(status.turns.join() === directions.join(), "wrong rotation sequence");
+    assert(rotations.length === 4 && rotations.every(action => action.same_socket),
       "rotation replaced the video connection");
     assert(report.interruptions.length === 1, "wrong interruption count");
 
@@ -168,30 +187,39 @@
     }, "hidden viewer continued streaming from the agent");
     const sleeping = await fixture();
     const releaseDelay = Math.round(performance.now() - pausedAt);
-    assert(sleeping.taps === 5 && sleeping.pictures === status.pictures, "background activity");
+    assert(sleeping.taps === 11 && sleeping.pictures === status.pictures, "background activity");
     hide(false);
     await until(() => sees(0), "video did not return after switching tabs");
     assert((await fixture()).pictures === sleeping.pictures, "unnecessary JPEG on a healthy video resume");
-    const before = structuredClone(snapshot().frames);
+    const initial = snapshot();
+    const before = structuredClone(initial.frames);
     const began = performance.now();
     await fixture({ motion: true });
     await until(async () => {
       await wait(100);
       return (await fixture()).finished;
-    }, "motion stalled", 10000);
+    }, "motion stalled", sent * 25 + 5000);
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const duration = performance.now() - began;
-    const frames = snapshot().frames;
+    const after = snapshot();
+    const frames = after.frames;
+    const samples = after.video.filter(item => item.active &&
+      item.at_ms - item.duration_ms >= initial.duration_ms);
     const delta = key => frames[key] - before[key];
     assert(delta("painted") > 0 && delta("painted") <= delta("decoded") &&
-      delta("decoded") <= delta("received") && delta("received") <= 240, "invalid motion counts");
+      delta("decoded") <= delta("received") && delta("received") <= sent, "invalid motion counts");
     await fixture({ result: { ok: true, stall_s: stall, inputs: status.taps, unicode: status.typed,
+      window: fixed ? "fixed" : "resizing", turns: status.turns, delta_turns: status.delta_turns,
       background_streams: sleeping.streams, pause_to_release_ms: releaseDelay,
       tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),
       rotation_ms: rotations.map(action => action.click_to_paint_ms),
       blocked_revisions: offline.blocked, reconnect_to_frame_ms: report.interruptions[0].after_reconnection_ms,
       restored_to_edit_ms: toEdit, launches: status.launches, edits: report.reloads,
-      motion: { sent: 240, received: delta("received"), decoded: delta("decoded"), painted: delta("painted"),
+      motion: { sent, received: delta("received"), decoded: delta("decoded"), painted: delta("painted"),
+        missed: delta("missed_before_browser"), replaced: delta("replaced_before_paint"),
+        h264_kbps: Math.round((after.h264_bytes - initial.h264_bytes) * 8 / duration),
+        samples: samples.length, below_30_fps: samples.filter(item => item.fps < 30).length,
+        min_fps: samples.length ? Math.min(...samples.map(item => item.fps)) : null,
         duration_ms: Math.round(duration), fps: Math.round(delta("painted") * 10000 / duration) / 10 } } });
   }
   window.addEventListener("load", () => check().catch(fail));

@@ -167,8 +167,17 @@ Git's local file transport.
 Chrome encodes short H.264 clips before the measurement. The Python agent
 plays the clips, receives browser input through the CLI, and switches clips
 when the test app changes color or turns. The test checks input counts,
-Unicode text, two rotations on one socket and six seconds of continuous
-motion. Compare frames sent, received, decoded and painted.
+Unicode text, four rotations in both directions on one socket and six
+seconds of continuous motion. After each turn it checks the coordinates
+sent to the input helper for an off-center control. Use `--motion 30` for
+30 seconds of motion at 40 fps. Compare frames sent, received, decoded
+and painted, plus the minimum fps and number of full samples below 30 fps.
+
+The default window changes between 480 × 720 and 720 × 480. Repeat with
+`--fixed` to turn the colored area inside a 720 × 720 window, using one
+encoder across the turns. `delta_turns` counts rotations that arrived as
+dependent frames before another key frame was needed. These are models
+of two window behaviors, not measurements on an iPad or iPhone Duo.
 
 The test edits `Demo.swift` during the interruption. The real file watcher
 commits, pushes and requests a rebuild. The Python agent fetches the latest

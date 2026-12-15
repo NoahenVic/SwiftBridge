@@ -14,6 +14,10 @@ class SimulatorError(RuntimeError):
     """The runner or the simulator failed, independent of the app's code."""
 
 
+class DeviceLost(SimulatorError):
+    """A readable inventory shows that the selected simulator is gone or stopped."""
+
+
 def cancellable_wait(args, timeout, cancelled, **kwargs):
     """Wait for one bootstatus process alongside compilation. Stop only
     this wait if the build fails, without shutting down another device."""
@@ -57,11 +61,25 @@ def command(args, timeout, *, cancelled=None, report=False, **kwargs):
     return result.stdout.strip()
 
 
-def inventory(timeout=60):
+def inventory(timeout=60, *, verifying=False):
     try:
         data = json.loads(command(["xcrun", "simctl", "list", "-j"], timeout))
     except ValueError as exc:
         raise SimulatorError("simctl returned an unreadable device list") from exc
+    if not (isinstance(data, dict) and isinstance(data.get("runtimes"), list)
+            and isinstance(data.get("devices"), dict)):
+        raise SimulatorError("simctl returned an incomplete device list")
+    # Discovery can skip incomplete records. A check for a particular UDID
+    # needs a complete list before concluding that it disappeared.
+    if verifying:
+        def complete(entry, key):
+            return (isinstance(entry, dict) and isinstance(entry.get(key), str) and entry[key]
+                    and isinstance(entry.get("isAvailable"), bool))
+
+        if not all(complete(r, "identifier") for r in data["runtimes"]) or not all(
+                isinstance(group, list) and all(complete(d, "udid") for d in group)
+                for group in data["devices"].values()):
+            raise SimulatorError("simctl returned incomplete simulator records")
     return available(data)
 
 
@@ -77,14 +95,14 @@ def available(data):
         if match and entry.get("isAvailable"):
             runtimes[key] = tuple(map(int, match[1].split("-")))
     if not runtimes:
-        raise SimulatorError("no available iOS runtime. Check 'xcrun simctl list runtimes' on the Mac or retry on a fresh runner.")
+        raise DeviceLost("no available iOS runtime. Check 'xcrun simctl list runtimes' on the Mac or retry on a fresh runner.")
     devices = []
     for key in sorted(runtimes, key=runtimes.get, reverse=True):
         for device in data.get("devices", {}).get(key, []):
             if device.get("isAvailable"):
                 devices.append((device, "iOS " + ".".join(map(str, runtimes[key]))))
     if not devices:
-        raise SimulatorError("no simulators are available for the installed iOS runtimes.")
+        raise DeviceLost("no simulators are available for the installed iOS runtimes. Retry on a fresh runner.")
     return devices
 
 
@@ -126,13 +144,30 @@ def pick():
     print(f"Using {device['name']} ({runtime})")
 
 
-def check_device(udid, *, booted=True):
-    for device, runtime in inventory(timeout=45):
+def check_device(udid, *, booted=True, timeout=45):
+    for device, runtime in inventory(timeout=timeout, verifying=True):
         if device["udid"] == udid:
+            if booted and device.get("state") in ("Shutdown", "Shutting Down"):
+                raise DeviceLost(f"{runtime} simulator stopped. Start a new session on a fresh runner.")
             if booted and device.get("state") != "Booted":
-                raise SimulatorError(f"{runtime} simulator stopped. Start a new session on a fresh runner.")
+                raise SimulatorError(f"{runtime} simulator has not reported a booted state")
             return
-    raise SimulatorError("the selected simulator or its runtime disappeared. Retry on a fresh runner.")
+    raise DeviceLost("the selected simulator or its runtime disappeared. Retry on a fresh runner.")
+
+
+def verify_device(udid):
+    """Only stop after two readings agree. A busy Mac can still run the next command."""
+    for attempt in range(2):
+        try:
+            check_device(udid, timeout=5)
+            return
+        except DeviceLost:
+            if attempt:
+                raise
+            time.sleep(2)
+        except SimulatorError as error:
+            print(f"Could not verify simulator state ({error}). Continuing.", file=sys.stderr)
+            return
 
 
 def boot(udid, cancelled=None):
@@ -405,17 +440,20 @@ def duo_shot(helper, udid, bundle, folder, name, port, size):
 
 def screenshot(helper, udid, folder):
     duo = os.environ.get("SIM_NAME") == "iPhone Duo"
-    if os.environ.get("BOTH_DISPLAYS") != "true":
+    both = os.environ.get("BOTH_DISPLAYS") == "true"
+    if both and not duo:
+        raise SimulatorError("two displays require iPhone Duo")
+    verify_device(udid)
+    if not both:
         # Older runtimes reject port arguments, Duo requires one.
         port = ["--display=1"] if duo else []
         command(["xcrun", "simctl", "io", udid, "screenshot", *port, str(folder / "screenshot.png")], 90)
         return
-    if not duo:
-        raise SimulatorError("two displays require iPhone Duo")
     bundle = os.environ["APP_BUNDLE_ID"]
     window(helper, udid)
     outer = duo_shot(helper, udid, bundle, folder, "outer", 1, (1398, 2034))
     shutil.copyfile(outer, folder / "screenshot.png")
+    verify_device(udid)
     duo_shot(helper, udid, bundle, folder, "inner", 3, (2007, 2853))
 
 
@@ -424,6 +462,8 @@ def main(action):
         pick()
     elif action == "boot":
         boot(os.environ["SIM_UDID"])
+    elif action == "check-device":
+        verify_device(os.environ["SIM_UDID"])
     elif action == "compile-session":
         compile_session()
     elif action == "session-boot":

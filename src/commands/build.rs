@@ -31,6 +31,7 @@ pub(super) const RUNTIME: &str = include_str!("../../templates/sim_runtime.py");
 // Only upgrade exact copies of generated workflows, normalized to LF.
 // The older templates also matched simulator names case-sensitively.
 const PREVIOUS_WORKFLOWS: &[&str] = &[
+    "503c5b65b26407deb34adfd0868b6bf2f6cd74a82a392549ee4f9ef6608748e1",
     // v0.2.0, v0.3.0–v0.6.0 and v0.7.0–v0.8.0, respectively.
     "a952886403b7ffbc767733dc6eeb53b44f065f9162a0abe4bc40fb22a5b3cb37",
     "782a9878ebced62fa55e5a9f23da17aa5e9c1c9fa89e7bf6e4fbf15fd0e3bd35",
@@ -40,6 +41,7 @@ const PREVIOUS_WORKFLOWS: &[&str] = &[
     "7229647538be49016df9f9fe923209ac86ccda8b99fee78cf23c80bf7f9b0c03",
 ];
 const PREVIEW_RUNTIMES: &[&str] = &[
+    "5b3a0472085d6d74a750ec96a5e4cfc132e680c114abd0e0e586ed6ff8485150",
     "1d7559f07d4d180ba85d39882b4815ec015aaa2d675628addddd0e18b6f62181",
     "292639e1240aaa304b44aa9e7b2be613114d3d9c4ffb15bcfa57817f093c8fdf",
     "288ded73aca17c77f56bf7c8d42e1307f2209e3752e92b06688ac6fd50312b7c",

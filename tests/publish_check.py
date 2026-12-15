@@ -171,6 +171,7 @@ def check(workflow):
     run(branch, False, BUNDLE=sideload)
     run(branch, BUNDLE=sideload, EXPECTED_BUNDLE=sideload)
     run("Check the iOS SDK")
+    run("Check the iOS SDK", SDK="27.3")
     generator = "Generate the Xcode project"
     run(generator)
     run(generator, PIN="2.49.0 " + "b" * 64, GEN_VERSION="2.49.0", GEN_DIGEST="b" * 64)
@@ -186,6 +187,7 @@ def check(workflow):
         {"buildSettings": dict(app, CODE_SIGN_ENTITLEMENTS="Demo.entitlements")}]))
     run("Verify the archived app")
     run("Verify the archived app", ARCHIVED_SDK="iphoneos27.0", MINIMUM="15.0")
+    run("Verify the archived app", ARCHIVED_SDK="iphoneos27.3")
     for sdk in ("iphoneos26.6", "iphonesimulator27.1", "iphoneos27beta", ""):
         run("Verify the archived app", False, ARCHIVED_SDK=sdk)
     for minimum in ("14.5", "invalid", ""):

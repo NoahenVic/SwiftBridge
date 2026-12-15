@@ -18,8 +18,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from browser_check import ROOT, run_browser
 
@@ -381,7 +383,9 @@ def check(folder, stall, fixed, motion, resumes, delay_ms):
     driver = (ROOT / "tests/relay_driver.js").read_text(encoding="utf-8")
     viewer = folder / "test.html"
     viewer.write_text(page.replace("<script>", f"<script>{driver}</script><script>", 1), encoding="utf-8")
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    device = {"udid": "local", "state": "Booted"}
+    with patch.object(agent.sim_runtime, "inventory", return_value=[(device, "iOS 27.3")]), \
+            ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.result = queue.Queue()
         server.lock = threading.Lock()
         server.streams = server.pictures = 0
@@ -407,6 +411,7 @@ def check(folder, stall, fixed, motion, resumes, delay_ms):
             else:
                 raise RuntimeError("Rust viewer did not start")
             address = match.group(1)
+            local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
                 report = run_browser(address + "#benchmark", server.result, timeout=85 + stall + motion,
                                      emit=False)
@@ -420,9 +425,20 @@ def check(folder, stall, fixed, motion, resumes, delay_ms):
                     finally:
                         agent.DEVICE.offline = False
                     report["resume"] = [reopen(binary, server, settings, address) for _ in range(resumes)]
+                # The agent and local proxy stay reachable after the device stops.
+                device["state"] = "Shutdown"
+                assert not agent.verify_live_device()
+                assert Path(agent.STOP_FILE + ".error").exists()
+                for path, body in (("info", None), ("tap", b'{"x":0.5,"y":0.5}'), ("reload", b"{}")):
+                    try:
+                        local.open(urllib.request.Request(address + path, data=body), timeout=5)
+                        raise AssertionError(f"{path} accepted after a simulator shutdown")
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 410, (path, error.code)
+                        assert json.load(error)["code"] == "simulator_unavailable"
+                report["device_loss"] = "confirmed"
                 print(json.dumps(report, indent=2))
             finally:
-                local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with local.open(urllib.request.Request(address + "stop", data=b"{}"), timeout=5) as reply:
                     assert reply.status == 200
                 server.shutdown()

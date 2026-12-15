@@ -645,6 +645,25 @@ async function check() {
   await checkRecovery(108000);
   await checkLateVideo();
   await checkBackgroundTab();
+  const stopped = [];
+  let failure = { error: "temporary gateway response" };
+  context.fetch = async path => {
+    if (path === "/stop") {
+      stopped.push(path);
+      return { ok: true };
+    }
+    return { ok: false, status: 410, json: async () => failure };
+  };
+  await context.loadInfo();
+  assert(!vm.runInContext("ended", context));
+  failure = { code: "simulator_unavailable", error: "untrusted agent text" };
+  await context.loadInfo();
+  await context.loadInfo();
+  assert(vm.runInContext("ended", context));
+  assert.deepEqual(stopped, ["/stop"]);
+  assert.equal(element("veil-title").textContent, "Simulator unavailable");
+  assert.match(element("veil-text").textContent, /fresh runner/);
+  assert(!element("veil").hidden);
   console.log("Viewer demo timings, typing, rotation, backlog, JPEG fallback, 1.5 s and 108 s recovery passed.");
 }
 

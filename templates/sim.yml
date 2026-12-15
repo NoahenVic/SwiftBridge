@@ -299,6 +299,7 @@ jobs:
             exit 1
           fi
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          python3 .github/swiftbridge/sim_runtime.py check-device
           # Only a larger Mac that has already booted the selected device
           # can request Device Hub early. Installation never depends on it.
           EARLY=
@@ -307,6 +308,7 @@ jobs:
             EARLY=$!
             trap 'kill "$EARLY" 2>/dev/null || true' EXIT
           fi
+          trap 'python3 .github/swiftbridge/sim_runtime.py check-device' ERR
           START=$SECONDS
           xcrun simctl install "$SIM_UDID" "$APP"
           INSTALL_S=$(( SECONDS - START ))
@@ -320,6 +322,7 @@ jobs:
             xcrun simctl launch --stdout="$RUNNER_TEMP/app.out" --stderr="$RUNNER_TEMP/app.err" \
             "$SIM_UDID" "$BUNDLE_ID")
           LAUNCH_S=$(( SECONDS - START ))
+          trap - ERR
           echo "$LAUNCHED"
           if [ -n "$EARLY" ]; then
             wait "$EARLY" || echo "Retrying window setup after launch"
@@ -349,6 +352,8 @@ jobs:
           if [ -x "$HELPER" ] && python3 .github/swiftbridge/sim_runtime.py session-window "$HELPER"; then
             ROUTE=window
           else
+            # WebDriverAgent also needs a running simulator.
+            python3 .github/swiftbridge/sim_runtime.py check-device
             tail -n 5 "$RUNNER_TEMP/helper.log" 2> /dev/null || true
           fi
           echo "Screen control: $ROUTE"
@@ -537,6 +542,7 @@ jobs:
 
       - name: Open session
         run: |
+          python3 .github/swiftbridge/sim_runtime.py check-device
           case "$MINUTES" in
             ''|*[!0-9]*) MINUTES=10 ;;
           esac
@@ -570,6 +576,10 @@ jobs:
           while [ "$(date +%s)" -lt "$SESSION_ENDS" ] && [ ! -f "$STOP_FILE" ]; do
             sleep 2
           done
+          if [ -f "$STOP_FILE.error" ]; then
+            echo "error: Simulator on the Mac: the simulator stopped or its runtime disappeared. Start a new session on a fresh runner."
+            exit 1
+          fi
           echo "Session ended"
 
       # After the session, so that nobody waits for it.

@@ -673,10 +673,16 @@ or `--low-bandwidth` keep requesting a new session. Use `--resume` by itself.
 Benchmark and `--settle` sessions, including sessions managed by MCP,
 stay separate.
 
-SwiftBridge checks the available runtimes before building. It gives the
-device three minutes to boot and reports missing or stopped simulators
-separately from source errors. A busy runner can still take several minutes
-to compile, install and launch the app.
+SwiftBridge gives the simulator three minutes to boot. It checks the selected
+device before installation, screenshots and opening a session. A busy runner
+can still take several minutes to compile, install and launch the app.
+
+During a session the Mac checks the device every 30 seconds. If two checks
+confirm that the simulator stopped or its runtime disappeared, the viewer
+and terminal explain what happened. Run `sb sim --fresh` to get a new Mac.
+A slow response or an app crash alone leaves the session open. Apple describes
+one possible cause of an unexpected shutdown in the
+[Xcode 27.3 release notes](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes).
 
 These earlier measurements used a regular iPhone simulator on GitHub's US
 runners, viewed from Europe, before the move to native iPhone capture.

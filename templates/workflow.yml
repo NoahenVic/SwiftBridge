@@ -127,8 +127,11 @@ jobs:
             exit 1
           fi
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          python3 .github/swiftbridge/sim_runtime.py check-device
+          trap 'python3 .github/swiftbridge/sim_runtime.py check-device' ERR
           xcrun simctl install "$SIM_UDID" "$APP"
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+          trap - ERR
           echo "APP_PATH=$APP" >> "$GITHUB_ENV"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
 

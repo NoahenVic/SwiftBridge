@@ -86,6 +86,33 @@ or higher. Report each device separately, including failed attempts.
 The manual [Xcode check](../.github/workflows/xcode-27.yml) helps isolate
 the Mac's part of these delays. Its times exclude the tunnel and browser.
 
+## Proposed Xcode 27.3 compatibility check
+
+Wait for Xcode 27.3 to appear in the [runner manifest](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md).
+Apple lists a [possible simulator shutdown after a runtime remount](https://developer.apple.com/documentation/xcode-release-notes/xcode-27_3-release-notes).
+SwiftBridge can detect the loss of the device. Identifying the cause needs
+evidence from the Mac.
+
+Use the manual Xcode demo as a starting point for a separate diagnostic
+run. The standard demo skips the three-minute wait and uses Device Hub.
+
+1. Record the runner image, `xcodebuild -version`, `xcrun simctl runtime list`
+   and the selected device ID. Test iPhone 18 Pro, iPad Pro and iPhone Duo
+   separately. Verify the selected Xcode version on each Mac.
+2. After boot completes, wait at least three minutes. Check the same ID
+   again, install, launch and capture a screenshot. Check both Duo panels.
+3. Rotate, tap, type and rebuild during a longer session. Exercise
+   WebDriverAgent separately on a running simulator. Confirm that an app
+   crash leaves the session available for another build.
+4. On an unexpected shutdown, record the time and repeat the inventory.
+   Inspect `simdiskimaged` and `cryptexd` logs around that time. Keep private
+   data out of shared reports. Repeat on a fresh runner with Xcode 27.2
+   if available before recommending a temporary version pin.
+
+For archive compatibility, verify an unsigned archive with
+`DTSDKName=iphoneos27.3` separately. No signing or upload is part of the
+simulator check.
+
 ## Cold starts on 14 December 2026
 
 Two fresh three-core runners used Xcode 27.1 (27A9275), iPhone 18 Pro

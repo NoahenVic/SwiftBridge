@@ -24,7 +24,7 @@ use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -63,6 +63,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "d87c7e21757a0c3923983687d2d6af8577cd41ca45cb6d6e184c99665e8a283d",
             "cb55901226cf8e2a2a285db6a47b6c463bb98f6b016338d28acfa846c4d013a3",
             "67f3a3c36523dfa74a5978c52a2a961725a12ebaa0ad8c167d4ba2660c581718",
+            "a81ffca08d71841544299fbfb6b845c98d93f4c586b7427cc309bbb62d59dd49",
         ],
     ),
     (
@@ -92,6 +93,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "95c17065d4edea4687d83abe24cdba164192d9fbd6b46e3e9930f04eadbd195c",
             "33ffe417f4c2c9884aa7a9bcf05efea383e3ee2b52b1b8853be69c9d8376ad8f",
             "7364781f9060fade724935669729f904de42b2cd970a5f6f02b2bfc99ec6eb40",
+            "2a06a8f8d55b393dffa570631dd6d09cd74550d2e098676fd753c1a1c7a160a2",
         ],
     ),
     (
@@ -304,9 +306,13 @@ pub fn run(args: SimArgs) -> Result<()> {
     if let Some(slot) = slot {
         slot.clear();
     }
-    // A session that was told to stop ends by itself. Cancel anything else.
+    // Let the workflow record a confirmed device failure before it exits.
     let (run, result) = launched?;
-    let cancel = (!matches!(result, Ok(true))).then_some(run.id.as_str());
+    let cancel = match &result {
+        Ok(true) => None,
+        Err(err) if err.is::<DeviceLost>() => None,
+        _ => Some(run.id.as_str()),
+    };
     release(&dir, &slug, cancel, pid);
     result.map(|_| ())
 }
@@ -322,6 +328,17 @@ impl std::fmt::Display for NoRunner {
 }
 
 impl std::error::Error for NoRunner {}
+
+#[derive(Debug)]
+pub(crate) struct DeviceLost;
+
+impl std::fmt::Display for DeviceLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The simulator stopped or its runtime disappeared. Start a new session on a fresh runner.")
+    }
+}
+
+impl std::error::Error for DeviceLost {}
 
 /// Runs the session from the runner starting up to the viewer closing.
 /// Returns whether the agent confirmed that it stopped.
@@ -396,6 +413,7 @@ fn session(
     startup["connect_ms"] = (connecting.elapsed().as_millis() as u64).into();
     let seconds = info["seconds_left"].as_u64().unwrap_or(600);
     let deadline = Instant::now() + Duration::from_secs(seconds);
+    let device_watch = info["device_watch"].as_bool() == Some(true);
     let automatic = args.device.is_none() && !args.no_watch && !args.no_open;
     let viewer = Arc::new(Viewer {
         remote: remote.clone(),
@@ -485,7 +503,30 @@ fn session(
     let mut busy: Option<String> = None;
 
     let mut lost = false;
+    let mut last_probe = Instant::now();
+    let mut seen = remote.info_generation();
     while !viewer.ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+        // A visible viewer already polls /info. Cover --no-open and idle
+        // clients without extending the Mac's idle deadline or blocking input.
+        if device_watch && last_probe.elapsed() >= Duration::from_secs(15) {
+            last_probe = Instant::now();
+            let now = remote.info_generation();
+            if seen == now && remote.device_lost.get().is_none() {
+                let probe = remote.clone();
+                thread::spawn(move || {
+                    let _ = probe.get("/health");
+                });
+            }
+            seen = now;
+        }
+        // Give a background tab one status poll to show the error and
+        // acknowledge it with /stop. An unattended CLI will still exit.
+        if let Some(at) = remote.device_lost.get() {
+            watching.store(false, Ordering::Relaxed);
+            if at.elapsed() >= Duration::from_secs(35) {
+                break;
+            }
+        }
         let silent = viewer.silent_for();
         if silent >= LOST_AFTER {
             lost = true;
@@ -500,6 +541,7 @@ fn session(
         }
         let left = deadline.saturating_duration_since(Instant::now()).as_secs();
         live.set_message(&match &busy {
+            _ if remote.device_lost.get().is_some() => DeviceLost.to_string(),
             _ if silent >= SLOW_AFTER => format!(
                 "The Mac is slow to answer, waiting for it  ·  {} left",
                 ui::duration(left)
@@ -538,6 +580,10 @@ fn session(
         .post("/stop", b"{}")
         .map(|reply| reply.status == 200)
         .unwrap_or(false);
+    if remote.device_lost.get().is_some() {
+        live.clear();
+        return Err(DeviceLost.into());
+    }
     live.finish(Mood::Calm, "Session ended", "The Mac has been released");
     println!();
     Ok(stopped)
@@ -1043,6 +1089,9 @@ fn follow(
             }
         }
     };
+    if reply.device_lost() {
+        return Err(DeviceLost.into());
+    }
     if reply.status != 200 {
         bail!("the session cannot rebuild (status {})", reply.status);
     }
@@ -1069,6 +1118,9 @@ fn follow(
         let Ok(reply) = agent.get("/info") else {
             continue;
         };
+        if reply.device_lost() {
+            return Err(DeviceLost.into());
+        }
         let Ok(info) = serde_json::from_slice::<Value>(&reply.body) else {
             continue;
         };
@@ -1238,6 +1290,14 @@ pub(crate) struct Reply {
     pub(crate) body: Vec<u8>,
 }
 
+impl Reply {
+    pub(crate) fn device_lost(&self) -> bool {
+        self.status == 410
+            && serde_json::from_slice::<Value>(&self.body)
+                .is_ok_and(|body| body["code"] == "simulator_unavailable")
+    }
+}
+
 /// The Mac gave no answer.
 #[derive(Debug)]
 pub(crate) struct Lost {
@@ -1312,6 +1372,7 @@ struct Remote {
     bearer: String,
     agent: ureq::Agent,
     healthy_info: Arc<AtomicUsize>,
+    device_lost: Arc<OnceLock<Instant>>,
 }
 
 impl Remote {
@@ -1320,6 +1381,7 @@ impl Remote {
             base: base.to_string(),
             bearer: format!("Bearer {token}"),
             healthy_info: Arc::new(AtomicUsize::new(0)),
+            device_lost: Arc::default(),
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
                 .timeout(Duration::from_secs(25))
@@ -1329,10 +1391,10 @@ impl Remote {
 
     fn get(&self, path: &str) -> Result<Reply> {
         let mut request = self.agent.get(&format!("{}{path}", self.base));
-        if path == "/info" {
+        if matches!(path, "/info" | "/health") {
             request = request.timeout(Duration::from_secs(8));
         }
-        let reply = Self::read(request.set("Authorization", &self.bearer).call())?;
+        let reply = self.read(request.set("Authorization", &self.bearer).call())?;
         if path == "/info" && reply.status == 200 {
             self.healthy_info.fetch_add(1, Ordering::Relaxed);
         }
@@ -1341,7 +1403,7 @@ impl Remote {
 
     fn post(&self, path: &str, body: &[u8]) -> Result<Reply> {
         let request = self.agent.post(&format!("{}{path}", self.base));
-        Self::read(
+        self.read(
             request
                 .set("Authorization", &self.bearer)
                 .set("Content-Type", "application/json")
@@ -1349,7 +1411,7 @@ impl Remote {
         )
     }
 
-    fn read(result: std::result::Result<ureq::Response, ureq::Error>) -> Result<Reply> {
+    fn read(&self, result: std::result::Result<ureq::Response, ureq::Error>) -> Result<Reply> {
         let response = match result {
             Ok(response) => response,
             // An error status still has a body worth passing on.
@@ -1381,13 +1443,17 @@ impl Remote {
             .take(MAX_REPLY)
             .read_to_end(&mut body)
             .context("the simulator's reply was cut short")?;
-        Ok(Reply {
+        let reply = Reply {
             status,
             kind,
             frame,
             app,
             body,
-        })
+        };
+        if reply.device_lost() {
+            self.device_lost.get_or_init(Instant::now);
+        }
+        Ok(reply)
     }
 
     /// Opens one of the agent's WebSockets through the same tunnel: `/video`
@@ -1460,6 +1526,10 @@ impl Remote {
                 Ok(reply) if reply.status == 401 => {
                     bail!("the simulator rejected this session's token")
                 }
+                Ok(reply) if reply.device_lost() => {
+                    let _ = self.post("/stop", b"{}");
+                    return Err(DeviceLost.into());
+                }
                 Ok(reply) => last_error = format!("status {}", reply.status),
                 Err(err) => last_error = err.to_string(),
             }
@@ -1505,6 +1575,9 @@ impl Viewer {
     }
 
     fn initial_info(&self) -> Option<Vec<u8>> {
+        if self.remote.device_lost.get().is_some() {
+            return None;
+        }
         let (received, mut info) = self.initial.lock().ok()?.take()?;
         let age = received.elapsed();
         let seconds = info["seconds_left"].as_u64()?;
@@ -1524,6 +1597,16 @@ impl Viewer {
     }
 
     fn info(&self) -> Result<Reply> {
+        // A background tab may wake after the agent has released the Mac.
+        if self.remote.device_lost.get().is_some() {
+            return Ok(Reply {
+                status: 410,
+                kind: "application/json".into(),
+                frame: None,
+                app: None,
+                body: br#"{"code":"simulator_unavailable"}"#.to_vec(),
+            });
+        }
         let mut reply = self.remote.get("/info")?;
         if reply.status == 200 {
             if let Ok(Value::Object(mut object)) = serde_json::from_slice(&reply.body) {
@@ -2081,6 +2164,43 @@ mod tests {
 
         silence.heard(false, later(600));
         assert_eq!(silence.lasted(later(605)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn only_a_confirmed_loss_ends_the_session_for_all_clients() {
+        let gone = r#"{"code":"simulator_unavailable","error":"private agent text"}"#;
+        assert!(!answer(410, "<html>gone</html>").device_lost());
+        assert!(!answer(410, r#"{"error":"gone"}"#).device_lost());
+        assert!(!answer(AWAY, gone).device_lost());
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let remote = Remote::new(&format!("http://{}", server.server_addr()), "secret");
+        let watcher = remote.clone();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for (path, status, body) in [
+                    ("/health", 200, "{}"),
+                    ("/info", 410, gone),
+                    ("/stop", 200, "{}"),
+                ] {
+                    let request = server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(request.url(), path);
+                    request
+                        .respond(tiny_http::Response::from_string(body).with_status_code(status))
+                        .unwrap();
+                }
+            });
+            assert_eq!(watcher.get("/health").unwrap().status, 200);
+            assert_eq!(remote.info_generation(), 0);
+            assert!(watcher.device_lost.get().is_none());
+            let error = remote.wait_until_ready().unwrap_err();
+            assert!(error.is::<DeviceLost>());
+            assert!(error.to_string().contains("fresh runner"));
+            assert!(!error.to_string().contains("private"));
+            assert!(watcher.device_lost.get().is_some());
+        });
     }
 
     #[test]

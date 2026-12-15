@@ -1219,6 +1219,7 @@ def check_live_saves(folder):
             patch.object(agent, "SCHEME", "Demo"), patch.object(agent, "SIM_UDID", "test"), \
             patch.object(agent.os, "cpu_count", return_value=3), patch.object(agent, "log"), \
             patch.object(agent.threading, "Thread") as thread, patch.object(agent, "APP") as running, \
+            patch.object(agent.sim_runtime, "check_device") as probe, \
             patch.object(agent.subprocess, "run", side_effect=run):
         running.launching.return_value = ["xcrun", "simctl", "launch", "test", "example.demo"]
         assert rebuild.ask({"id": "a" * 24}) == 1
@@ -1228,6 +1229,7 @@ def check_live_saves(folder):
         assert report["state"] == "ok" and report["finished"] == 3 and rebuild.built == "latest", report
         assert len([c for c in commands if c[0] == "xcodebuild"]) == 2
         assert len([c for c in commands if c[:3] == ["xcrun", "simctl", "install"]]) == 1
+        probe.assert_called_once_with("test", timeout=5)
         running.launched.assert_called_once()
         timings = report["timings"]
         assert timings["sync_ms"] == 56 and timings["detection_ms"] == 180 and "sha" not in timings
@@ -1305,6 +1307,17 @@ def check_live_saves(folder):
                 assert False, "bad request ID was accepted"
             except ValueError:
                 pass
+
+        commands.clear()
+        settings = products(target)
+        rebuild.commit = Mock(return_value="gone")
+        probe.side_effect = agent.sim_runtime.DeviceLost("simulator stopped")
+        with patch.object(agent.time, "sleep"), patch.object(agent, "session_ends", return_value=0):
+            rebuild.ask()
+            rebuild.work()
+        report = rebuild.report()
+        assert report["state"] == "failed" and report["mac"] and "fresh runner" in str(report)
+        assert not any(c[0] == "xcrun" for c in commands) and rebuild.built == "rename"
 
 
 with tempfile.TemporaryDirectory() as work:
@@ -1459,4 +1472,51 @@ with patch.object(agent.subprocess, "run", side_effect=agent.subprocess.TimeoutE
         raise AssertionError("a timed out launch succeeded")
     except agent.BuildFailed as failure:
         assert failure.mac and "90 seconds" in str(failure)
+
+
+def check_device_watch(folder):
+    stop = str(Path(folder) / "stop")
+    lost = agent.threading.Event()
+    gone = agent.sim_runtime.DeviceLost("device disappeared")
+    busy = agent.sim_runtime.SimulatorError("timed out")
+    handler = Mock(path="/health", headers={"Authorization": "Bearer test"})
+    handler.allowed.side_effect = lambda: agent.Handler.allowed(handler)
+    with patch.object(agent, "DEVICE_LOST", lost), patch.object(agent, "STOP_FILE", stop), \
+            patch.object(agent, "last_seen", 7), patch.object(agent, "TOKEN", "test"), \
+            patch.object(agent, "SIM_UDID", "test-phone"), patch.object(agent, "APP") as app, \
+            patch.object(agent, "log"), patch.object(agent.time, "time", return_value=10), \
+            patch.object(agent, "session_ends", side_effect=[0, 100, 100, 100, 100, 100]), \
+            patch.object(agent.time, "sleep") as pause, patch.object(lost, "wait", return_value=False) as wait, \
+            patch.object(agent.sim_runtime, "check_device", side_effect=[busy, gone, None, gone, gone]) as probe:
+        agent.Handler.do_GET(handler)
+        handler.reply.assert_called_once_with(200, {"ok": True})
+        assert agent.last_seen == 7 and not probe.called
+        agent.watch_device()
+        app.running.assert_not_called()
+        assert agent.last_seen == 7 and lost.is_set()
+        assert [c.args for c in wait.call_args_list] == [(30,)] * 3
+        assert [c.args for c in pause.call_args_list] == [(1,), (2,), (2,), (45,)]
+        assert Path(stop).is_file() and "fresh runner" in Path(stop + ".error").read_text()
+        for path in ("/info", "/frame", "/health", "/tap", "/reload"):
+            handler.path = path
+            handler.reply.reset_mock()
+            if path in ("/tap", "/reload"):
+                agent.Handler.do_POST(handler)
+            else:
+                agent.Handler.do_GET(handler)
+            handler.reply.assert_called_once_with(410, {"code": "simulator_unavailable", "error": agent.DEVICE_ERROR},
+                                                  extra={"Connection": "close"})
+        handler.path = "/stop"
+        assert agent.Handler.allowed(handler)
+        handler.path = "/info"
+        handler.headers = {}
+        assert not agent.Handler.allowed(handler)
+        handler.reply.assert_called_with(401, {"error": "unauthorized"})
+        with patch.object(agent, "session_ends", return_value=100):
+            agent.watch_device()
+        assert probe.call_count == 5
+
+
+with tempfile.TemporaryDirectory() as work:
+    check_device_watch(work)
 print("ok")

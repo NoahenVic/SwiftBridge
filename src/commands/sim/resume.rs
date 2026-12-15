@@ -286,7 +286,7 @@ pub(super) fn accepts(request: &Request, nonce: Option<&str>) -> bool {
 }
 
 pub(super) fn answer(request: Request, viewer: &Viewer, open: impl FnOnce(&str) -> bool) {
-    if viewer.ended.load(Ordering::Relaxed) {
+    if viewer.ended.load(Ordering::Relaxed) || viewer.remote.device_lost.get().is_some() {
         return super::send(request, 410, "text/plain", vec![], None);
     }
     // Measure from receipt of this local request, including the live
@@ -304,6 +304,9 @@ pub(super) fn answer(request: Request, viewer: &Viewer, open: impl FnOnce(&str) 
         .and_then(|reply| serde_json::from_slice::<serde_json::Value>(&reply.body).ok())
         .and_then(|info| Some((info["seconds_left"].as_u64()?, info)));
     viewer.heard(current.is_some());
+    if viewer.remote.device_lost.get().is_some() {
+        return super::send(request, 410, "text/plain", vec![], None);
+    }
     let Some((seconds, info)) = current else {
         return super::send(request, 504, "text/plain", vec![], None);
     };

@@ -135,8 +135,10 @@ class RuntimeTests(unittest.TestCase):
     def test_single_screenshot_needs_no_screen_helper_or_port_on_older_devices(self):
         for model in ["iPad Pro 13-inch (M5)", "iPhone 17 Pro", "iPhone Duo"]:
             with patch.dict(os.environ, SIM_NAME=model, BOTH_DISPLAYS="false"), \
+                    patch.object(runtime, "check_device") as check, \
                     patch.object(runtime, "command") as run:
                 runtime.screenshot("unused", "ABC", Path("out"))
+                check.assert_called_once_with("ABC", timeout=5)
                 ports = ["--display=1"] if model == "iPhone Duo" else []
                 run.assert_called_once_with(["xcrun", "simctl", "io", "ABC", "screenshot",
                                               *ports, str(Path("out/screenshot.png"))], 90)
@@ -151,6 +153,11 @@ class RuntimeTests(unittest.TestCase):
         shots = iter([outer, outer, outer, inner, inner, inner])
         events = []
         def fake(args, timeout, **kwargs):
+            if args == ["xcrun", "simctl", "list", "-j"]:
+                events.append("check")
+                key = IOS + "27-3-iPhone19-4"
+                return json.dumps({"runtimes": [{"identifier": key, "isAvailable": True}],
+                                   "devices": {key: [device("iPhone Duo")]}})
             if args[:2] == ["helper", "pose"]:
                 self.assertEqual(kwargs["env"]["SCREEN_HOST"], "hub")
                 events.append(args[2])
@@ -174,8 +181,8 @@ class RuntimeTests(unittest.TestCase):
             runtime.screenshot("helper", "ABC", folder)
             window.assert_called_once_with("helper", "ABC")
             alive.assert_called_once_with(9876)
-            self.assertEqual(events, ["Closed", "--display=1", "launch", "--display=1",
-                                      "Open", "--display=3", "--display=3", "--display=3", "launch", "--display=3"])
+            self.assertEqual(events, ["check", "Closed", "--display=1", "launch", "--display=1",
+                                      "check", "Open", "--display=3", "--display=3", "--display=3", "launch", "--display=3"])
             self.assertEqual((folder / "screenshot.png").read_bytes(), outer)
             self.assertEqual((folder / "screenshot-outer.png").read_bytes(), outer)
             self.assertEqual((folder / "screenshot-inner.png").read_bytes(), inner)
@@ -276,6 +283,42 @@ class RuntimeTests(unittest.TestCase):
                 runtime.check_device("ABC")
             with self.assertRaisesRegex(runtime.SimulatorError, "disappeared"):
                 runtime.check_device("other")
+
+    def test_confirmed_runtime_loss_blocks_screenshots_even_with_a_similarly_named_device(self):
+        key = IOS + "27-3"
+        phone = "iPhone 18 Pro"
+        for present, available, devices in [
+                (True, True, [device(phone, state="Shutdown"), device(phone, "other")]),
+                (True, True, [device(phone, "other")]),
+                (True, True, [device(phone, available=False)]),
+                (True, True, []),
+                (True, False, [device(phone)]),
+                (False, False, [device(phone)])]:
+            data = {"runtimes": [{"identifier": key, "isAvailable": available}] if present else [],
+                    "devices": {key: devices}}
+            with self.subTest(data=data), patch.dict(os.environ, BOTH_DISPLAYS="false"), \
+                    patch.object(runtime, "command", return_value=json.dumps(data)) as run, \
+                    patch.object(runtime.time, "sleep") as pause:
+                with self.assertRaisesRegex(runtime.DeviceLost, "fresh runner"):
+                    runtime.screenshot("unused", "ABC", Path("out"))
+                pause.assert_called_once_with(2)
+                self.assertEqual([c.args for c in run.call_args_list],
+                                 [(["xcrun", "simctl", "list", "-j"], 5)] * 2)
+
+    def test_missing_once_or_inconclusive_checks_do_not_kill_a_session(self):
+        key = IOS + "27-3"
+        runtimes = [{"identifier": key, "isAvailable": True}]
+        def listing(*devices):
+            return json.dumps({"runtimes": runtimes, "devices": {key: devices}})
+
+        for reply in [listing(device("iPad Pro")), listing(device("iPad Pro", state="Booting")),
+                      listing({"udid": "ABC"}), '{"devices":{}}', '[]', '{',
+                      runtime.SimulatorError("timed out")]:
+            with self.subTest(reply=reply), patch.object(runtime.time, "sleep"), \
+                    patch.object(runtime, "command", side_effect=[listing(), reply]) as run, \
+                    patch.dict(os.environ, SIM_UDID="ABC"):
+                runtime.main("check-device")
+                self.assertEqual(run.call_count, 2)
 
     def test_only_large_macs_boot_alongside_compilation_and_never_twice(self):
         for cores in (None, 3, 4, 5, 16):
@@ -427,6 +470,7 @@ class RuntimeTests(unittest.TestCase):
         before, after = script.split("- name: Open session")
         self.assertIn("Wait for the simulator to answer quickly", before)
         self.assertNotIn("SESSION_ENDS=$(", before)
+        self.assertLess(after.index("sim_runtime.py check-device"), after.index("SESSION_ENDS=$("))
         self.assertIn("$(date +%s) + MINUTES * 60", after)
 
     def test_early_window_requires_parallel_boot_device_hub_and_the_same_device(self):

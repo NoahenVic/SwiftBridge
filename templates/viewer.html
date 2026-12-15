@@ -565,6 +565,14 @@
       if (ended) return;
       connectionLostAt = null;
       if (!reply.ok) {
+        if (reply.status === 410) {
+          const failure = await reply.json().catch(() => null);
+          if (!ended && failure?.code === "simulator_unavailable") {
+            void post("stop");
+            end("Simulator unavailable", "The simulator stopped or its runtime disappeared. Start a new session on a fresh runner.");
+          }
+          return;
+        }
         if (reply.status === AWAY && lastContact <= began) setAway(true);
         return;
       }

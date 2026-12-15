@@ -1066,6 +1066,7 @@ impl Screen {
         let reply = reply?;
         match reply.status {
             200 | 204 => Ok(reply),
+            410 if reply.device_lost() => Err(sim::DeviceLost.into()),
             sim::AWAY => {
                 // Unless it is said that nothing was sent, something may have been.
                 let sent = serde_json::from_slice::<Value>(&reply.body)
@@ -1553,6 +1554,20 @@ mod tests {
     use super::super::picture::tests::jpeg;
     use super::*;
     use tiny_http::{Header, Response, Server};
+
+    #[test]
+    fn a_lost_simulator_is_not_a_retryable_tunnel_failure() {
+        let reply = Reply {
+            status: 410,
+            kind: "application/json".into(),
+            body: br#"{"code":"simulator_unavailable"}"#.to_vec(),
+            frame: None,
+            app: None,
+        };
+        let error = Screen::accepted(Ok(reply)).err().unwrap();
+        assert!(error.is::<sim::DeviceLost>());
+        assert!(error.to_string().contains("fresh runner"));
+    }
 
     /// Stands in for the viewer that `swiftbridge sim` serves. Returns its
     /// address and everything it is asked, as "METHOD path body".

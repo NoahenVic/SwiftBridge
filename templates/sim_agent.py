@@ -54,6 +54,8 @@ MJPEG = "http://127.0.0.1:9100"
 TOKEN = os.environ.get("SESSION_TOKEN", "")
 # Creating this file tells the workflow to end the session.
 STOP_FILE = os.environ.get("STOP_FILE", "/tmp/swiftbridge-stop")
+DEVICE_LOST = threading.Event()
+DEVICE_ERROR = "The simulator stopped or its runtime disappeared. Start a new session on a fresh runner."
 # When the session ends, in seconds since 1970. The workflow writes it into
 # this file at the moment it opens the session, which is after this agent
 # has started: the time it takes to get ready is not the session's time.
@@ -1830,6 +1832,8 @@ class Rebuild:
         )
 
     def step(self, stage, command, timeout):
+        if DEVICE_LOST.is_set():
+            raise BuildFailed([DEVICE_ERROR], mac=True)
         with self.lock:
             self.stage = stage
         began = time.monotonic()
@@ -1918,14 +1922,17 @@ class Rebuild:
         except BuildFailed as failure:
             if self.superseded():
                 return
-            # A runtime can unmount while Xcode is compiling. Query it on
-            # failure only. A second inventory can stall a healthy session.
+            # A runtime can unmount while Xcode is compiling.
             if not failure.mac and ".swift:" not in failure.output:
                 self.check_simulator()
             raise
         if self.superseded():
             return
         app, bundle = self.product(projects[0])
+        if self.superseded():
+            return
+        if not verify_live_device():
+            raise BuildFailed([DEVICE_ERROR], mac=True)
         if self.superseded():
             return
         # Once installation has begun, always finish the launch. A failed
@@ -2185,6 +2192,44 @@ def end_session():
         file.write("stop\n")
 
 
+def verify_live_device():
+    if DEVICE_LOST.is_set():
+        return False
+    try:
+        sim_runtime.verify_device(SIM_UDID)
+    except sim_runtime.DeviceLost as error:
+        if not os.path.exists(STOP_FILE) and time.time() < session_ends():
+            log(f"Simulator on the Mac: {error}")
+            with open(STOP_FILE + ".error", "w") as file:
+                file.write(DEVICE_ERROR + "\n")
+            DEVICE_LOST.set()
+        return False
+    return not DEVICE_LOST.is_set()
+
+
+def watch_device():
+    """Keep simctl off the input, video and /info paths, even on a busy Mac."""
+    while not os.path.exists(STOP_FILE):
+        ends = session_ends()
+        if not ends:
+            time.sleep(1)
+            continue
+        if time.time() >= ends:
+            return
+        # The workflow has just checked the device before starting the clock.
+        if DEVICE_LOST.wait(30):
+            break
+        if os.path.exists(STOP_FILE) or time.time() >= ends:
+            return
+        if not verify_live_device():
+            break
+    if DEVICE_LOST.is_set():
+        # The viewer can be in a background tab polling only twice a minute.
+        # Keep the error reachable until /stop, with a bound for absent clients.
+        time.sleep(45)
+        end_session()
+
+
 def websocket_frame(kind, payload):
     """One WebSocket message from the server: 1 text, 2 binary, 9 ping."""
     head = bytes([0x80 | kind])
@@ -2248,7 +2293,15 @@ class Handler(BaseHTTPRequestHandler):
         global last_seen
         given = self.headers.get("Authorization", "").encode()
         if TOKEN and hmac.compare_digest(given, f"Bearer {TOKEN}".encode()):
-            last_seen = time.time()
+            path = urlparse(self.path).path
+            if DEVICE_LOST.is_set() and path != "/stop":
+                # This can reject a POST before its body has been read. Do
+                # not let those bytes become the start of the next request.
+                self.reply(410, {"code": "simulator_unavailable", "error": DEVICE_ERROR},
+                           extra={"Connection": "close"})
+                return False
+            if path != "/health":
+                last_seen = time.time()
             return True
         self.reply(401, {"error": "unauthorized"})
         return False
@@ -2257,7 +2310,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         url = urlparse(self.path)
-        if url.path == "/info":
+        if url.path == "/health":
+            self.reply(200, {"ok": True})
+        elif url.path == "/info":
             self.reply(
                 200,
                 {
@@ -2266,6 +2321,7 @@ class Handler(BaseHTTPRequestHandler):
                     "height": DEVICE.height,
                     "device": os.environ.get("SIM_NAME", ""),
                     "runtime": os.environ.get("SIM_RUNTIME", ""),
+                    "device_watch": bool(SIM_UDID and SESSION_ENDS_FILE),
                     # GitHub hands out Macs with three cores and with five,
                     # and big animations are only smooth on the larger.
                     "cores": os.cpu_count() or 0,
@@ -2360,7 +2416,7 @@ class Handler(BaseHTTPRequestHandler):
         number = 0
         named = None
         try:
-            while not os.path.exists(STOP_FILE):
+            while not DEVICE_LOST.is_set() and not os.path.exists(STOP_FILE):
                 item = VIDEO.after(number, 2)
                 if item is None:
                     if VIDEO.codec is None and time.monotonic() >= VIDEO.resizing_until:
@@ -2396,6 +2452,8 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(40)
         try:
             for message in read_websocket(self.rfile):
+                if DEVICE_LOST.is_set():
+                    break
                 last_seen = time.time()
                 if message == "ping":
                     self.wfile.write(websocket_frame(1, b"pong"))
@@ -2503,6 +2561,8 @@ def main():
     if SETTLE:
         threading.Thread(target=DEVICE.settle, daemon=True).start()
     threading.Thread(target=watch_idle, daemon=True).start()
+    if SIM_UDID and SESSION_ENDS_FILE:
+        threading.Thread(target=watch_device, daemon=True).start()
 
     # Listen on this machine only; the tunnel is the one way in.
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)

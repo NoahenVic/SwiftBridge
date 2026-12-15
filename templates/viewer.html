@@ -619,7 +619,10 @@
   function watchVideo() {
     if (ended || away || paused || videoStop || !("VideoDecoder" in window)) return;
     const address = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + base + "video";
-    const socket = new WebSocket(address);
+    // A browser policy can reject the constructor synchronously. Keep
+    // the JPEG loop and HTTP controls usable in that case.
+    let socket;
+    try { socket = new WebSocket(address); } catch { return; }
     socket.binaryType = "arraybuffer";
     const paint = canvas.getContext("2d");
     let decoder = null;
@@ -769,7 +772,8 @@
   // moment it happens instead of waiting for a request to be set up.
   function openInput() {
     if (ended || away || paused || inputStop) return;
-    const socket = new WebSocket(socketBase + "input");
+    let socket;
+    try { socket = new WebSocket(socketBase + "input"); } catch { return; }
     const opening = setTimeout(() => { if (live !== socket) stop(); }, 12000);
     socket.onopen = () => {
       clearTimeout(opening);
@@ -805,8 +809,18 @@
     return true;
   }
   function checkInput() {
-    if (!live || pendingKey || press || finger) return;
     const now = performance.now();
+    if (pendingKey) {
+      // The relay normally gives up after 25 seconds. If the reply also
+      // goes missing, drop the rest of the paste. A late acknowledgement
+      // must never advance a subsequent paste on that same socket.
+      if (now - pendingAt >= 30000) {
+        if (pendingKey === live) inputStop?.();
+        else finishKey(false);
+      }
+      return;
+    }
+    if (!live || press || finger) return;
     if (pingAt !== null) {
       if (now - pingAt > 8000) inputStop?.();
     } else if (now - sentAt >= 4000) {
@@ -965,6 +979,7 @@
   let typeTimer = null;
   const keyQueue = [];
   let pendingKey = null;
+  let pendingAt = 0;
 
   // Keep the text, navigation and editing keys in order, even if a paste
   // needs several requests. A missing reply is never a reason to type twice.
@@ -983,7 +998,10 @@
       const { text, key } = keyQueue.shift();
       if (key) {
         if (!sendLive(key)) return finishKey(false);
-      } else if (windowMode && sendLive("t " + encodeText(text))) {
+        continue;
+      }
+      pendingAt = performance.now();
+      if (windowMode && sendLive("t " + encodeText(text))) {
         pendingKey = live;
       } else {
         const request = post("type", { text });

@@ -141,6 +141,17 @@ async function checkTyping() {
   assert.deepEqual(posts.map(([path]) => path), ["/type", "/type"]);
   assert.equal(posts.map(([, body]) => body.text).join(""), "café ".repeat(41));
   posts.length = 0;
+  const normal = context.fetch;
+  let release;
+  context.fetch = () => new Promise(resolve => { release = resolve; });
+  paste("a".repeat(220));
+  now += 30001;
+  context.checkInput();
+  assert.equal(element("input-error").hidden, false, "HTTP input was stuck waiting for a lost reply");
+  context.fetch = normal;
+  release({ ok: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(posts.length, 0, "a late response sent queued text to an uncertain field");
   sent.length = 0;
 }
 
@@ -241,9 +252,38 @@ async function checkBackgroundTab() {
   frame(536, 778, now * 1000);
   repaint();
   assert(context.canAct() && !sent.length, "return replayed input");
+  const quiet = socket("input");
+  quiet.readyState = 1;
+  quiet.onopen();
+  handlers.paste({ clipboardData: { getData: () => "é".repeat(250) }, preventDefault: noop });
+  show(true);
+  now += 30001;
+  context.checkInput();
+  context.pauseMedia();
+  assert.equal(element("input-error").hidden, false);
+  assert.equal(quiet.readyState, 3, "a lost acknowledgement kept a hidden viewer streaming");
+  assert.equal(video.readyState, 3);
+  quiet.onmessage({ data: "typed" });
+  assert.equal(sent.splice(0).length, 1, "late acknowledgement replayed queued input");
+  show(false);
+  const fresh = socket("video");
+  fresh.onmessage({ data: JSON.stringify({ codec: "avc1.42001f" }) });
+  frame(536, 778, now * 1000);
+  repaint();
   decoder.decode = () => { throw Error("bad keyframe"); };
-  video.onmessage({ data: Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 1, 0, 7).buffer });
-  assert.equal(video.readyState, 3, "a synchronous decoder failure stranded the viewer");
+  fresh.onmessage({ data: Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 1, 0, 7).buffer });
+  assert.equal(fresh.readyState, 3, "a synchronous decoder failure stranded the viewer");
+
+  // Some browser policies reject the constructor itself instead of
+  // reporting an error later. JPEG and HTTP input must still work.
+  context.WebSocket = class { constructor() { throw Error("blocked"); } };
+  context.watchVideo();
+  context.openInput();
+  vm.runInContext('picture = screen.src = "blob:allowed"', context);
+  element("screen").onload();
+  assert(context.canAct());
+  handlers.paste({ clipboardData: { getData: () => "België" }, preventDefault: noop });
+  assert.deepEqual(posts.pop(), ["/type", { text: "België" }]);
 }
 
 async function checkBenchmark() {

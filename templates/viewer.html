@@ -322,6 +322,8 @@
   let inputTrip = null;
   let lastVideoTime = 0;
   let lastVideoArrival = 0;
+  let expectedFrame = null;
+  let lastCatchUp = -Infinity;
   // Only the opt-in demo measures color changes. Regular sessions never
   // read pixels back from the canvas or keep a trace of user interaction.
   if (location.hash === "#benchmark") {
@@ -523,6 +525,26 @@
     } else setAway(true);
   }
 
+  // A slow connection can deliver old frames continuously. Remember one
+  // timestamp the Mac has already published and check whether the viewer
+  // reaches it by the next status reply. A still screen needs no heartbeat.
+  function checkProgress(latest, now) {
+    if (!videoLive || !Number.isFinite(latest) || latest <= lastVideoTime) {
+      expectedFrame = null;
+      return;
+    }
+    if (!expectedFrame || lastVideoTime >= expectedFrame.stamp || latest < expectedFrame.stamp) {
+      expectedFrame = { stamp: latest, since: now };
+      return;
+    }
+    if (now - expectedFrame.since < 1800) return;
+    // Give a newly opened, slow stream time to settle. A completely
+    // frozen stream can still recover without waiting out the cooldown.
+    if (now - lastCatchUp < 15000 && now - lastVideoArrival < 5000) return;
+    lastCatchUp = now;
+    videoStop?.();
+  }
+
   async function loadInfo(opening = false) {
     if (ended || infoBusy) return;
     infoBusy = true;
@@ -546,11 +568,7 @@
       window.swiftBridgeBenchmark?.session(info, local ? null : performance.now() - began);
       lastContact = performance.now();
       setAway(false);
-      // Silence is expected on a still screen. If the Mac has advanced
-      // while this stream has not, get a fresh keyframe on a new socket.
-      if (videoLive && info.video_us > lastVideoTime && lastContact - lastVideoArrival > 5000) {
-        videoStop?.();
-      }
+      checkProgress(info.video_us, lastContact);
       secondsLeft = info.seconds_left;
       if (info.mode !== "window" || (!videoLive && !picture)) fitPicture(info.width, info.height);
       const name = [info.device, info.runtime].filter(Boolean).join(" · ");
@@ -710,6 +728,7 @@
       if (videoStop !== stop || ended || away) return;
       if (typeof event.data === "string") {
         discard();
+        expectedFrame = null;
         clearTimeout(opening);
         opening = setTimeout(stop, 12000);
         try {
@@ -756,6 +775,7 @@
       clearTimeout(opening);
       const wasLive = videoLive;
       videoLive = false;
+      expectedFrame = null;
       canvas.hidden = true;
       discard();
       socket.close();

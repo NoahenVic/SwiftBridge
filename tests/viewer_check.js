@@ -214,6 +214,64 @@ async function checkRecovery(stall) {
   assert.equal(vm.runInContext("inputTrip", context), 105);
 }
 
+async function checkLateVideo() {
+  const normal = context.fetch;
+  const socket = name => sockets.get("ws://localhost/" + name);
+  const old = socket("video");
+  async function status(latest) {
+    context.fetch = async () => ({ ok: true, json: async () => ({
+      width: 536, height: 778, mode: "window", input_ping: true, video_us: latest,
+    }) });
+    await context.loadInfo();
+  }
+  // The first update after a still image can reach /info before video.
+  now += 15000;
+  await status(now * 1000);
+  assert(context.canAct(), "one late frame after an idle screen reset a healthy connection");
+  frame(536, 778, now * 1000);
+  repaint();
+  now += 2000;
+  const latest = now * 1000;
+  await status(latest);
+  for (let i = 9; i > 0; i--) {
+    now += 250;
+    frame(536, 778, latest - i * 1000);
+    repaint();
+  }
+  await status(latest + 1);
+  assert.equal(old.readyState, 3, "continuous stale video was mistaken for a healthy feed");
+  assert(!context.canAct() && element("video").hidden);
+  context.watchVideo();
+  context.openInput();
+  const next = socket("video");
+  assert.notEqual(next, old);
+  socket("input").readyState = 1;
+  socket("input").onopen();
+  next.onmessage({ data: JSON.stringify({ codec: "avc1.42001f", through_us: latest + 1 }) });
+  assert(frame(536, 778, latest).closed && !redraw);
+  frame(536, 778, latest + 1);
+  repaint();
+  assert(context.canAct());
+  // A slow connection must not continually pay for a fresh decoder.
+  await status(latest + 100);
+  now += 2300;
+  frame(536, 778, latest + 50);
+  repaint();
+  await status(latest + 101);
+  assert(context.canAct(), "backlog caused a reconnect loop");
+  now += 5100;
+  await status(latest + 101);
+  assert.equal(next.readyState, 3, "a completely frozen stream must still recover");
+  context.watchVideo();
+  context.openInput();
+  socket("input").readyState = 1;
+  socket("input").onopen();
+  socket("video").onmessage({ data: JSON.stringify({ codec: "avc1.42001f" }) });
+  frame(536, 778, latest + 101);
+  repaint();
+  context.fetch = normal;
+}
+
 async function checkBackgroundTab() {
   const socket = name => sockets.get("ws://localhost/" + name);
   const oldInput = socket("input"), oldVideo = socket("video");
@@ -494,6 +552,7 @@ async function check() {
   assert.equal(shape, 536 / 778);
   await checkRecovery(1500);
   await checkRecovery(108000);
+  await checkLateVideo();
   await checkBackgroundTab();
   console.log("Viewer demo timings, typing, rotation, backlog, JPEG fallback, 1.5 s and 108 s recovery passed.");
 }

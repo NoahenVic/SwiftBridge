@@ -18,7 +18,8 @@
     data.checks = Number(reply.headers.get("X-Status-Checks"));
     return data;
   }
-  const fail = error => fixture({ result: { ok: false, error: String(error), stack: error?.stack } })
+  const fail = error => fixture({ result: { ok: false,
+    error: String(error).replaceAll(location.origin + location.pathname, "viewer/") } })
     .catch(() => {}); // The harness times out if the relay itself is down.
   window.addEventListener("error", event => fail(event.error || event.message));
   window.addEventListener("unhandledrejection", event => fail(event.reason));
@@ -248,14 +249,29 @@
     }, "motion stalled", sent * 25 + 5000);
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const duration = performance.now() - began;
-    const after = snapshot();
+    const after = structuredClone(snapshot());
     const frames = after.frames;
     const samples = after.video.filter(item => item.active &&
       item.at_ms - item.duration_ms >= initial.duration_ms);
     const delta = key => frames[key] - before[key];
     assert(delta("painted") > 0 && delta("painted") <= delta("decoded") &&
       delta("decoded") <= delta("received") && delta("received") <= sent, "invalid motion counts");
+    // Keep motion counters separate from a stream that is alive but late.
+    const { buffered } = await fixture({ backlog: true });
+    assert(buffered >= 34, "the slow test connection did not queue enough packets");
+    const behind = performance.now(), oldFrames = snapshot().frames.painted;
+    await loadInfo();
+    await until(() => snapshot().frames.painted >= oldFrames + 2 && sees(0),
+      "the delayed stream stopped instead of delivering old pictures");
+    await until(() => sees(2), "old video kept arriving but the viewer never caught up", 6200);
+    const catchUp = Math.round(performance.now() - behind);
+    assert(snapshot().video_connections === after.video_connections + 1, "wrong backlog reconnect count");
+    assert(snapshot().interruptions.length === 1, "healthy status was marked offline");
+    click();
+    await until(() => sees(0), "tap after catching up missed");
+    assert((await fixture()).taps === 12, "duplicated tap after catching up");
     await fixture({ result: { ok: true, stall_s: stall, inputs: status.taps, unicode: status.typed,
+      backlog: { buffered, current_ms: catchUp, taps: 1, tap_ms: snapshot().responses.at(-1).click_to_paint_ms },
       window: fixed ? "fixed" : "resizing", turns: status.turns, delta_turns: status.delta_turns,
       background_streams: sleeping.streams, pause_to_release_ms: releaseDelay,
       tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),

@@ -210,6 +210,15 @@ period, when the demo is moving but nobody is editing source. In two
 the watcher made 10. Both runs painted all 1,200 frames. The check count
 measures process launches. CPU usage and network traffic can vary separately.
 
+After the motion test the fixture buffers 40 real H.264 packets and drains
+them at five per second while the Mac status endpoint stays responsive.
+`backlog.current_ms` measures how long the viewer takes to reach the new
+blue picture from the start of that drain. The check requires a single
+new video connection, no offline alert and one successful tap afterward.
+The viewer uses the existing status checks to detect frames that keep
+arriving behind schedule. It waits for a second observation before
+reconnecting and limits repeated attempts on a slow, moving stream.
+
 The default window changes between 480 × 720 and 720 × 480. Repeat with
 `--fixed` to turn the colored area inside a 720 × 720 window, using one
 encoder across the turns. `delta_turns` counts rotations that arrived as

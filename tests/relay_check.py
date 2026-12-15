@@ -189,13 +189,39 @@ class Rebuild(agent.Rebuild):
         return subprocess.CompletedProcess(command, 0, "example.demo: 123", "")
 
 
+class VideoPipe:
+    """Queue actual WebSocket packets on one simulated slow connection."""
+
+    def __init__(self, sink):
+        self.sink = sink
+        self.hold = False
+        self.pending = []
+
+    def write(self, packet):
+        if self.hold:
+            self.pending.append(packet)
+            return len(packet)
+        for older in self.pending:
+            time.sleep(.2)
+            self.sink.write(older)
+        self.pending.clear()
+        return self.sink.write(packet)
+
+    def flush(self):
+        self.sink.flush()
+
+
 class Handler(agent.Handler):
     def stream_video(self):
+        sink = self.wfile
+        self.wfile = VideoPipe(sink)
         with self.server.lock:
             self.server.streams += 1
+            self.server.pipe = self.wfile
         try:
             super().stream_video()
         finally:
+            self.wfile = sink
             with self.server.lock:
                 self.server.streams -= 1
 
@@ -243,12 +269,25 @@ class Handler(agent.Handler):
             self.server.source.write_text(EDITS[command["save"]])
         if "motion" in command:
             threading.Thread(target=demo.play, daemon=True).start()
+        if "backlog" in command:
+            # The client is still getting pictures every 200 ms, but is
+            # eight seconds behind a current blue frame. Status stays live.
+            pipe = self.server.pipe
+            pipe.hold = True
+            for frame in demo.clips["red"]:
+                agent.VIDEO.publish(frame)
+                time.sleep(.025)
+            self.server.buffered = len(pipe.pending)
+            pipe.hold = False
+            demo.color = "blue"
+            demo.show()
         if "pulse" in command:
             demo.show()
         self.reply(200, {"taps": demo.taps, "typed": demo.typed(),
                          "streams": self.server.streams, "pictures": self.server.pictures,
                          "fixed": demo.fixed, "turns": demo.turns, "delta_turns": demo.delta_turns,
                          "frames": demo.frames, "resume": self.server.resume,
+                         "buffered": self.server.buffered,
                          "blocked": len(self.server.blocked), "launches": agent.REBUILD.launches,
                          "compiling": agent.REBUILD.compiling.is_set(),
                          "finished": demo.motion.is_set(), "stall": self.server.stall})
@@ -308,6 +347,7 @@ def check(folder, stall, fixed, motion, resumes, delay_ms):
         server.blocked = set()
         server.stall = stall
         server.resume = None
+        server.buffered = 0
         server.delay_ms = delay_ms
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = dict(os.environ, SWIFTBRIDGE_HOME=str(settings),

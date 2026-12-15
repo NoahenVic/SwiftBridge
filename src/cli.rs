@@ -157,6 +157,10 @@ pub struct SimArgs {
     #[arg(long)]
     pub fresh: bool,
 
+    /// Try a faster start on iPhone 17 Pro, iOS 26.5 (one macos-26 job, requires Xcode 26 compatibility)
+    #[arg(long, conflicts_with = "device")]
+    pub fast: bool,
+
     /// Longest a new session may stay open, in minutes (1 to 30, default 10)
     #[arg(long, value_name = "N")]
     pub minutes: Option<u32>,

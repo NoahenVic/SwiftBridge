@@ -23,6 +23,11 @@ on:
         description: Runner label
         required: false
         default: xcode-27
+      fast:
+        description: Use macos-26 and iPhone 17 Pro on iOS 26.5 for this session
+        type: boolean
+        required: false
+        default: false
       minutes:
         description: Longest the session may stay open
         required: false
@@ -47,12 +52,13 @@ concurrency:
 jobs:
   session:
     name: Simulator session
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.fast && 'macos-26' || inputs.runner }}
     timeout-minutes: 55
     # Inputs reach the scripts as environment variables, never as inline text.
     env:
       SCHEME: ${{ inputs.scheme }}
       DEVICE: ${{ inputs.device }}
+      SIM_FAST: ${{ inputs.fast }}
       MINUTES: ${{ inputs.minutes }}
       SETTLE: ${{ inputs.settle }}
       # The WebDriverAgent release used when the Simulator's window cannot be.
@@ -154,7 +160,6 @@ jobs:
           echo "SIM_TOOLS=$TOOL_SOURCE" >> "$GITHUB_ENV"
 
       - name: Pick a simulator
-        id: pick
         timeout-minutes: 3
         env:
           HELPER_HIT: ${{ steps.helper.outputs.cache-hit }}
@@ -175,10 +180,10 @@ jobs:
             ) > "$RUNNER_TEMP/helper.log" 2>&1 &
           fi
 
-          python3 .github/swiftbridge/sim_runtime.py pick
-          RUNTIME=$(sed -n 's/^SIM_RUNTIME=//p' "$GITHUB_ENV" | tail -n 1)
-          # WebDriverAgent is compiled once per Xcode version and then reused.
-          echo "toolchain=$SIM_XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+          # Fast sessions run selection alongside project generation below.
+          if [ "$SIM_FAST" != true ]; then
+            python3 .github/swiftbridge/sim_runtime.py pick
+          fi
 
           # Keep downloads outside the agent step that holds the session
           # secret. At most one Homebrew install can run at a time.
@@ -254,6 +259,11 @@ jobs:
 
       - name: Generate Xcode project
         run: |
+          if [ "${SIM_FAST:-}" = true ]; then
+            python3 .github/swiftbridge/sim_runtime.py pick &
+            PICK=$!
+            trap 'kill "$PICK" 2>/dev/null || true' EXIT
+          fi
           if [ -f project.yml ]; then
             # Pin the generator and verify it before running any code from the archive.
             version=2.49.1
@@ -280,11 +290,18 @@ jobs:
               xcodegen generate --use-cache --cache-path "$RUNNER_TEMP/sim-xcodegen.cache"
             fi
           fi
+          if [ "${SIM_FAST:-}" = true ]; then
+            wait "$PICK"
+            trap - EXIT
+          fi
 
       - name: Compile
+        id: compile
         env:
           SIM_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
+          # Both selection paths have now exported the actual runtime.
+          echo "toolchain=$SIM_XCODE-$(echo "$SIM_RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
           python3 .github/swiftbridge/sim_runtime.py compile-session
 
       # Start this shell before the cold boot. Avoid handing control back
@@ -307,7 +324,7 @@ jobs:
           START=$SECONDS
           python3 .github/swiftbridge/sim_runtime.py session-boot
           BOOT_CHECK_S=$(( SECONDS - START ))
-          # Only overlap Device Hub with installation on a Mac large
+          # Only overlap window setup with installation on a Mac large
           # enough to boot the selected device during compilation.
           EARLY=
           if [ "${SIM_BOOTED:-}" = "$SIM_UDID" ] && [ -f "$RUNNER_TEMP/helper.done" ] && [ -x "$RUNNER_TEMP/sim_screen" ]; then
@@ -388,7 +405,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/wda-products
-          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.pick.outputs.toolchain }}
+          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.compile.outputs.toolchain }}
 
       - name: Start remote control
         if: steps.screen.outputs.route == 'webdriver'
@@ -443,7 +460,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/wda-products
-          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.pick.outputs.toolchain }}
+          key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.compile.outputs.toolchain }}
 
       # Only wait for an encoder installation when one is needed.
       - name: Get the video ready

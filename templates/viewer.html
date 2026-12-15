@@ -468,6 +468,7 @@
     const mac = session.runner || {};
     const lines = [mac.xcode, session.cores ? session.cores + "-core Mac" : "",
       mac.tools ? "Tools " + mac.tools : "", mac.helper ? "Window helper " + mac.helper : ""].filter(Boolean);
+    if (times.fast) lines.push("Fast start · macos-26");
     if (mac.low_bandwidth) lines.push("Low bandwidth · video up to 720 px and 30 fps");
     // A reopening or reload has its own clock. Using the original launch
     // timestamp here would count the entire previous session as startup.
@@ -502,8 +503,10 @@
     if (Number.isFinite(mac.device_check_ms)) lines.push("Device check " + mac.device_check_ms + " ms");
     if (Number.isFinite(mac.install_cmd_s)) lines.push("App installation " + mac.install_cmd_s + " s");
     if (Number.isFinite(mac.launch_cmd_s)) lines.push("App launch " + mac.launch_cmd_s + " s");
-    if (Number.isFinite(mac.window_prep_ms))
-      lines.push("Device Hub request " + mac.window_prep_ms + " ms (background)");
+    if (Number.isFinite(mac.window_prep_ms)) {
+      const host = times.fast ? "Simulator.app" : "Device Hub";
+      lines.push(host + " request " + mac.window_prep_ms + " ms (background)");
+    }
     if (Number.isFinite(mac.window_wait_s)) lines.push("Window wait after launch " + mac.window_wait_s + " s");
     if (Number.isFinite(mac.app_script_s) && Number.isFinite(times.boot_install_s))
       lines.push("Outside startup script ≈ " + Math.max(0, times.boot_install_s - mac.app_script_s) + " s");

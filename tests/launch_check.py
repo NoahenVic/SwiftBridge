@@ -51,7 +51,12 @@ def github(args):
         return
     if call == "workflow run":
         stream_options = [arg for arg in args if arg.startswith("low_bandwidth=")]
-        assert stream_options == (["low_bandwidth=true"] if label == "21" else [])
+        assert stream_options == (["low_bandwidth=true"] if label in ("21", "32") else [])
+        assert [a for a in args if a.startswith("fast=")] == (["fast=true"] if label == "32" else [])
+        if label == "32":
+            assert {"runner=macos-26", "device=iPhone 17 Pro", "minutes=2"} <= set(args)
+        if label == "33":
+            assert {"runner=xcode-27", "device=iPhone Duo"} <= set(args)
         assert ("both_displays=true" in args) == (label in ("40", "41", "42", "44"))
         if label == "reject":
             (base / "dispatching").touch()
@@ -75,7 +80,7 @@ def github(args):
         wait_for(base / f"finish-{label}")
         print(json.dumps(dict(jobs=[dict(id=123, status="completed", conclusion="cancelled")])))
     elif args[0] == "api" and args[1].endswith("/annotations"):
-        print(json.dumps([dict(message="not acquired by Runner")] if label == "11" else []))
+        print(json.dumps([dict(message="not acquired by Runner")] if label in ("11", "32") else []))
     elif call == "run view":
         print("error: simulated cancellation")
     elif call == "run download" and label == "31":
@@ -255,6 +260,24 @@ def check(base, sb, upgrades=False):
     assert sum(line.endswith("workflow run") for line in calls) == 6, calls
     assert not any(line.startswith(("reopen ", "gone ")) for line in calls), calls
     print("Dispatch rejection, simultaneous starts, replacements, late retries and isolated downloads passed.")
+
+    # A test profile must not replace the target used by subsequent sessions.
+    config = app / "swiftbridge.toml"
+    original = config.read_bytes()
+    custom = original + b"[build]\nrunner = 'xcode-27'\ndevice = 'iPhone Duo'\n"
+    config.write_bytes(custom)
+    finish(start("conflict", "--fast", "--device", "iPhone Duo"), "--device")
+    for label, flags in [("32", ["--fast", "--low-bandwidth", "--benchmark", "--minutes", "2"]),
+                         ("33", [])]:
+        (base / f"finish-{label}").touch()
+        finish(start(label, "--no-open", *flags), "simulated cancellation")
+        assert config.read_bytes() == custom
+    after = (base / "calls").read_text().splitlines()[len(calls):]
+    assert not any(line.startswith("conflict ") for line in after), after
+    assert [line for line in after if line.endswith("workflow run")] == ["32 workflow run", "33 workflow run"], after
+    assert [line for line in after if line.endswith("secret delete")] == ["32 secret delete", "33 secret delete"], after
+    config.write_bytes(original)
+    print("Fast start used one job and preserved the default runner and device.")
 
     workflow = Path(__file__).resolve().parents[1] / "templates/workflow.yml"
     shutil.copyfile(workflow, app / ".github/workflows/swiftbridge.yml")

@@ -140,9 +140,24 @@ def export(**fields):
             print(f"{key}={value}", file=file)
 
 
+def fast_device(devices, want):
+    """Keep the one-off profile strict even if the runner inventory changes."""
+    name = "iPhone 17 Pro"
+    if want and want.lower() != name.lower():
+        raise SimulatorError(f"fast mode requires {name}. Omit --fast to choose another device.")
+    for device, runtime in devices:
+        if device["name"] == name and runtime == "iOS 26.5":
+            return device, runtime
+    raise SimulatorError(f"{name} with iOS 26.5 is unavailable. Omit --fast to use your configured runner.")
+
+
 def pick():
+    fast = os.environ.get("SIM_FAST") == "true"
+    if fast and not os.environ.get("SIM_XCODE", "").startswith("Xcode-26."):
+        raise SimulatorError("fast mode needs Xcode 26 on macos-26. Omit --fast to use your configured runner.")
     devices = inventory()
-    device, runtime = select(devices, os.environ.get("DEVICE", ""))
+    choose = fast_device if fast else select
+    device, runtime = choose(devices, os.environ.get("DEVICE", ""))
     names = list(dict.fromkeys(d["name"] for d, _ in devices))
     (Path(os.environ["RUNNER_TEMP"]) / "simulators.json").write_text(json.dumps(names), encoding="utf-8")
     export(SIM_UDID=device["udid"], SIM_NAME=device["name"], SIM_RUNTIME=runtime)
@@ -377,29 +392,46 @@ def prepare_before_boot(udid):
 
 
 def preopen_window(helper, udid):
-    """Only request the compact window. Check it after the app launches."""
+    """Request the window during installation. Check it after the app launches."""
     if os.environ.get("SIM_BOOTED") != udid or (os.cpu_count() or 0) < 5:
         return
     began = time.monotonic()
     kind, launch = selected_host(udid)
-    if kind != "hub":
+    if kind != "hub" and os.environ.get("SIM_FAST") != "true":
         return
     prepare_display(helper)
     command(launch, 15)
     elapsed = round((time.monotonic() - began) * 1000)
     export(SIM_WINDOW_REQUESTED=udid, SIM_WINDOW_PREP_MS=str(elapsed))
-    print(f"Requested the Device Hub window during installation ({elapsed} ms).")
+    print(f"Requested the {kind} window during installation ({elapsed} ms).")
+
+
+def fit_simulator(helper, env):
+    """Only Simulator.app uses these zoom shortcuts. Device Hub fits itself."""
+    command([helper, "serve"], 5, input="key 19 cmd\n", env=env)
+    time.sleep(2)
+    bounds = command([helper, "window"], 5, env=env)
+    _, x, y, w, h, across, down = map(int, bounds.split())
+    if x < 0 or y < 0 or x + w > across or y + h > down:
+        command([helper, "serve"], 5, input="key 21 cmd\n", env=env)
+        time.sleep(2)
+        bounds = command([helper, "window"], 5, env=env)
+    return bounds
 
 
 def session_window(helper, udid):
-    if os.environ.get("SIM_WINDOW_REQUESTED") == udid and selected_host(udid)[0] == "hub":
+    if os.environ.get("SIM_WINDOW_REQUESTED") == udid:
+        kind, _ = selected_host(udid)
+        env = dict(os.environ, SCREEN_HOST=kind)
         try:
-            bounds = command([helper, "window"], 5, env=dict(os.environ, SCREEN_HOST="hub"))
+            bounds = command([helper, "window"], 5, env=env)
+            if kind == "simulator":
+                bounds = fit_simulator(helper, env)
         except SimulatorError:
-            print("Device Hub is not ready yet. Opening the window after launch.")
+            print("The window is not ready yet. Opening it after launch.")
         else:
-            export(SCREEN_HOST="hub")
-            print(f"Using Device Hub ({bounds})")
+            export(SCREEN_HOST=kind)
+            print(f"Using {'Device Hub' if kind == 'hub' else 'Simulator.app'} ({bounds})")
             return
     if os.environ.get("SIM_DISPLAY_READY") != udid:
         prepare_display(helper)
@@ -426,16 +458,7 @@ def window(helper, udid):
             time.sleep(1)
             continue
         if kind == "simulator":
-            # These shortcuts belong to the old Simulator. Device Hub fits
-            # its compact window to the available display itself.
-            command([helper, "serve"], 5, input="key 19 cmd\n", env=env)
-            time.sleep(2)
-            bounds = command([helper, "window"], 5, env=env)
-            _, x, y, w, h, across, down = map(int, bounds.split())
-            if x < 0 or y < 0 or x + w > across or y + h > down:
-                command([helper, "serve"], 5, input="key 21 cmd\n", env=env)
-                time.sleep(2)
-                bounds = command([helper, "window"], 5, env=env)
+            bounds = fit_simulator(helper, env)
         print(f"Using {'Device Hub' if kind == 'hub' else 'Simulator.app'} ({bounds})")
         export(SCREEN_HOST=kind)
         return
@@ -557,7 +580,7 @@ if __name__ == "__main__":
         if sys.argv[1] in ("window", "session-window"):
             print(f"Cannot use the device window ({error}). Trying WebDriverAgent.", file=sys.stderr)
         elif sys.argv[1] == "preopen-window":
-            print(f"Cannot open Device Hub early ({error}). Will retry after launch.", file=sys.stderr)
+            print(f"Cannot open the window early ({error}). Will retry after launch.", file=sys.stderr)
         else:
             print(f"error: Simulator on the Mac: {error}", file=sys.stderr)
         sys.exit(1)

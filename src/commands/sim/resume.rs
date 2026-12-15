@@ -64,6 +64,15 @@ struct Ticket {
     nonce: String,
     expires: u64,
     automatic: bool,
+    // Older CLIs only read "automatic", so keep it false for a fast session.
+    #[serde(default)]
+    fast_automatic: bool,
+}
+
+impl Ticket {
+    fn matches(&self, args: &SimArgs) -> bool {
+        args.resume || (args.fast && self.fast_automatic) || (!args.fast && self.automatic)
+    }
 }
 
 /// Keep each run's file separate. A previous run ending late must never
@@ -121,12 +130,14 @@ impl Slot {
         })
     }
 
-    pub(super) fn publish(&self, port: u16, seconds: u64, automatic: bool) -> Result<String> {
+    pub(super) fn publish(&self, port: u16, seconds: u64, args: &SimArgs) -> Result<String> {
+        let automatic = args.device.is_none() && !args.no_watch && !args.no_open;
         let ticket = Ticket {
             port,
             nonce: random_hex(24)?,
             expires: now().saturating_add(seconds),
-            automatic,
+            automatic: automatic && !args.fast,
+            fast_automatic: automatic && args.fast,
         };
         let draft = self.path.with_extension("new");
         create_private(&draft)?.write_all(&serde_json::to_vec(&ticket)?)?;
@@ -149,6 +160,7 @@ fn clear(path: &Path) {
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Missing,
+    OtherMode,
     Starting,
     Ended,
     Unavailable,
@@ -156,7 +168,7 @@ enum Outcome {
     Opened(u64),
 }
 
-pub(super) fn reopen(dir: &Path, cfg: &Config, explicit: bool) -> Result<bool> {
+pub(super) fn reopen(dir: &Path, cfg: &Config, args: &SimArgs) -> Result<bool> {
     let Some(home) = crate::memory::directory() else {
         return Ok(false);
     };
@@ -176,7 +188,7 @@ pub(super) fn reopen(dir: &Path, cfg: &Config, explicit: bool) -> Result<bool> {
     let Some(folder) = folder(&home, dir, cfg, &slug, &branch.stdout) else {
         return Ok(false);
     };
-    match request(&folder, explicit) {
+    match request(&folder, args) {
         Ok(Outcome::Opened(left)) => {
             ui::ok(format!(
                 "Reopened the active simulator  ·  {} left",
@@ -190,6 +202,14 @@ pub(super) fn reopen(dir: &Path, cfg: &Config, explicit: bool) -> Result<bool> {
             Ok(true)
         }
         Ok(Outcome::Missing) => Ok(false),
+        Ok(Outcome::OtherMode) => Err(ui::hinted(
+            "A simulator is already running in the other mode",
+            if args.fast {
+                "Use 'sb sim --resume' to keep it or 'sb sim --fast --fresh' to replace it."
+            } else {
+                "Use 'sb sim --resume' to keep it or 'sb sim --fresh' to replace it."
+            },
+        )),
         Ok(Outcome::Ended) => Err(ui::hinted(
             "The previous simulator session has ended",
             "Run 'sb sim --fresh' to start a new session.",
@@ -209,7 +229,7 @@ pub(super) fn reopen(dir: &Path, cfg: &Config, explicit: bool) -> Result<bool> {
     }
 }
 
-fn request(folder: &Path, explicit: bool) -> Result<Outcome> {
+fn request(folder: &Path, args: &SimArgs) -> Result<Outcome> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Outcome::Missing),
@@ -239,8 +259,16 @@ fn request(folder: &Path, explicit: bool) -> Result<Outcome> {
         Err(error) => return Err(error.into()),
     };
     let ticket: Ticket = serde_json::from_reader(file.take(1024))?;
-    if ticket.expires <= now() || (!explicit && !ticket.automatic) {
+    if ticket.expires <= now() {
         return Ok(Outcome::Missing);
+    }
+    if !ticket.matches(args) {
+        // Opening a different profile would cancel the active Mac job.
+        return Ok(if ticket.automatic || ticket.fast_automatic {
+            Outcome::OtherMode
+        } else {
+            Outcome::Missing
+        });
     }
     if ticket.port == 0
         || ticket.nonce.len() != 48
@@ -338,10 +366,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_interactive_start_can_reuse_automatically() {
+    fn automatic_reopening_requires_an_interactive_start_without_overrides() {
         assert!(automatic(&SimArgs::default(), true));
         assert!(!automatic(&SimArgs::default(), false));
         assert!(Cli::try_parse_from(["sb", "sim", "--resume"]).is_ok());
+        assert!(Cli::try_parse_from(["sb", "sim", "--fast", "--resume"]).is_err());
+        assert!(Cli::try_parse_from(["sb", "sim", "--fast", "--device", "iPhone Duo"]).is_err());
         for flags in [
             &["--fresh"][..],
             &["--no-open"],
@@ -362,6 +392,44 @@ mod tests {
                 .into_iter()
                 .chain(flags.iter().copied());
             assert!(Cli::try_parse_from(conflicting).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn fast_and_standard_sessions_only_reopen_each_other_by_explicit_request() {
+        let normal = SimArgs::default();
+        let fast = SimArgs {
+            fast: true,
+            ..Default::default()
+        };
+        assert!(automatic(&fast, true));
+        assert!(!automatic(&fast, false));
+        let dir = scratch();
+        let slot = Slot::reserve(dir.clone(), 1).unwrap();
+        slot.publish(1, 600, &fast).unwrap();
+        let record = fs::read(slot.path.with_extension("json")).unwrap();
+        let ticket: Ticket = serde_json::from_slice(&record).unwrap();
+        assert!(!ticket.automatic);
+        assert!(ticket.matches(&fast));
+        assert!(ticket.matches(&explicit()));
+        assert_eq!(request(&dir, &normal).unwrap(), Outcome::OtherMode);
+        slot.clear();
+        let next = Slot::reserve(dir.clone(), 2).unwrap();
+        next.publish(1, 600, &normal).unwrap();
+        assert_eq!(request(&dir, &fast).unwrap(), Outcome::OtherMode);
+        next.clear();
+        let legacy: Ticket =
+            serde_json::from_str(r#"{"port":1,"nonce":"old","expires":100,"automatic":true}"#)
+                .unwrap();
+        assert!(legacy.matches(&normal));
+        assert!(!legacy.matches(&fast));
+        assert!(legacy.matches(&explicit()));
+    }
+
+    fn explicit() -> SimArgs {
+        SimArgs {
+            resume: true,
+            ..Default::default()
         }
     }
 
@@ -398,17 +466,26 @@ mod tests {
     fn a_late_shutdown_does_not_remove_the_next_run_and_a_crash_leaves_no_live_ticket() {
         let dir = scratch();
         let old = Slot::reserve(dir.clone(), 9).unwrap();
-        old.publish(1, 0, true).unwrap();
-        assert_eq!(request(&dir, true).unwrap(), Outcome::Missing);
+        let normal = SimArgs::default();
+        old.publish(1, 0, &normal).unwrap();
+        assert_eq!(request(&dir, &explicit()).unwrap(), Outcome::Missing);
         let new = Slot::reserve(dir.clone(), 10).unwrap();
-        assert_eq!(request(&dir, false).unwrap(), Outcome::Starting);
+        assert_eq!(request(&dir, &normal).unwrap(), Outcome::Starting);
         old.clear();
         drop(old);
-        assert_eq!(request(&dir, true).unwrap(), Outcome::Starting);
-        new.publish(1, 600, false).unwrap();
-        assert_eq!(request(&dir, false).unwrap(), Outcome::Missing);
+        assert_eq!(request(&dir, &explicit()).unwrap(), Outcome::Starting);
+        new.publish(
+            1,
+            600,
+            &SimArgs {
+                no_watch: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(request(&dir, &normal).unwrap(), Outcome::Missing);
         drop(new); // Simulate process death before cleanup.
-        assert_eq!(request(&dir, true).unwrap(), Outcome::Missing);
+        assert_eq!(request(&dir, &explicit()).unwrap(), Outcome::Missing);
         assert!(!dir.exists());
     }
 
@@ -419,7 +496,8 @@ mod tests {
         let server = Server::http("127.0.0.1:0").unwrap();
         let local = server.server_addr().to_ip().unwrap();
         let slot = Slot::reserve(dir.clone(), 1).unwrap();
-        let nonce = slot.publish(local.port(), 600, true).unwrap();
+        let normal = SimArgs::default();
+        let nonce = slot.publish(local.port(), 600, &normal).unwrap();
         let viewer = Viewer {
             host: local.to_string(),
             remote: Remote::new(&format!("http://{}", agent.server_addr()), "agent-token"),
@@ -491,15 +569,15 @@ mod tests {
             ] {
                 assert!(matches!(bad.call(), Err(ureq::Error::Status(404, _))));
             }
-            assert_eq!(request(&dir, false).unwrap(), Outcome::Opened(43));
-            assert_eq!(request(&dir, true).unwrap(), Outcome::Ended);
-            assert_eq!(request(&dir, false).unwrap(), Outcome::Unavailable);
+            assert_eq!(request(&dir, &normal).unwrap(), Outcome::Opened(43));
+            assert_eq!(request(&dir, &explicit()).unwrap(), Outcome::Ended);
+            assert_eq!(request(&dir, &normal).unwrap(), Outcome::Unavailable);
             assert!(viewer.silence.lock().unwrap().since.is_some());
-            assert_eq!(request(&dir, true).unwrap(), Outcome::OpenFailed);
+            assert_eq!(request(&dir, &explicit()).unwrap(), Outcome::OpenFailed);
             assert_eq!(viewer.silent_for(), Duration::ZERO);
         });
         slot.clear();
         drop(slot);
-        assert_eq!(request(&dir, true).unwrap(), Outcome::Missing);
+        assert_eq!(request(&dir, &explicit()).unwrap(), Outcome::Missing);
     }
 }

@@ -127,6 +127,53 @@ sleep() { command sleep .02; }
             assert (Path(name) / "waited").exists() == (first == "starting window capture"), first
 
 
+def check_fast_selection(workflow, bash, env):
+    """Run the actual generation step. Each stand-in waits for its peer."""
+    setup = r"""
+set -eu
+export RUNNER_TEMP="$PWD" GITHUB_PATH="$PWD/paths" GITHUB_ENV="$PWD/env"
+if [[ "$CASE" != existing ]]; then touch project.yml; fi
+await_file() {
+  for i in {1..100}; do
+    [[ -f "$1" ]] && return 0
+    sleep .02
+  done
+  return 88
+}
+python3() {
+  [[ "$1" == .github/swiftbridge/sim_runtime.py && "$2" == pick ]] || return 80
+  echo selecting >> selections
+  if [[ "$CASE" != existing ]]; then await_file generated; fi
+  if [[ "$CASE" == missing ]]; then return 82; fi
+  echo "SIM_RUNTIME=iOS 26.5" >> "$GITHUB_ENV"
+}
+curl() { :; }
+shasum() { cat >/dev/null; }
+ditto() { :; }
+xcodegen() {
+  if [[ "$1" == --version ]]; then return 0; fi
+  if [[ "$SIM_FAST" == true ]]; then await_file selections; fi
+  if [[ "$CASE" == invalid ]]; then return 83; fi
+  touch generated
+}
+"""
+    script = setup + step(workflow, "Generate Xcode project")
+    for case, status in (("normal", 0), ("fast", 0), ("existing", 0), ("missing", 82), ("invalid", 83)):
+        with tempfile.TemporaryDirectory(prefix="sim generation ") as name:
+            result = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                    cwd=name, env=dict(env, CASE=case, SIM_FAST=str(case != "normal").lower()),
+                                    text=True, capture_output=True, timeout=10)
+            assert result.returncode == status, (case, result)
+            folder = Path(name)
+            if case == "normal":
+                assert not (folder / "selections").exists()
+            else:
+                assert (folder / "selections").read_text().splitlines() == ["selecting"]
+                if status == 0:
+                    assert (folder / "env").read_text().strip() == "SIM_RUNTIME=iOS 26.5"
+            assert (folder / "generated").exists() == (case not in ("invalid", "existing"))
+
+
 def main():
     workflow = Path(sys.argv[1]).read_text(encoding="utf-8")
     install = step(workflow, "Boot, install and launch").replace("/usr/libexec/PlistBuddy", "read_bundle")
@@ -134,6 +181,7 @@ def main():
     script = STUBS + install + '\nset -a\nsource "$GITHUB_ENV"\nset +a\n' + window
     bash = shutil.which("bash")
     env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "TEMP", "TMP", "WINDIR") if k in os.environ}
+    check_fast_selection(workflow, bash, env)
     for case in ("small", "sequential", "stale", "overlap", "early-error", "denied", "missing", "install-error", "launch-error",
                  "gone", "gone-window", "gone-build", "gone-session"):
         commands = script
@@ -187,7 +235,7 @@ def main():
             assert result.returncode == int(lost), result
             assert ("error: Simulator on the Mac:" in result.stdout) == lost
     check_native_start(workflow, bash, env)
-    print("ok: 13 startup, 3 first picture and 2 shutdown scenarios")
+    print("ok: 5 project preparation, 13 startup, 3 first picture and 2 shutdown scenarios")
 
 
 if __name__ == "__main__":

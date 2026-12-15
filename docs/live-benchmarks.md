@@ -92,6 +92,21 @@ or higher. Report each device separately, including failed attempts.
 The manual [Xcode check](../.github/workflows/xcode-27.yml) helps isolate
 the Mac's part of these delays. Its times exclude the tunnel and browser.
 
+## Fast start
+
+For a planned session with the color demo, `sb sim --fast --benchmark`
+requests one macos-26 job with an iPhone 17 Pro on iOS 26.5. The app must
+build with Xcode 26. The report marks this profile with `startup.fast`.
+Use the same first tap and the same 90-second target as for a regular
+session. Record the job duration including cleanup separately to compare
+Mac usage. A hosted measurement is still needed to evaluate this profile.
+
+Device selection overlaps project generation. On Macs with at least five
+cores, simulator boot can overlap compilation and Simulator.app can start
+during installation. Use `runner.parallel` and `runner.window_prep_ms` to
+check what actually overlapped. Compare only like devices and toolchains.
+Switching from the default Xcode 27 image changes both.
+
 ## Proposed Xcode 27.3 compatibility check
 
 Wait for Xcode 27.3 to appear in the [runner manifest](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md).

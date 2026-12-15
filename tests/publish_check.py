@@ -105,7 +105,9 @@ def check(workflow):
     generate = step(text, "Generate the Xcode project").split("set -euo pipefail\n", 1)[1]
     for template in ("sim.yml", "workflow.yml"):
         other = Path(workflow).with_name(template).read_text(encoding="utf-8")
-        body = step(other, "Generate Xcode project").splitlines()[1:-1]
+        # A live session can start device selection before this block.
+        body = step(other, "Generate Xcode project").split("if [ -f project.yml ]; then\n", 1)[1]
+        body = body.split("\nfi", 1)[0].splitlines()
         setup = textwrap.dedent("\n".join(body)).strip()
         if template == "sim.yml":
             # Only the generate invocation differs. The download and SHA

@@ -235,6 +235,31 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(runtime.SimulatorError, "iPhone Duo is unavailable"):
             runtime.select(runtime.available(data), "IPHONE DUO")
 
+    def test_fast_pick_uses_only_the_pinned_runtime_and_never_switches_device(self):
+        name = "iPhone 17 Pro"
+        devices = [(device(name, "new"), "iOS 27.2"), (device(name, "fast"), "iOS 26.5"),
+                   (device("iPhone 17"), "iOS 26.5"), (device(name, "old"), "iOS 26.4")]
+        with tempfile.TemporaryDirectory() as work, patch.dict(
+                os.environ, SIM_FAST="true", SIM_XCODE="Xcode-26.6-Build-version-17F113",
+                RUNNER_TEMP=work, DEVICE=name), patch.object(runtime, "inventory", return_value=devices) as inventory, \
+                patch.object(runtime, "export") as export:
+            runtime.pick()
+            export.assert_called_once_with(SIM_UDID="fast", SIM_NAME=name, SIM_RUNTIME="iOS 26.5")
+            export.reset_mock()
+            with patch.dict(os.environ, SIM_XCODE="Xcode-27.1-Build-version-27A9275"):
+                with self.assertRaisesRegex(runtime.SimulatorError, "Xcode 26"):
+                    runtime.pick()
+            with patch.dict(os.environ, DEVICE="iPhone Duo"):
+                with self.assertRaisesRegex(runtime.SimulatorError, "requires iPhone 17 Pro"):
+                    runtime.pick()
+            inventory.return_value = devices[:1] + devices[2:]
+            with self.assertRaisesRegex(runtime.SimulatorError, "iOS 26.5 is unavailable"):
+                runtime.pick()
+            export.assert_not_called()
+            with patch.dict(os.environ, SIM_FAST="false"):
+                runtime.pick()
+                export.assert_called_once_with(SIM_UDID="new", SIM_NAME=name, SIM_RUNTIME="iOS 27.2")
+
     def test_selects_an_available_device_on_an_available_runtime(self):
         old, new, missing = IOS + "27-2", IOS + "27-10", IOS + "28-0"
         tv = "com.apple.CoreSimulator.SimRuntime.tvOS-27-1"
@@ -551,6 +576,34 @@ class RuntimeTests(unittest.TestCase):
                 runtime.preopen_window("helper", "ABC")
                 run.assert_not_called()
                 export.assert_not_called()
+
+    def test_fast_simulator_window_keeps_the_core_gate_and_fits_after_launch(self):
+        launch = ["open", "-a", "Simulator.app", "--args", "-CurrentDeviceUDID", "ABC"]
+        with patch.dict(os.environ, {"SIM_FAST": "true", "SIM_BOOTED": "ABC"}, clear=True), \
+                patch.object(runtime, "selected_host", return_value=("simulator", launch)), \
+                patch.object(runtime, "prepare_display") as display, patch.object(runtime.time, "sleep"), \
+                patch.object(runtime, "command") as run, patch.object(runtime, "export", side_effect=os.environ.update):
+            with patch.object(os, "cpu_count", return_value=3):
+                runtime.preopen_window("helper", "ABC")
+            with patch.object(os, "cpu_count", return_value=5):
+                runtime.preopen_window("helper", "DEF")
+                run.assert_not_called()
+                runtime.preopen_window("helper", "ABC")
+            run.assert_called_once_with(launch, 15)
+            self.assertNotIn("SCREEN_HOST", os.environ)
+            run.reset_mock()
+            run.side_effect = ["first", "", "1 0 0 1800 900 1600 1200", "", "1 0 0 400 780 1600 1200"]
+            runtime.session_window("helper", "ABC")
+            self.assertEqual(os.environ["SCREEN_HOST"], "simulator")
+            self.assertEqual([call.args[0][1] for call in run.call_args_list],
+                             ["window", "serve", "window", "serve", "window"])
+            self.assertEqual([call.kwargs["input"] for call in run.call_args_list[1::2]],
+                             ["key 19 cmd\n", "key 21 cmd\n"])
+            display.assert_called_once_with("helper")
+            run.side_effect = runtime.SimulatorError("window closed")
+            with patch.object(runtime, "window") as reopen:
+                runtime.session_window("helper", "ABC")
+                reopen.assert_called_once_with("helper", "ABC")
 
     def test_sequential_boot_prepares_only_the_display_and_retries_failed_checks(self):
         with tempfile.TemporaryDirectory() as work, \

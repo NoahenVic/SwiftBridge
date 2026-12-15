@@ -51,6 +51,7 @@ const PREVIEW_RUNTIMES: &[&str] = &[
     "1eba1ccb845d3a55f05d892a3fba582074f9ccd026848753caeb737cabddcfcc",
     "ba6217818129b9058c1120cde70fff78bcd4a6c889b7f508738d6bc478a72c8a",
     "342d8a67f4e1d53ee3f0cc98477ec6862bc0ede927de6a167a44695d3a79d5ea",
+    "1c96101cbbbb339524af722313936fdc87d9d15603b29627f535b005aa9249b5",
 ];
 /// Where that workflow can be read, for copying a step out of it by hand.
 const WORKFLOW_ONLINE: &str =

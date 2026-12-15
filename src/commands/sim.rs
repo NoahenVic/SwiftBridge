@@ -66,6 +66,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "a81ffca08d71841544299fbfb6b845c98d93f4c586b7427cc309bbb62d59dd49",
             "c1955f31833c6ea98a14ec341c25e714035cfab63a73593f81fe13296c838676",
             "ef73c8b214fd1547ba280b3a519df89adc72da4d2b9cdcb24e58ce44402290e6",
+            "32736440c8fa6ed005908996a25c27dcc0b4701afd1d2bb9a854f3fa2336be2d",
         ],
     ),
     (
@@ -155,12 +156,18 @@ pub fn run(args: SimArgs) -> Result<()> {
     let started = SystemTime::now();
     let dir = std::env::current_dir().context("cannot read the current folder")?;
     let cfg = Config::load(&dir)?;
-    let device = match &args.device {
-        Some(name) => name.trim().to_string(),
-        None => cfg.build.device.clone(),
+    let (runner, device) = if args.fast {
+        ("macos-26", "iPhone 17 Pro")
+    } else {
+        let device = args
+            .device
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&cfg.build.device);
+        (cfg.build.runner.as_str(), device)
     };
     if !device.is_empty() {
-        config::validate_device(&device)?;
+        config::validate_device(device)?;
     }
     let minutes = args.minutes.unwrap_or(10).clamp(1, 30);
 
@@ -169,7 +176,7 @@ pub fn run(args: SimArgs) -> Result<()> {
     let interactive = ui::is_interactive() && std::io::stdout().is_terminal();
     let automatic = resume::automatic(&args, interactive);
     if args.resume || automatic {
-        if resume::reopen(&dir, &cfg, args.resume)? {
+        if resume::reopen(&dir, &cfg, &args)? {
             return Ok(());
         }
         if args.resume {
@@ -180,7 +187,10 @@ pub fn run(args: SimArgs) -> Result<()> {
         }
     }
     crate::memory::remember_app(&dir);
-    build::check_runner(&cfg.build.runner);
+    if args.fast {
+        ui::info("Fast start uses iPhone 17 Pro on iOS 26.5 for this session. The app must build with Xcode 26.");
+    }
+    build::check_runner(runner);
 
     if !proc::exec("gh", &["auth", "status"], None)?.ok {
         return Err(ui::hinted(
@@ -205,7 +215,7 @@ pub fn run(args: SimArgs) -> Result<()> {
     let mut launch = launch::Launch::acquire(&dir, &slug)?;
     // The other terminal may have registered between our first check
     // and acquiring the repository lock. Don't sync or dispatch twice.
-    if automatic && resume::reopen(&dir, &cfg, false)? {
+    if automatic && resume::reopen(&dir, &cfg, &args)? {
         return Ok(());
     }
     let branch = build::sync_source(&dir)?;
@@ -228,11 +238,14 @@ pub fn run(args: SimArgs) -> Result<()> {
     let mut fields = vec![
         format!("scheme={}", cfg.scheme()),
         format!("device={device}"),
-        format!("runner={}", cfg.build.runner),
+        format!("runner={runner}"),
         format!("minutes={minutes}"),
         format!("settle={}", args.settle),
     ];
-    // Older default branches don't know about this optional input.
+    // Omit optional inputs on ordinary starts for older default branches.
+    if args.fast {
+        fields.push("fast=true".to_string());
+    }
     if args.low_bandwidth {
         fields.push("low_bandwidth=true".to_string());
     }
@@ -275,7 +288,7 @@ pub fn run(args: SimArgs) -> Result<()> {
         }
         drop(launch);
         let live = Live::start("Waiting for a macOS runner", Mood::Waiting);
-        let may_retry = attempt < build::RUNNER_ATTEMPTS;
+        let may_retry = !args.fast && attempt < build::RUNNER_ATTEMPTS;
         let result = session(
             &dir,
             &slug,
@@ -283,7 +296,7 @@ pub fn run(args: SimArgs) -> Result<()> {
             &run,
             &token,
             &args,
-            &device,
+            device,
             live,
             may_retry,
             started,
@@ -392,7 +405,7 @@ fn session(
     live.set_message("Connecting to the simulator");
     let connecting = Instant::now();
     let connected = (|| -> Result<(Remote, Value, Server)> {
-        let remote = Remote::new(&session_address(slug, run)?, token);
+        let remote = Remote::new(&session_address(slug, run, args.fast)?, token);
         let info = remote.wait_until_ready()?;
         let server = Server::http("127.0.0.1:0")
             .map_err(|err| anyhow!("cannot start the local viewer: {err}"))?;
@@ -414,17 +427,19 @@ fn session(
     };
     let ready_at = Instant::now();
     let mut startup = startup_times(run, &job, started);
+    if args.fast {
+        startup["fast"] = true.into();
+    }
     startup["connect_ms"] = (connecting.elapsed().as_millis() as u64).into();
     let seconds = info["seconds_left"].as_u64().unwrap_or(600);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let device_watch = info["device_watch"].as_bool() == Some(true);
-    let automatic = args.device.is_none() && !args.no_watch && !args.no_open;
     let viewer = Arc::new(Viewer {
         remote: remote.clone(),
         startup,
         initial: Default::default(),
         key: random_hex(12)?,
-        resume: slot.and_then(|slot| match slot.publish(port, seconds, automatic) {
+        resume: slot.and_then(|slot| match slot.publish(port, seconds, args) {
             Ok(nonce) => Some(nonce),
             Err(_) => {
                 // This session can still run. Do not leave it marked as starting.
@@ -1251,7 +1266,7 @@ fn session_details(download: &Artifact) -> Result<Value> {
 }
 
 /// Read the address the workflow uploads once the session is open.
-fn session_address(slug: &str, run: &Run) -> Result<String> {
+fn session_address(slug: &str, run: &Run, fast: bool) -> Result<String> {
     let download = Artifact::fetch(
         &std::env::temp_dir(),
         slug,
@@ -1266,7 +1281,10 @@ fn session_address(slug: &str, run: &Run) -> Result<String> {
     if !is_tunnel_address(&address) {
         bail!("the session reported an address that is not a Cloudflare tunnel");
     }
-    device::learn(&details);
+    // The pinned older image cannot describe the project's regular devices.
+    if !fast {
+        device::learn(&details);
+    }
     Ok(address)
 }
 

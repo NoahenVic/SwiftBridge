@@ -40,7 +40,7 @@ fn serve_loopback_viewer() -> Result<()> {
         startup: Default::default(),
         initial: Default::default(),
         key: random_hex(12)?,
-        resume: Some(slot.publish(local.port(), 600, true)?),
+        resume: Some(slot.publish(local.port(), 600, &SimArgs::default())?),
         host: local.to_string(),
         ended: Default::default(),
         silence: Default::default(),

@@ -203,6 +203,7 @@ swiftbridge build
 | `swiftbridge device` | Chooses the simulator this app runs on, from a list, and remembers it |
 | `swiftbridge device "iPhone 17"` | Sets it by name; `--auto` goes back to the Mac's newest iPhone Pro |
 | `swiftbridge sim` | Opens a live simulator, reusing a matching session in an interactive terminal |
+| `swiftbridge sim --fast` | Tries a faster start on iPhone 17 Pro with iOS 26.5 for apps that build with Xcode 26 |
 | `swiftbridge sim --resume` | Reopens a running viewer without requesting a new Mac |
 | `swiftbridge sim --fresh` | Starts a new session even if one is already running |
 | `swiftbridge sim --low-bandwidth` | Starts a new session with smaller video for a slow connection |
@@ -231,7 +232,8 @@ successful download reuses a run number, the CLI prints the folder where
 it kept the previous results.
 
 Each build or live session reports the simulators available in that Mac's
-Xcode. The CLI keeps the latest list. Both `sb build` and `sb sim` match
+Xcode. The CLI keeps the latest list from your regular runner. A one-off
+`--fast` session leaves it alone. Both `sb build` and `sb sim` match
 model names regardless of case and show Apple's spelling. Set a default
 with `sb device` to save `device` in the app's `swiftbridge.toml`.
 If the requested model is missing, the Mac usually picks an available
@@ -648,6 +650,18 @@ Run `sb sim` in your app's folder. The first run builds your app, starts an
 iOS simulator on a Mac and opens a viewer in your browser. Click to tap,
 drag to swipe, scroll with the wheel or type on your keyboard.
 
+**Fast start (experimental).** Run `sb sim --fast` if your app builds with
+Xcode 26 and runs on iOS 26.5. This session uses an iPhone 17 Pro on the
+standard [macos-26 runner](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md).
+It overrides the runner and device for this session only. Your project
+settings, builds and publishing stay unchanged. For a different device
+or an app that needs Xcode 27, omit `--fast` and use your usual runner.
+
+Fast start requests one Mac job, with no warm-up job or automatic retry.
+If the exact simulator is missing, the session stops. Normal Actions usage
+applies for the time the job runs. Startup speed varies with runner load.
+You can combine `--fast` with `--low-bandwidth`, `--minutes` or `--benchmark`.
+
 **Closed the tab?** Leave the original terminal running and run
 `sb sim --resume` from a second terminal in the same folder and branch.
 It asks the original process to open its viewer again. It never pushes
@@ -657,12 +671,14 @@ terminal open and retry `sb sim --resume` once the connection recovers.
 The original watcher and time limit stay in effect. After **End session**,
 Ctrl+C, expiry or three idle minutes, you need a new session.
 
-In an interactive terminal, plain `sb sim` also checks for an existing
-session. The checkout, repository, branch, scheme, runner and configured
-device must match. Automatic reopening applies to sessions with a watcher,
-the default device selection and automatic browser opening. Use
-`sb sim --fresh` to replace a session. A new run can use GitHub Actions
-minutes and cancels the previous session for that repository.
+In an interactive terminal, `sb sim` and `sb sim --fast` each look for a
+running session in the same mode. The checkout, repository, branch, scheme,
+runner and configured device must match. Automatic reopening applies to
+sessions with a watcher, the default device selection and automatic browser
+opening. If such a session is running in the other mode, use `sb sim --resume`
+to keep it. Use `sb sim --fresh` or `sb sim --fast --fresh` to replace it.
+A new run can use GitHub Actions minutes and cancels the previous session
+for that repository.
 
 Two local terminals sharing SwiftBridge's settings cannot request a Mac
 for the same repository at the same instant. Wait for the first request
@@ -701,8 +717,8 @@ it draws each second. A busy runner or a still picture can lower that count.
 Rotation can take several seconds, even when video stays connected.
 
 GitHub hands out Macs of two sizes, with three cores or with five, and
-sometimes has none free for several minutes. If none turns up, the session is
-asked for again, up to three times. The CLI says which size you got. On the
+sometimes has none free for several minutes. If none turns up, the regular
+mode makes up to three attempts. The CLI says which size you got. On the
 smaller one a simulator that has just started can keep every core busy with
 background work. Big animations, such as going to the home screen or
 opening Control Center, can drop to a few pictures a second.
@@ -722,6 +738,9 @@ the helper passes its permission check. Boot and installation share a
 workflow step. A small GitHub-hosted Mac with a ready helper can prepare
 the display before boot. It opens the device window after launch.
 Macs with five or more cores can request Device Hub during installation.
+With `--fast`, SwiftBridge selects the device while generating the project
+and can open Simulator.app during installation on those larger Macs.
+It checks the window after launch before using it for input or capture.
 
 On macOS 14 and later the workflow prepares the tunnel and window helper
 in the background. The normal window route can start without Homebrew.

@@ -233,8 +233,15 @@ class Handler(agent.Handler):
             pass
 
     def do_GET(self):
+        stills = self.server.stills
+        self.screenshot = self.path.startswith("/frame?") and bool(stills)
         if self.path.startswith("/frame?"):
             self.server.pictures += 1
+            if self.screenshot:
+                # One new capture per request. Keep the bytes identical
+                # while the same color is on screen.
+                time.sleep(.06)
+                agent.FRAMES.put(stills[agent.DEVICE.color])
         if self.path == "/info" and self.server.resume:
             with self.server.lock:
                 self.server.probes += 1
@@ -244,6 +251,13 @@ class Handler(agent.Handler):
                 self.reply(504, b"", "text/plain")
             return
         super().do_GET()
+
+    def reply(self, status, body=b"", kind="application/json", extra=None):
+        if self.command == "GET" and self.screenshot and status in (200, 204):
+            self.server.jpeg["requests"] += 1
+            self.server.jpeg["bytes"] += len(body)
+            self.server.jpeg["sent"] += int(status == 200)
+        super().reply(status, body, kind, extra)
 
     def do_POST(self):
         if self.path == "/reload" and agent.DEVICE.offline:
@@ -259,6 +273,9 @@ class Handler(agent.Handler):
             return
         command = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         demo = agent.DEVICE
+        if "stills" in command:
+            self.server.stills = {key: base64.b64decode(data, validate=True)
+                                  for key, data in command["stills"].items()}
         if "clips" in command:
             demo.clips = {key: [base64.b64decode(frame, validate=True) for frame in frames]
                           for key, frames in command["clips"].items()}
@@ -284,7 +301,7 @@ class Handler(agent.Handler):
         if "pulse" in command:
             demo.show()
         self.reply(200, {"taps": demo.taps, "typed": demo.typed(),
-                         "streams": self.server.streams, "pictures": self.server.pictures,
+                         "streams": self.server.streams, "pictures": self.server.pictures, "jpeg": self.server.jpeg,
                          "fixed": demo.fixed, "turns": demo.turns, "delta_turns": demo.delta_turns,
                          "frames": demo.frames, "resume": self.server.resume,
                          "buffered": self.server.buffered,
@@ -348,6 +365,8 @@ def check(folder, stall, fixed, motion, resumes, delay_ms):
         server.result = queue.Queue()
         server.lock = threading.Lock()
         server.streams = server.pictures = 0
+        server.stills = {}
+        server.jpeg = {"bytes": 0, "requests": 0, "sent": 0}
         server.source = source
         server.blocked = set()
         server.stall = stall

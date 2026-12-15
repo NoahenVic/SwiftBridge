@@ -88,6 +88,7 @@ const SESSION_FILES: [(&str, &str, &[&str]); 3] = [
             "397648923172da922d5f413317e1e2fbcb8df5289184add77f7e58bc40274e3c",
             "776ac2890ee45899dfd2b0379e1ec0bf3876a0fee4197f5eae72e769980ec45c",
             "1c31762abb68bb0fa1920a0b1bdc138e8c2ddb33f85a17293ab8da658fdf7849",
+            "4beef571dcea3ed4741ad1abccd76721e5b604e9e8c9ded610ec58bb98e88660",
         ],
     ),
     (
@@ -1684,11 +1685,15 @@ fn handle_with_opener(mut request: Request, viewer: &Viewer, open: impl FnOnce(&
         (Method::Get, "elements") => viewer.remote.get("/elements"),
         (Method::Get, "logs") => viewer.remote.get("/logs"),
         (Method::Get, "frame") => {
+            let (query, changes) = match query.strip_suffix("&changes=1") {
+                Some(query) => (query, "&changes=1"),
+                None => (query, ""),
+            };
             let after: u64 = query
                 .strip_prefix("after=")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0);
-            viewer.remote.get(&format!("/frame?after={after}"))
+            viewer.remote.get(&format!("/frame?after={after}{changes}"))
         }
         (Method::Post, "stop") => {
             // The main loop tells the agent to stop once it sees this.

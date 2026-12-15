@@ -257,14 +257,17 @@ class Frames:
         self.data = b""
         self.kind = "image/jpeg"
         self.number = 0
+        self.changed_at = 0
         # A single outstanding capture can serve multiple waiting viewers.
         self.wanted = threading.Event()
         self.produced = 0.0
 
     def put(self, data, kind="image/jpeg", encode=False):
         with self.changed:
-            self.data, self.kind = data, kind
             self.number += 1
+            if self.kind != kind or self.data != data:
+                self.changed_at = self.number
+            self.data, self.kind = data, kind
             self.produced = time.monotonic()
             self.wanted.clear()
             self.changed.notify_all()
@@ -284,13 +287,15 @@ class Frames:
                 except queue.Full:
                     pass
 
-    def after(self, number, wait):
-        """Returns (number, kind, data) once a frame newer than `number` exists."""
+    def after(self, number, wait, *, changes_only=False):
+        """Return the next capture. A viewer that already displays the
+        exact bytes can advance its frame number without downloading them."""
         with self.changed:
             # JPEG capture can be asleep for minutes while video is active.
             # Restart it without exposing the last picture from before that.
             fresh = time.monotonic() - self.produced <= 3
             continuing = 0 < number <= self.number and fresh
+            visible = number if changes_only and 0 < number <= self.number else 0
             if not fresh:
                 number = max(number, self.number)
 
@@ -310,7 +315,8 @@ class Frames:
                 # Overlap one more screenshot with a JPEG viewer's round
                 # trip. A single initial request never starts a capture loop.
                 self.wanted.set()
-            return self.number, self.kind, self.data
+            unchanged = visible and visible >= self.changed_at
+            return self.number, self.kind, None if unchanged else self.data
 
 
 class Rate:
@@ -2226,15 +2232,18 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"logs failed: {error}")
                 self.reply(502, {"error": "what the app printed could not be read"})
         elif url.path == "/frame":
+            query = parse_qs(url.query)
             try:
-                after = int(parse_qs(url.query).get("after", ["0"])[0])
+                after = int(query.get("after", ["0"])[0])
             except ValueError:
                 return self.reply(400, {"error": "bad frame number"})
-            frame = FRAMES.after(after, 2.0)
+            frame = FRAMES.after(after, 2.0, changes_only=query.get("changes") == ["1"])
             if frame is None:
                 return self.reply(204)
             number, kind, data = frame
             extra = {"X-Frame": str(number)}
+            if data is None:
+                return self.reply(204, extra=extra)
             if APP.running() is False:
                 # The picture is of a device whose app has stopped.
                 extra["X-App"] = "stopped"

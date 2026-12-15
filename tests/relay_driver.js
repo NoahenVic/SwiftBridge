@@ -270,8 +270,45 @@
     click();
     await until(() => sees(0), "tap after catching up missed");
     assert((await fixture()).taps === 12, "duplicated tap after catching up");
+    const lastTap = snapshot().responses.at(-1).click_to_paint_ms;
+    // Drop both sockets and use the real single-picture and HTTP control
+    // paths. Compare payloads on a still screen, after a tap and on return.
+    const tile = document.createElement("canvas");
+    tile.width = fixed ? 720 : 480;
+    tile.height = 720;
+    const ctx = tile.getContext("2d", { willReadFrequently: true });
+    const stills = {};
+    for (const [name, fill] of [["red", "red"], ["green", "lime"]]) {
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, tile.width, tile.height);
+      stills[name] = tile.toDataURL("image/jpeg").split(",")[1];
+    }
+    await fixture({ stills });
+    window.WebSocket = class { constructor() { throw Error("blocked"); } };
+    videoStop();
+    const visible = channel => {
+      const img = document.getElementById("screen");
+      if (!canAct() || !video.hidden || !img.complete || !img.naturalWidth) return false;
+      ctx.drawImage(img, 0, 0);
+      return ctx.getImageData(10, 10, 1, 1).data[channel] > 170;
+    };
+    await until(() => visible(0), "no JPEG after video stopped");
+    await until(async () => (await fixture()).jpeg.requests >= 12, "JPEG checks stalled");
+    const { jpeg } = await fixture();
+    assert(jpeg.sent === 1, "identical JPEGs crossed the tunnel " + JSON.stringify(jpeg));
+    const speed = document.getElementById("speed");
+    await until(() => speed.textContent === "still" && speed.title.includes("Single pictures 0 kbit/s"),
+      "unchanged pictures were reported as stalled or downloading");
+    click();
+    await until(() => visible(1), "changed JPEG was suppressed");
+    assert((await fixture()).taps === 13, "fallback tap was lost or replayed");
+    hide(true);
+    await until(() => !canAct(), "JPEG viewer did not pause");
+    hide(false);
+    await until(() => visible(1), "returning viewer did not receive a fresh JPEG");
+    await fixture({ stills: {} });
     await fixture({ result: { ok: true, stall_s: stall, inputs: status.taps, unicode: status.typed,
-      backlog: { buffered, current_ms: catchUp, taps: 1, tap_ms: snapshot().responses.at(-1).click_to_paint_ms },
+      jpeg, backlog: { buffered, current_ms: catchUp, taps: 1, tap_ms: lastTap },
       window: fixed ? "fixed" : "resizing", turns: status.turns, delta_turns: status.delta_turns,
       background_streams: sleeping.streams, pause_to_release_ms: releaseDelay,
       tap_ms: report.responses.filter(action => action.kind === "tap").map(action => action.click_to_paint_ms),

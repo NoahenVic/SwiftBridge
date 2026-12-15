@@ -761,9 +761,13 @@ to 30 fps and 720 pixels on its longest side. Small text may look softer.
 The simulator model and the coordinates for taps stay the same. Native
 window capture targets at most 850 kbit/s on average. Actual traffic varies
 with motion and the capture method. The fallback window recorder reduces
-the video size without imposing a fixed bitrate. Single screenshots and
-other traffic are separate. Hover over the frame rate to see the H.264
-data received in the last interval.
+the video size without imposing a fixed bitrate.
+
+If the browser uses individual screenshots, an unchanged image can stay
+on screen while the Mac sends only its new frame number. Returning to the
+tab always requests a full image. Hover over the frame rate to see the
+H.264 or screenshot data received in the last interval. This excludes
+connection overhead and other traffic such as Git pushes.
 
 To check input and frame delivery locally, run `node tests/viewer_check.js`
 and optionally `python tests/browser_check.py` from the SwiftBridge checkout.

@@ -301,6 +301,8 @@
   let ended = false;
   let shown = 0;        // frames shown since the speed was last measured
   let videoBytes = 0;   // H.264 payload only, without transport overhead
+  let pictureBytes = 0;
+  let repeatedPicture = false;
   let secondsLeft = null;
   let picture = null;   // object URL of the frame on screen
   let videoLive = false; // true while video frames are arriving and showing
@@ -615,8 +617,10 @@
       const epoch = pictureEpoch;
       const began = performance.now();
       let reply = null;
+      const visible = picture && !waitingForPicture && screen.complete && screen.naturalWidth;
       try {
-        reply = await fetch(base + "frame?after=" + frame, { cache: "no-store" });
+        const changes = visible ? "&changes=1" : "";
+        reply = await fetch(base + "frame?after=" + frame + changes, { cache: "no-store" });
       } catch (error) {
         reply = null;
       }
@@ -633,16 +637,30 @@
       if (reply.status === 200) {
         try {
           const blob = await reply.blob();
+          pictureBytes += blob.size;
           if (ended || videoLive || epoch !== pictureEpoch) continue;
           frame = Number(reply.headers.get("X-Frame")) || frame + 1;
           const next = URL.createObjectURL(blob);
           screen.src = next;
           if (picture) URL.revokeObjectURL(picture);
           picture = next;
+          // Only offer to skip repeats after this picture has decoded.
+          await screen.decode?.();
         } catch (error) {
           await sleep(500);
         }
-      } else if (reply.status !== 204) {
+      } else if (reply.status === 204) {
+        // A timeout also returns 204, without a new frame number.
+        const unchanged = Number(reply.headers.get("X-Frame"));
+        if (visible && unchanged > frame) {
+          frame = unchanged;
+          repeatedPicture = true;
+          lastContact = performance.now();
+          // Avoid a tight loop over an unchanged screen on fast links.
+          const rest = 100 - (lastContact - began);
+          if (rest > 0) await sleep(rest);
+        }
+      } else {
         await sleep(1000);
       }
     }
@@ -1140,7 +1158,7 @@
     const now = performance.now();
     const elapsed = Math.max(1, now - speedAt);
     const fps = Math.round(shown * 1000 / elapsed);
-    const kbps = Math.round(videoBytes * 8 / elapsed);
+    const kbps = Math.round((videoLive ? videoBytes : pictureBytes) * 8 / elapsed);
     speedAt = now;
     window.swiftBridgeBenchmark?.tick(videoLive && canAct(), inputTrip, info);
     // The speed means nothing until the first picture has arrived.
@@ -1149,15 +1167,16 @@
     } else if (waitingForPicture && firstPictureAt) {
       label("speed", "reconnecting", "warn");
     } else if (frame > 0 || videoLive) {
-      // A window's video only sends a frame when something changed.
-      const speed = windowMode && videoLive && shown === 0 ? "still" : fps + " fps";
+      const still = videoLive ? windowMode : repeatedPicture;
+      const speed = still && shown === 0 ? "still" : fps + " fps";
       label("speed", speed + (videoLive ? " · video" : ""));
       element("speed").title = [
-        videoLive ? "H.264 video " + kbps + " kbit/s" : "",
+        (videoLive ? "H.264 video " : "Single pictures ") + kbps + " kbit/s",
         inputTrip === null ? "" : "Idle input round trip " + inputTrip + " ms",
       ].filter(Boolean).join("\n");
     }
-    shown = videoBytes = 0;
+    shown = videoBytes = pictureBytes = 0;
+    repeatedPicture = false;
     if (secondsLeft !== null) {
       secondsLeft = Math.max(0, secondsLeft - 1);
       const minutes = Math.floor(secondsLeft / 60);
@@ -1193,7 +1212,8 @@
       pauseTimer = setTimeout(pauseMedia, 1500);
     } else if (paused) {
       paused = false;
-      shown = videoBytes = 0;
+      shown = videoBytes = pictureBytes = 0;
+      repeatedPicture = false;
       speedAt = performance.now();
       inputTrip = null;
       watchVideo();

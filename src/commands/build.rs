@@ -784,6 +784,21 @@ fn api(path: &str) -> Result<Value> {
     serde_json::from_str(&text).context("GitHub sent a response that could not be read")
 }
 
+// A hosted Mac can stay queued for minutes. Only back off when GitHub
+// explicitly says it is waiting. Active jobs, transient API errors and
+// sharing a live session keep their short polling intervals.
+fn poll_seconds(status: Option<&str>, elapsed: Duration) -> u64 {
+    if matches!(status, Some("queued" | "waiting" | "pending" | "requested")) {
+        match elapsed.as_secs() {
+            15..=59 => 6,
+            60.. => 9,
+            _ => 3,
+        }
+    } else {
+        3
+    }
+}
+
 /// Follows the run, printing each step as it completes, until it finishes or
 /// (when `until` names a step) until that step has started.
 pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> Result<Watched> {
@@ -792,6 +807,7 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
     let mut shown: HashSet<u64> = HashSet::new();
     let mut named: HashSet<u64> = HashSet::new();
     let mut misses = 0;
+    let started = Instant::now();
 
     loop {
         let mut pause = 3;
@@ -799,6 +815,7 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
             Ok(data) => {
                 misses = 0;
                 if let Some(job) = data["jobs"].get(0) {
+                    pause = poll_seconds(job["status"].as_str(), started.elapsed());
                     for step in job["steps"].as_array().into_iter().flatten() {
                         let name = step["name"].as_str().unwrap_or_default();
                         if name.starts_with("Post ") || name == "Complete job" {
@@ -826,6 +843,7 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
                                 if until == Some(name) {
                                     return Ok(Watched::Reached(job.clone()));
                                 }
+                                pause = 3;
                                 if until.is_some()
                                     && matches!(name, "Open session" | "Share session address")
                                 {
@@ -855,6 +873,7 @@ pub(crate) fn watch(slug: &str, run: &Run, live: &Live, until: Option<&str>) -> 
                         let conclusion = info["conclusion"].as_str().unwrap_or("failure");
                         return Ok(Watched::Finished(conclusion.to_string()));
                     }
+                    pause = poll_seconds(info["status"].as_str(), started.elapsed());
                 }
             }
             Err(err) => {
@@ -1270,6 +1289,23 @@ fn strip_workspace(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_slows_only_during_a_confirmed_queue() {
+        for (elapsed, expected) in [(0, 3), (14, 3), (15, 6), (59, 6), (60, 9), (306, 9)] {
+            let elapsed = Duration::from_secs(elapsed);
+            assert_eq!(poll_seconds(Some("queued"), elapsed), expected);
+            assert_eq!(poll_seconds(Some("waiting"), elapsed), expected);
+            for status in [
+                None,
+                Some("unknown"),
+                Some("in_progress"),
+                Some("completed"),
+            ] {
+                assert_eq!(poll_seconds(status, elapsed), 3);
+            }
+        }
+    }
 
     #[test]
     fn signing_files_are_kept_out_of_builds_and_simulator_syncs() {
